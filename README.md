@@ -1,0 +1,74 @@
+# Harnaissance
+
+**harness + renaissance.** An open source, self-hosted orchestrator for coding agents, in the spirit of Coolify: one command installs it on a VPS or runs it locally. A planner splits work into tasks and dispatches them to workers that run Claude Code, Codex and friends in isolated git worktrees. Every task has an executable definition of done, context is packed to save tokens, and memory lives outside the worker.
+
+This repo starts from a hand-written seed. From here on, the seed builds the rest of Harnaissance.
+
+## Status: the seed (`harn run`)
+
+```sh
+harn run "add a --max-attempts flag to harn run"
+```
+
+What it does:
+
+1. Creates a git worktree for the task on a new branch, `harn/<slug>`, under `.harn/worktrees/`.
+2. Packs a small context: the repo's rules file (`AGENTS.md`, `CLAUDE.md`) plus any file named in the task.
+3. Runs the official Claude Code CLI in the worktree: `claude -p --output-format json --append-system-prompt <context>`.
+4. Runs the checks from `harn.toml` (by default `cargo build`, `cargo clippy -- -D warnings`, `cargo test`).
+5. If a check fails, sends the agent only the compressed errors (not the whole log), resuming the same session, up to `max_attempts` (default 3).
+6. Commits each verified step on the task branch and prints attempts, tokens and cost read from Claude's JSON.
+7. Logs every run as JSONL in `.harn/runs/`, the seed of an evaluation suite.
+
+The result stays on the branch for you to review and merge. A failed run leaves its last changes uncommitted in the worktree.
+
+Not yet here, on purpose: queue, planner, hash index, dashboard, VPS mode. Those get built by `harn` itself.
+
+## Requirements
+
+- Rust (stable) and git.
+- [Claude Code](https://docs.claude.com/en/docs/claude-code) installed and logged in by you (`claude auth login`). harn only starts the `claude` binary; it never reads, stores or forwards your Claude credentials, and does not use the Agent SDK.
+
+## Install and run
+
+```sh
+cargo install --git https://github.com/lucianodiisouza/harnaissance harn
+cd your-repo
+harn run "fix the failing test in src/parser.rs"
+```
+
+Or from a checkout: `cargo run -- run "task"`.
+
+## `harn.toml`
+
+Optional, at the repo root. Defaults shown:
+
+```toml
+checks = ["cargo build", "cargo clippy -- -D warnings", "cargo test"]
+max_attempts = 3
+
+[agent]
+command = "claude"
+# model = "sonnet"
+permission_mode = "acceptEdits"
+allowed_tools = ["Bash(cargo *)", "Bash(git status *)", "Bash(git diff *)"]
+extra_args = []
+```
+
+Checks run with `sh -c` inside the worktree and stop at the first failure. Any command works, so non-Rust repos just list their own (`npm test`, `make check`…).
+
+## Run log
+
+Each run writes `.harn/runs/<unix-ms>-<slug>.jsonl` with `run_start`, one `attempt` per try (agent usage and cost, each check's result and compressed errors, commit) and `run_end` (the summary). `.harn/` is added to `.git/info/exclude`, so it never shows up in `git status`.
+
+## Development
+
+```sh
+cargo fmt --check && cargo build && cargo clippy --all-targets -- -D warnings && cargo test
+```
+
+Commits are small: one logical change each, every one building and passing tests.
+
+## License
+
+Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
