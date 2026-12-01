@@ -1,5 +1,6 @@
 # harn's own definition of done. Every field is optional (see README).
 checks = [
+  "cargo fmt --check",
   "cargo build",
   "cargo clippy --all-targets -- -D warnings",
   "cargo test",
