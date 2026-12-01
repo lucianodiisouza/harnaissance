@@ -40,8 +40,20 @@ The web app is the place to run harn, not a log viewer. One server (`harn serve`
 - ✅ Review: diff of the branch against its base; merge, discard, or retry
 - ✅ Board UI: drag cards between columns and within one, create and edit tasks, live card for running tasks, run detail (feed, checks, tools, context per turn)
 - ✅ Config screen: the project's `harn.toml` (checks, fixes, model, attempts) and the server's `max_parallel`
-- ⬜ Request changes from Review: a comment becomes the next attempt's prompt on the same branch
 - ⬜ Integrations as task sources (Linear, Jira, Monday): tasks carry `source` and `externalId` from day one
+
+## Agents · roles and a pipeline per card 🔄
+
+A role is not a persona: it is what the agent gets and may do. Profiles live in `harn.toml` under `[agents.<name>]` (prompt, model, tools, checks, skill files) and are picked per card. Built-in `planner` and `reviewer` work without config.
+
+- ⬜ Agent profiles in `harn.toml`, chosen per card (`harn run --agent <name>`)
+- ⬜ Reviewer agent after the checks pass: reads the diff, approves or sends comments back to the implementer (`[review]`, rounds limited)
+- ⬜ Request changes from the board: a comment sends the card back to Ready and the agent continues on the same branch
+- ⬜ Planner agent on Backlog cards: rewrites the card as a spec with a done criterion, splits big ones into subtasks
+- ⬜ Pipeline in the run log and on the board: who did what (planner, implementer, reviewer), with cost per role
+- ⬜ Subtasks with dependencies run in parallel, each on its own branch, merged in order
+- ⬜ Router: pick the profile from the card's text and the files it touches
+- ⬜ Eval: implementer alone vs implementer + reviewer (bugs caught, attempts, cost)
 
 ## Stage 2 · it runs on its own ⬜
 

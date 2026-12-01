@@ -1,5 +1,6 @@
 //! `harn.toml`: per-repo settings. Every field has a default, so the file is optional.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -19,6 +20,100 @@ pub struct Config {
     /// How many times the agent may try before the run gives up.
     pub max_attempts: u32,
     pub agent: AgentConfig,
+    /// Named agent profiles (roles), picked per task: `[agents.frontend]`.
+    pub agents: BTreeMap<String, Profile>,
+    /// A reviewer agent that reads the diff after the checks pass.
+    pub review: ReviewConfig,
+    /// The role this run plays, set by [`Config::for_agent`]; not read from the file.
+    #[serde(skip)]
+    pub role: Option<Role>,
+}
+
+/// What a role changes. Unset fields keep the base `[agent]` and `checks`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Profile {
+    /// One line shown on the board.
+    pub description: String,
+    /// Instructions added to the agent's system prompt.
+    pub prompt: String,
+    pub model: Option<String>,
+    pub permission_mode: Option<String>,
+    pub allowed_tools: Option<Vec<String>>,
+    /// Repo-relative files (guides, conventions) added to the context.
+    pub skills: Vec<String>,
+    pub checks: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Role {
+    pub name: String,
+    pub prompt: String,
+    pub skills: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReviewConfig {
+    pub enabled: bool,
+    /// The profile that reviews. `reviewer` is built in.
+    pub agent: String,
+    /// How many times the reviewer may send the work back.
+    pub max_rounds: u32,
+}
+
+impl Default for ReviewConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            agent: "reviewer".into(),
+            max_rounds: 1,
+        }
+    }
+}
+
+/// Read-only tools for roles that look but do not edit.
+const READ_ONLY_TOOLS: &[&str] = &[
+    "Read",
+    "Grep",
+    "Glob",
+    "Bash(git diff *)",
+    "Bash(git log *)",
+    "Bash(git show *)",
+    "Bash(git status *)",
+];
+
+/// Profiles that exist without any config. A `[agents.<name>]` with the same
+/// name replaces them.
+pub fn builtin_profile(name: &str) -> Option<Profile> {
+    let read_only = Some(READ_ONLY_TOOLS.iter().map(|s| s.to_string()).collect());
+    match name {
+        "reviewer" => Some(Profile {
+            description: "Reads the diff after the checks pass; approves or sends it back".into(),
+            prompt: "You are the reviewer. Another agent made the change on this branch and the \
+                     checks already passed. Decide whether it does what the task asks, without \
+                     bugs, following the repository rules. Ask for changes only for real \
+                     problems: the task not done, a bug, a missing test for new behaviour, a \
+                     broken rule. Style preferences are not real problems. You cannot edit files."
+                .into(),
+            permission_mode: Some("default".into()),
+            allowed_tools: read_only,
+            ..Profile::default()
+        }),
+        "planner" => Some(Profile {
+            description: "Turns a rough card into a spec with a done criterion; splits big ones"
+                .into(),
+            prompt: "You are the planner (product manager). You turn a rough request into a task \
+                     a coding agent can finish in one go: what to change, where (files and \
+                     symbols), and how to tell it is done. You read the repository but do not \
+                     edit it."
+                .into(),
+            permission_mode: Some("default".into()),
+            allowed_tools: read_only,
+            ..Profile::default()
+        }),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -51,6 +146,9 @@ impl Default for Config {
             fixes: vec!["cargo fmt".into()],
             max_attempts: 3,
             agent: AgentConfig::default(),
+            agents: BTreeMap::new(),
+            review: ReviewConfig::default(),
+            role: None,
         }
     }
 }
@@ -77,6 +175,56 @@ impl Config {
         let config: Self = toml::from_str(text).context("invalid harn.toml")?;
         anyhow::ensure!(config.max_attempts >= 1, "max_attempts must be at least 1");
         Ok(config)
+    }
+
+    /// A profile by name: the file's, else a built-in one.
+    pub fn profile(&self, name: &str) -> Option<Profile> {
+        self.agents
+            .get(name)
+            .cloned()
+            .or_else(|| builtin_profile(name))
+    }
+
+    /// Profile names usable for implementing tasks (the file's), plus the built-ins.
+    pub fn profile_names(&self) -> Vec<(String, Profile)> {
+        let mut out: Vec<(String, Profile)> = self
+            .agents
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for b in ["planner", "reviewer"] {
+            if !self.agents.contains_key(b) {
+                out.push((b.into(), builtin_profile(b).unwrap()));
+            }
+        }
+        out
+    }
+
+    /// This config with profile `name` applied: its model, tools and checks
+    /// replace the base ones, and its prompt and skills become the role.
+    pub fn for_agent(&self, name: &str) -> Result<Self> {
+        let p = self
+            .profile(name)
+            .with_context(|| format!("unknown agent profile: {name}"))?;
+        let mut c = self.clone();
+        if p.model.is_some() {
+            c.agent.model = p.model;
+        }
+        if let Some(m) = p.permission_mode {
+            c.agent.permission_mode = m;
+        }
+        if let Some(t) = p.allowed_tools {
+            c.agent.allowed_tools = t;
+        }
+        if let Some(ch) = p.checks {
+            c.checks = ch;
+        }
+        c.role = Some(Role {
+            name: name.into(),
+            prompt: p.prompt,
+            skills: p.skills,
+        });
+        Ok(c)
     }
 
     /// Reads `harn.toml` from `dir`, or returns the defaults if it does not exist.
@@ -121,6 +269,36 @@ mod tests {
     fn rejects_unknown_keys_and_zero_attempts() {
         assert!(Config::parse("chekcs = []").is_err());
         assert!(Config::parse("max_attempts = 0").is_err());
+    }
+
+    #[test]
+    fn profiles_override_the_base_agent() {
+        let c = Config::parse(
+            "checks = [\"make test\"]\n[agent]\nmodel = \"sonnet\"\n\
+             [agents.web]\ndescription = \"frontend\"\nprompt = \"Use the design tokens.\"\n\
+             checks = [\"npm test\"]\nskills = [\"docs/web.md\"]\n\
+             [review]\nenabled = true\n",
+        )
+        .unwrap();
+        assert!(c.review.enabled);
+        assert_eq!(c.review.agent, "reviewer");
+        let web = c.for_agent("web").unwrap();
+        assert_eq!(web.checks, vec!["npm test"]);
+        assert_eq!(
+            web.agent.model.as_deref(),
+            Some("sonnet"),
+            "kept from [agent]"
+        );
+        let role = web.role.unwrap();
+        assert_eq!(role.name, "web");
+        assert_eq!(role.skills, vec!["docs/web.md"]);
+        let rev = c.for_agent("reviewer").unwrap();
+        assert_eq!(rev.agent.permission_mode, "default");
+        assert!(rev.agent.allowed_tools.iter().all(|t| !t.contains("cargo")));
+        assert_eq!(rev.checks, vec!["make test"]);
+        assert!(c.for_agent("nope").is_err());
+        let names: Vec<String> = c.profile_names().into_iter().map(|p| p.0).collect();
+        assert_eq!(names, vec!["web", "planner", "reviewer"]);
     }
 
     #[test]
