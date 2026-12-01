@@ -128,7 +128,7 @@ pub fn run(cwd: &Path, task: &str, cfg: &Config) -> Result<Summary> {
             system: if session.is_none() { &system } else { "" },
             resume: session.as_deref(),
         };
-        let res = agent::run(&wt.path, &cfg.agent, &req)?;
+        let res = agent::run(&wt.path, &cfg.agent, &req, true)?;
         summary.usage.add(&res.usage);
         summary.cost_usd += res.total_cost_usd;
         if res.session_id.is_some() {

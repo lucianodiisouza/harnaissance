@@ -2,10 +2,12 @@
 //!
 //! harn never reads, stores or forwards the user's Claude credentials: it only
 //! starts the `claude` binary the user installed and logged into, and reads the
-//! JSON result it prints.
+//! `stream-json` events it prints: each one goes to the live feed on stderr, and
+//! the final `result` event carries usage and cost.
 
+use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
@@ -16,6 +18,9 @@ use crate::config::AgentConfig;
 /// What one `claude -p` call reported.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AgentResult {
+    /// Always `result`; tells the final event apart from the stream's others.
+    #[serde(rename = "type", default, skip_serializing)]
+    pub kind: String,
     #[serde(default)]
     pub session_id: Option<String>,
     #[serde(default)]
@@ -78,7 +83,12 @@ pub fn args(cfg: &AgentConfig, req: &Request) -> Vec<String> {
         a.push("--allowedTools".into());
         a.extend(cfg.allowed_tools.iter().cloned());
     }
-    a.extend(["--output-format".into(), "json".into()]);
+    // stream-json needs --verbose in print mode.
+    a.extend([
+        "--output-format".into(),
+        "stream-json".into(),
+        "--verbose".into(),
+    ]);
     a.extend(["--permission-mode".into(), cfg.permission_mode.clone()]);
     if let Some(m) = &cfg.model {
         a.extend(["--model".into(), m.clone()]);
@@ -94,13 +104,19 @@ pub fn args(cfg: &AgentConfig, req: &Request) -> Vec<String> {
     a
 }
 
+/// The final `result` event in a line of agent output, if this line is one.
+pub fn parse_result(line: &str) -> Option<AgentResult> {
+    serde_json::from_str::<AgentResult>(line.trim())
+        .ok()
+        .filter(|r| r.kind == "result")
+}
+
+/// The last `result` event in the whole output.
 pub fn parse(stdout: &str) -> Result<AgentResult> {
-    // Print mode emits one JSON object; take the last line that parses, in case
-    // anything else was printed before it.
     stdout
         .lines()
         .rev()
-        .find_map(|l| serde_json::from_str::<AgentResult>(l.trim()).ok())
+        .find_map(parse_result)
         .context("agent did not print a JSON result")
 }
 
@@ -126,31 +142,46 @@ where
     vars
 }
 
-pub fn run(dir: &Path, cfg: &AgentConfig, req: &Request) -> Result<AgentResult> {
+/// Runs the agent, printing the live feed to stderr when `live` is set.
+pub fn run(dir: &Path, cfg: &AgentConfig, req: &Request, live: bool) -> Result<AgentResult> {
     let start = Instant::now();
     let mut cmd = Command::new(&cfg.command);
     for var in inherited_session_vars(std::env::vars(), &cfg.keep_env) {
         cmd.env_remove(var);
     }
-    let out = cmd
+    let mut child = cmd
         .args(args(cfg, req))
         .current_dir(dir)
-        .stdin(std::process::Stdio::null())
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
         .with_context(|| {
             format!(
                 "failed to start `{}`; is it installed and on PATH?",
                 cfg.command
             )
         })?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut res = match parse(&stdout) {
-        Ok(r) => r,
-        Err(e) => bail!(
-            "{e} (exit {:?}): {}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ),
+    let mut result = None;
+    let stdout = child.stdout.take().context("agent stdout")?;
+    for line in BufReader::new(stdout).lines() {
+        let line = line?;
+        if let Some(r) = parse_result(&line) {
+            result = Some(r);
+        } else if live {
+            if let Ok(event) = serde_json::from_str(&line) {
+                for l in crate::feed::render(&event) {
+                    eprintln!("{l}");
+                }
+            }
+        }
+    }
+    let status = child.wait()?;
+    let Some(mut res) = result else {
+        bail!(
+            "agent did not print a JSON result (exit {:?})",
+            status.code()
+        );
     };
     res.duration_ms = start.elapsed().as_millis();
     Ok(res)
@@ -173,8 +204,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_json() {
+    fn rejects_non_json_and_non_result_events() {
         assert!(parse("hello").is_err());
+        assert!(parse(r#"{"type":"assistant","message":{}}"#).is_err());
     }
 
     #[test]
@@ -193,7 +225,7 @@ mod tests {
         );
         let s = a.join(" ");
         assert!(s.starts_with(
-            "--allowedTools Bash(cargo *) Bash(git status *) Bash(git diff *) --output-format json"
+            "--allowedTools Bash(cargo *) Bash(git status *) Bash(git diff *) --output-format stream-json --verbose"
         ));
         assert!(s.ends_with("--model sonnet --resume s1 --append-system-prompt ctx -p do it"));
         let a = args(
