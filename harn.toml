@@ -13,3 +13,9 @@ command = "claude"
 model = "sonnet"
 permission_mode = "acceptEdits"
 allowed_tools = ["Bash(cargo *)", "Bash(git status *)", "Bash(git diff *)"]
+
+# After the checks pass, the built-in reviewer reads the diff and approves or
+# sends comments back to the implementer (one round).
+[review]
+enabled = true
+max_rounds = 1
