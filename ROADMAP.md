@@ -1,0 +1,51 @@
+# Roadmap
+
+Harnaissance builds itself: a hand-written seed, then every task goes through `harn`. Commits written by harn start with `harn:`. Measurements live in [evals/BASELINE.md](evals/BASELINE.md).
+
+Legend: ✅ done · 🔄 in progress · ⬜ to do
+
+## Stage 0 · the seed (by hand) ✅
+
+- ✅ `harn run "task"`: worktree + `harn/<slug>` branch, context pack (rules file + files named in the task), `claude -p`, executable checks from `harn.toml`, retry with compressed errors, one commit per verified step, summary with tokens and cost
+- ✅ JSONL run log in `.harn/runs/`
+- ✅ End-to-end test with a fake agent, CI (fmt, build, clippy, test)
+- ✅ Live feed of the agent's actions (`stream-json`)
+- ✅ Drops the parent Claude Code session's `CLAUDE*` env when nested
+- ✅ First task done by harn on itself: `--max-attempts`
+
+## Stage 1 · it builds its own economy 🔄
+
+Goal: cut tokens per task, measured by the eval suite.
+
+- ✅ `harn run --base <rev>` (by harn)
+- ✅ `harn eval` with a versioned suite (by harn)
+- ✅ Suite of 5 cases, each with a check that proves the task was done
+- ✅ Baseline: 5/5 passed, 4.57M tokens, $1.92 (Sonnet)
+- 🔄 Hash index (`.harn/index.json`, git blob ids, symbols per language) and `harn index`
+- ⬜ Generated `.harn/index.md` (repo map, never committed) in the context pack
+- ⬜ Eval against the baseline; record the result
+- ⬜ Context pack v2: send relevant slices instead of whole files, using the index
+- ⬜ Eval again; record
+
+## Stage 2 · it runs on its own ⬜
+
+- ⬜ Backlog file → plan → task → verification → PR, without a human in the loop
+- ⬜ Stuck-agent detector (no progress, loops, token budget per task)
+- ⬜ Overnight runs on its own backlog; we only review PRs
+
+## Stage 3 · it builds itself in parallel ⬜
+
+- ⬜ Plan as a graph of tasks with dependencies
+- ⬜ Several worktrees and agents at once, with a queue
+- ⬜ Other agents besides Claude Code (Codex…)
+
+## Stage 4 · it reviews itself on its own screen ⬜
+
+- ⬜ Dashboard (TypeScript): runs, evals, cost
+- ⬜ Inbox where its PRs about itself are approved
+- ⬜ VPS mode: Docker Compose, Postgres
+
+## Small follow-ups
+
+- ⬜ Resolve `--suite` relative to the repo root, not the current directory
+- ⬜ Ignore `.harn/tasks/` as task input history, or version it
