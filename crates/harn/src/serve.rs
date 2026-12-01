@@ -580,12 +580,17 @@ impl App {
         let mut cards = Vec::new();
         let (mut tokens, mut cost, mut claude) = (0, 0.0, session.claude_session.clone());
         match outcome {
-            Ok(res) => {
+            Ok((res, written)) => {
                 tokens = res.usage.total();
                 cost = res.total_cost_usd;
                 let _ = self.reg.spend(&p.id, "chat", cost);
                 claude = res.session_id.clone().or(claude);
-                let (reply, actions) = assistant::split_reply(&res.result);
+                // The reply is everything the chat streamed, not only the last
+                // message, so the text on screen stays when it is posted.
+                let streamed =
+                    !written.trim().is_empty() && written.trim_end().ends_with(res.result.trim());
+                let (reply, actions) =
+                    assistant::split_reply(if streamed { &written } else { &res.result });
                 if res.is_error {
                     let _ =
                         sessions.post(sid, &ChatEntry::new("harn", "error", res.result.clone()));
@@ -634,7 +639,7 @@ impl App {
         p: &Project,
         session: &assistant::Session,
         text: &str,
-    ) -> Result<agent::AgentResult> {
+    ) -> Result<(agent::AgentResult, String)> {
         let cfg = Config::load(&p.path)?;
         let acfg = assistant::agent_config(&cfg);
         let tasks = Board::open(&p.path).list()?;
@@ -668,14 +673,16 @@ impl App {
         };
         let res = agent::run_streaming(&p.path, &acfg.agent, &req, &mut on_event)?;
         // A session the CLI no longer has: start over, with this message.
-        if res.is_error && req.resume.is_some() && res.num_turns == 0 {
+        let res = if res.is_error && req.resume.is_some() && res.num_turns == 0 {
             let fresh = agent::Request {
                 resume: None,
                 ..req
             };
-            return agent::run_streaming(&p.path, &acfg.agent, &fresh, &mut on_event);
-        }
-        Ok(res)
+            agent::run_streaming(&p.path, &acfg.agent, &fresh, &mut on_event)?
+        } else {
+            res
+        };
+        Ok((res, draft.text))
     }
 
     /// Carries out one assistant action through the same routes the web app
