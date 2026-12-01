@@ -41,7 +41,7 @@ The web app is the place to run harn, not a log viewer. One server (`harn serve`
 - ✅ Board UI: drag cards between columns and within one, create and edit tasks, live card for running tasks, run detail (feed, checks, tools, context per turn)
 - ✅ Config screen: the project's `harn.toml` (checks, fixes, model, attempts) and the server's `max_parallel`
 - ⬜ Integrations as task sources (Linear, Jira, Monday): tasks carry `source` and `externalId` from day one
-- ⬜ Light theme with a Dark · Light · System switch in Settings (default: System). The colors are tokens on `:root`, but a few chips still use hard-coded dark hexes: move those to tokens first
+- ✅ Light theme: Dark · Light · System in Settings (default: System), kept in the browser
 
 ## Agents · roles and a pipeline per card 🔄
 

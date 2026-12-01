@@ -222,6 +222,8 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
             Once agents spent this much in the last 24 hours, no new card starts until older spending rolls off. Running cards
             finish. Each card can also have its own cap: <code>max_cost_usd</code> in harn.toml.
           </p>
+          <div className="form-sep" />
+          <ThemeChoice />
           {error && <p className="form-err">{error}</p>}
           <div className="actions">
             <button type="button" className="ghost" onClick={onClose}>
@@ -335,5 +337,45 @@ export function ConfirmButton({
         {label}
       </button>
     </span>
+  );
+}
+
+type Theme = "system" | "dark" | "light";
+
+function readTheme(): Theme {
+  try {
+    const t = localStorage.getItem("harn.theme");
+    return t === "light" || t === "dark" ? t : "system";
+  } catch {
+    return "system";
+  }
+}
+
+/** Applies right away and stays in this browser; the other settings are the server's. */
+function ThemeChoice() {
+  const [theme, setTheme] = useState<Theme>(readTheme);
+  const pick = (t: Theme) => {
+    setTheme(t);
+    const el = document.documentElement;
+    if (t === "system") delete el.dataset.theme;
+    else el.dataset.theme = t;
+    try {
+      if (t === "system") localStorage.removeItem("harn.theme");
+      else localStorage.setItem("harn.theme", t);
+    } catch {
+      /* private mode: the choice lasts until reload */
+    }
+  };
+  return (
+    <Choice
+      label="Theme"
+      value={theme}
+      onChange={pick}
+      options={[
+        { value: "system", label: "System", hint: "Follows the system. Saved in this browser." },
+        { value: "dark", label: "Dark", hint: "Saved in this browser." },
+        { value: "light", label: "Light", hint: "Saved in this browser." },
+      ]}
+    />
   );
 }
