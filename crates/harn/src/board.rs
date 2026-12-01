@@ -144,6 +144,19 @@ impl Task {
 }
 
 /// Short, sortable, unique within this process: base-36 millis + a counter.
+/// How a card's body is written, by the planner and by the chat: the coding
+/// agent gets the body as its task, and a person reads it to decide.
+pub const SPEC_FORMAT: &str = "Write the body in markdown, with these sections:\n\
+## Goal\n\
+One or two sentences: the outcome, and why it matters.\n\
+## Context\n\
+What exists today and where: repo-relative file paths (the agent gets the files a body names in its context), the functions or types involved, the current behaviour, and related cards or decisions.\n\
+## Acceptance criteria\n\
+A checklist (`- [ ] ...`) of observable, testable outcomes: behaviour, API or UI text, edge cases, and the tests that prove it (which file, which case). The project's checks passing is implied; don't list it.\n\
+## Out of scope\n\
+What not to touch or build in this card.\n\
+Be concrete: name the files and functions you saw in the code, not a roadmap heading. Read the code before you write the card.";
+
 pub fn new_id() -> String {
     static N: AtomicU64 = AtomicU64::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);

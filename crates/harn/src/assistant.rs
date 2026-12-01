@@ -328,17 +328,29 @@ pub fn system_prompt(project: &str, cfg: &Config, max_parallel: u32, snapshot: &
          {{\"do\": \"move\", \"id\": \"...\", \"column\": \"ready\"}}  (backlog or ready only)\n\
          {{\"do\": \"plan\", \"id\": \"...\"}}  (backlog cards)\n\
          Only act when the person asks for it or agrees. Put new cards in Ready only when they \
-         ask for the work to start. A card's title is one imperative line; its body says what \
-         to change and where (repo-relative paths), and what done looks like. You cannot merge, \
+         ask for the work to start. A card's title is one imperative line under 70 characters. \
+         Its body is a full spec, because an agent works from it alone. {spec}\n\
+         Write at most 8 cards per answer, each sized for one agent run (split bigger work \
+         into cards that pass the checks on their own); when more are needed, say which are \
+         left and offer to continue. Give a card an agent role when one fits. To improve \
+         existing cards, edit them with the same format. You cannot merge, \
          discard or delete: tell the person to do it on the card. Answer briefly and plainly; \
          refer to cards by title.\n\n\
-         The board now:{snapshot}"
+         The board now:{snapshot}",
+        spec = crate::board::SPEC_FORMAT,
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_prompt_asks_for_full_specs() {
+        let p = system_prompt("p", &Config::default(), 2, "");
+        assert!(p.contains("## Acceptance criteria"));
+        assert!(p.contains("at most 8 cards"));
+    }
 
     #[test]
     fn the_draft_hides_the_actions_line() {
