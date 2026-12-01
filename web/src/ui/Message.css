@@ -1,0 +1,94 @@
+/* Thread: a scrolling column of messages. */
+.thread { flex: 1; min-height: 0; overflow-y: auto; padding: var(--sp-18) var(--sp-20) var(--sp-12); display: flex; flex-direction: column; gap: var(--sp-14); overscroll-behavior: contain; }
+.thread-empty { text-align: center; margin: var(--sp-24) 0 0; }
+
+/* Message: a head (who, what, when) over a bubble. Yours sit on the right. */
+.msg { display: flex; flex-direction: column; gap: var(--sp-6); max-width: 88%; align-self: flex-start; min-width: 0; }
+.msg.grouped { margin-top: -8px; }
+.msg.mine { align-self: flex-end; align-items: flex-end; }
+.msg-head { display: flex; align-items: center; gap: 7px; font-size: var(--text-sm); padding: 0 var(--sp-2); }
+.msg-head b { font-weight: var(--weight-semibold); font-family: var(--mono); font-size: var(--text-xs); }
+.msg-head b.planner { color: var(--accent-fg); }
+.msg-head b.reviewer { color: var(--info); }
+.msg-head b.agent { color: var(--text); }
+.msg-head b.you { color: var(--muted); font-family: var(--sans); font-weight: var(--weight-medium); }
+.msg-head time { font-size: var(--text-3xs); color: var(--faint); }
+.msg-kind { color: var(--muted); font-size: var(--text-xs); }
+.av { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--text); }
+.av.planner { background: var(--accent); }
+.av.reviewer { background: var(--info); }
+
+/* Bubble: the message itself, tinted by who wrote it. */
+.bubble { background: var(--surface-2); border: 1px solid var(--border); border-radius: 4px var(--radius-lg) var(--radius-lg) var(--radius-lg); padding: var(--sp-10) 13px; font-size: var(--text-base); line-height: 1.55; color: var(--text-soft); min-width: 0; display: flex; flex-direction: column; gap: var(--sp-8); }
+.bubble p { margin: 0; white-space: pre-wrap; word-break: break-word; }
+.bubble.you { background: var(--accent-bg-strong); border-color: var(--accent-border); color: var(--text); border-radius: var(--radius-lg) 4px var(--radius-lg) var(--radius-lg); }
+.bubble.planner { border-color: var(--accent-border); }
+.bubble.reviewer { border-color: var(--info-border); }
+.bubble .comments { margin: 0; }
+
+/* Comments: a reviewer's points. */
+.comments { margin: var(--sp-6) 0 0; padding-left: var(--sp-18); display: flex; flex-direction: column; gap: var(--sp-4); font-size: var(--text-md); color: var(--text-soft); }
+
+/* Verdict: a review's outcome. */
+.verdict { align-self: flex-start; font: var(--weight-semibold) var(--text-xs) var(--sans); padding: var(--sp-2) 9px; border-radius: var(--radius-chip); background: var(--warn-bg); color: var(--warn); }
+.verdict.approve { background: var(--ok-bg); color: var(--ok); }
+.verdict.unknown { background: var(--border); color: var(--muted); }
+.verdict-round { font-weight: var(--weight-regular); opacity: 0.8; }
+
+.subtasks { display: flex; flex-direction: column; gap: var(--sp-4); border-top: 1px solid var(--border); padding-top: var(--sp-8); }
+.subtasks-label { font-size: var(--text-xs); color: var(--muted); }
+.run-link { align-self: flex-start; font-size: var(--text-sm); color: var(--muted); }
+.run-link:hover { color: var(--text); }
+
+/* SystemNote: a centered line from harn, red when something failed. */
+.sys { align-self: center; display: flex; align-items: baseline; gap: var(--sp-8); max-width: 92%; font-size: var(--text-sm); color: var(--muted); text-align: center; padding: var(--sp-2) 0; }
+.sys span { white-space: pre-wrap; word-break: break-word; }
+.sys time { font-size: var(--text-3xs); color: var(--faint); flex: none; }
+.sys.error { color: var(--bad-soft); background: var(--bad-bg); border: 1px solid var(--bad-border); border-radius: var(--radius-button); padding: 7px var(--sp-12); text-align: left; }
+
+/* A working bubble: typing dots and the agent's latest line. */
+.bubble.working { flex-direction: row; align-items: center; gap: var(--sp-10); background: var(--info-bg); border-color: var(--info-border); }
+.bubble.planner.working { background: var(--accent-bg); border-color: var(--accent-border); }
+.bubble.working code { font-size: var(--text-xs); color: var(--info-soft); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bubble.planner.working code { color: var(--accent-soft); }
+.typing { display: inline-flex; gap: 3px; flex: none; }
+.typing i { width: 5px; height: 5px; border-radius: 50%; background: currentColor; color: var(--info); opacity: 0.35; animation: typing var(--dur-typing) infinite ease-in-out; }
+.bubble.planner .typing i { color: var(--accent-fg); }
+.typing i:nth-child(2) { animation-delay: 0.15s; }
+.typing i:nth-child(3) { animation-delay: 0.3s; }
+@keyframes typing { 0%, 80%, 100% { opacity: 0.25; } 40% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .typing i { animation: none; opacity: 0.7; } }
+
+.msg-head .run-link { margin-left: var(--sp-4); font-size: var(--text-2xs); color: var(--subtle); }
+.msg-head .run-link:hover { color: var(--text); }
+.bubble:has(> .verdict:only-child) { padding: 0; background: none; border: 0; }
+
+/* harn, the project's assistant. */
+.av.harn, .msg-head b.harn { background: none; }
+.av.harn { background: var(--accent); border-radius: 2px; transform: rotate(45deg); width: 7px; height: 7px; }
+.msg-head b.harn { color: var(--text); }
+.bubble.harn { background: var(--surface-2); }
+.bubble.harn.working { background: var(--accent-bg); border-color: var(--accent-border); }
+.bubble.harn.working code { color: var(--accent-soft); }
+.bubble.harn .typing i { color: var(--accent-fg); }
+
+/* BoardActions: what harn did on the board, with links to the cards. */
+.acts { align-self: stretch; display: flex; flex-direction: column; gap: var(--sp-6); border: 1px solid var(--border); border-radius: var(--radius-input); padding: var(--sp-10) var(--sp-12); background: var(--bg); }
+.acts-head { display: flex; align-items: center; justify-content: space-between; font-size: var(--text-2xs); font-weight: var(--weight-semibold); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.acts-head time { font-size: var(--text-3xs); font-weight: var(--weight-regular); letter-spacing: 0; text-transform: none; color: var(--faint); }
+.act { font-size: var(--text-md); color: var(--ok); }
+.act.bad { color: var(--bad); }
+.act-cards { display: flex; flex-direction: column; gap: var(--sp-4); margin-top: var(--sp-2); }
+.act-cards .link-row { background: var(--surface); }
+
+/* A reply still being written ends in a blinking caret. */
+.bubble.streaming .md > :last-child::after,
+.bubble.streaming .md > :is(ul, ol):last-child > li:last-child::after { content: ""; display: inline-block; width: 7px; height: 1.05em; margin-left: 3px; vertical-align: -0.15em; border-radius: 2px; background: var(--accent); animation: caret var(--dur-caret) steps(1) infinite; }
+.bubble.streaming .md > :is(ul, ol):last-child::after { content: none; }
+@keyframes caret { 50% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .bubble.streaming .md > *::after { animation: none; } }
+
+@media (max-width: 760px) {
+  .thread { padding: var(--sp-16) var(--sp-16) var(--sp-10); }
+  .msg { max-width: 94%; }
+}

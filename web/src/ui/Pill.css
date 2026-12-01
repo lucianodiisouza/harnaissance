@@ -1,0 +1,30 @@
+/* Pill: a rounded label in a tone (status, column, mode). */
+.pill { display: inline-flex; align-items: center; gap: var(--sp-6); padding: var(--sp-2) var(--sp-10); border-radius: var(--radius-chip); font-size: var(--text-xs); font-weight: var(--weight-medium); white-space: nowrap; }
+.pill--compact { font: var(--weight-medium) var(--text-xs) var(--sans); }
+.pill--outline { border: 1px solid transparent; }
+.pill--ok { color: var(--ok); background: var(--ok-bg); border-color: var(--ok-border); }
+.pill--bad { color: var(--bad); background: var(--bad-bg); border-color: var(--bad-border); }
+.pill--info { color: var(--info); background: var(--info-bg); border-color: var(--info-border); }
+.pill--warn { color: var(--warn); background: var(--warn-bg); border-color: var(--warn-border); }
+.pill--accent { color: var(--accent-fg); background: var(--accent-bg); border-color: var(--accent-border); }
+.pill--neutral { background: var(--surface-2); border-color: var(--border); }
+.pill--ghost { color: var(--muted); border-color: var(--border); }
+
+/* Chip: a data token in mono (a model, a tool and its count). */
+.chip { font: var(--text-xs) var(--mono); padding: var(--sp-2) var(--sp-8); border-radius: var(--radius-chip); background: var(--border); }
+.chip--md { padding: 3px var(--sp-10); }
+.chip--muted { color: var(--muted); }
+.chip b { color: var(--accent-fg); font-weight: var(--weight-medium); margin-left: var(--sp-4); }
+.chips { display: flex; flex-wrap: wrap; gap: var(--sp-6); }
+
+/* Tag: a small square label on a card or a row (project, agent role). */
+.tag { font: var(--weight-medium) var(--text-3xs) var(--mono); border: 1px solid; border-radius: var(--radius-xs); padding: 0 var(--sp-6); }
+.tag--sm { padding: 1px 7px; }
+.tag--accent { color: var(--accent-fg); background: var(--accent-bg); border-color: var(--accent-border); }
+.tag--neutral { color: var(--muted); background: var(--surface-2); border-color: var(--border); }
+.tag--sans { font-family: var(--sans); }
+
+/* Badge: a count in the sidebar. */
+.badge { display: inline-flex; align-items: center; gap: var(--sp-4); font: var(--weight-medium) var(--text-3xs) var(--mono); padding: 1px 7px; border-radius: var(--radius-chip); background: var(--warn-bg); color: var(--warn); }
+.badge--info { background: var(--info-bg); color: var(--info); }
+.badge .pulse { width: 5px; height: 5px; background: currentColor; }

@@ -1,0 +1,13 @@
+/* Dot: a column's color. Pulse: something is live. */
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; background: var(--muted); flex: none; }
+.dot.backlog { background: var(--fill-strong); }
+.dot.ready { background: var(--text); }
+.dot.running { background: var(--info); }
+.dot.review { background: var(--accent); }
+.dot.failed { background: var(--bad); }
+.dot.done { background: var(--ok); }
+
+.pulse { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); animation: pulse var(--dur-pulse) ease-in-out infinite; }
+.pulse--current { background: currentColor; }
+@keyframes pulse { 50% { opacity: 0.25; } }
+@media (prefers-reduced-motion: reduce) { .pulse { animation: none; } }

@@ -1,0 +1,7 @@
+/* Choice: a row of pills, one selected. The UI's select. */
+.choice { display: flex; flex-wrap: wrap; gap: var(--sp-6); }
+.choice-item { padding: var(--sp-6) var(--sp-12); border-radius: var(--radius-chip); background: var(--bg); border: 1px solid var(--border); color: var(--muted); font: var(--weight-medium) var(--text-md) var(--sans); min-height: 32px; cursor: pointer; }
+.choice-item.on { color: var(--bg); background: var(--text); border-color: var(--text); }
+.choice-item:hover { border-color: var(--border-strong); }
+.choice-item:hover:not(.on) { color: var(--text); }
+.choice-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

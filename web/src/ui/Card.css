@@ -1,0 +1,10 @@
+/* Card: the surface every section of a page sits on. */
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-card); padding: var(--sp-18) var(--sp-20); margin-bottom: var(--sp-16); }
+.card:has(> table) { overflow-x: auto; }
+
+/* Metric: one number with its label, in a grid of them. */
+.metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: var(--sp-12); margin-bottom: var(--sp-16); }
+.metric { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-card); padding: var(--sp-14) var(--sp-18); display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0; }
+.metric span { color: var(--muted); font-size: var(--text-xs); }
+.metric strong { font: var(--weight-medium) var(--text-6xl)/1.2 var(--mono); letter-spacing: -0.02em; }
+.metric small { color: var(--muted); font: var(--text-2xs) var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

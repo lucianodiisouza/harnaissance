@@ -1,0 +1,17 @@
+/* Tabs. pill: a page's views (links). line: sections of a panel. chips: a scrolling row (the phone board's columns). */
+.tabs-pill { display: flex; gap: var(--sp-2); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-chip); padding: 3px; }
+.tabs-pill .tab { padding: 5px var(--sp-14); border-radius: var(--radius-chip); color: var(--muted); font-weight: var(--weight-medium); font-size: var(--text-md); }
+.tabs-pill .tab:hover { color: var(--text); }
+.tabs-pill .tab.on { background: var(--text); color: var(--bg); }
+
+.tabs-line { display: flex; gap: var(--sp-2); }
+.tabs-line .tab { background: transparent; border: 0; border-bottom: 2px solid transparent; border-radius: 0; color: var(--muted); font: var(--weight-medium) var(--text-md) var(--sans); padding: var(--sp-8) var(--sp-10) var(--sp-10); min-height: 40px; cursor: pointer; }
+.tabs-line .tab:hover { border-color: var(--border-strong); }
+.tabs-line .tab:hover:not(.on) { color: var(--text); background: transparent; }
+.tabs-line .tab.on { color: var(--text); border-bottom-color: var(--accent); }
+
+.tabs-chips { display: flex; gap: var(--sp-6); overflow-x: auto; scrollbar-width: none; }
+.tabs-chips::-webkit-scrollbar { display: none; }
+.tabs-chips .tab { flex: none; display: inline-flex; align-items: center; gap: 7px; min-height: 36px; padding: var(--sp-6) var(--sp-12); border-radius: var(--radius-chip); background: var(--surface); border: 1px solid var(--border); color: var(--muted); font: var(--weight-medium) var(--text-md) var(--sans); cursor: pointer; }
+.tabs-chips .tab:hover { border-color: var(--border-strong); }
+.tabs-chips .tab.on { background: var(--text); border-color: var(--text); color: var(--bg); }
