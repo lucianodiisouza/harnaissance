@@ -33,13 +33,13 @@ Goal: cut tokens per task, measured by the eval suite.
 
 The web app is the place to run harn, not a log viewer. One server (`harn serve`) manages several projects (git repos); each project has its own kanban board, and an "All" board shows every project's cards together.
 
-- ⬜ Project registry (`~/.harn/projects.json`, `HARN_HOME` overrides): add a repo by path, remove it
-- ⬜ Tasks per project in `<repo>/.harn/board/` (never committed): title, body, status, order, branch, runs, cost
-- ⬜ Columns: Backlog → Ready → Running → Review → Done, plus Failed. Backlog is free to edit; Ready is the queue
-- ⬜ `harn serve`: HTTP API over projects, tasks, runs and evals, plus a worker that takes Ready tasks in order, up to `max_parallel` agents at once
-- ⬜ Review: diff of the branch against its base; merge, discard, or retry
-- ⬜ Board UI: drag cards between columns and within one, create and edit tasks, live card for running tasks, run detail (feed, checks, tools, context per turn)
-- ⬜ Config screen: the project's `harn.toml` (checks, fixes, model, attempts) and the server's `max_parallel`
+- ✅ Project registry (`~/.harn/projects.json`, `HARN_HOME` overrides): add a repo by path, remove it
+- ✅ Tasks per project in `<repo>/.harn/board/` (never committed): title, body, status, order, branch, runs, cost
+- ✅ Columns: Backlog → Ready → Running → Review → Done, plus Failed. Backlog is free to edit; Ready is the queue
+- ✅ `harn serve`: HTTP API over projects, tasks, runs and evals, plus a worker that takes Ready tasks in order, up to `max_parallel` agents at once
+- ✅ Review: diff of the branch against its base; merge, discard, or retry
+- ✅ Board UI: drag cards between columns and within one, create and edit tasks, live card for running tasks, run detail (feed, checks, tools, context per turn)
+- ✅ Config screen: the project's `harn.toml` (checks, fixes, model, attempts) and the server's `max_parallel`
 - ⬜ Request changes from Review: a comment becomes the next attempt's prompt on the same branch
 - ⬜ Integrations as task sources (Linear, Jira, Monday): tasks carry `source` and `externalId` from day one
 

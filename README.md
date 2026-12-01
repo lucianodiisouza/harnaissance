@@ -101,15 +101,29 @@ Builds or updates a hash index of the repository at `.harn/index.json`: for ever
 
 It also renders a compact markdown map from that index to `.harn/index.md`, one line per file (path, line count and symbols, test helpers under `mod tests` dropped, capped at 40 symbols). `harn run` regenerates this map for the task's worktree before the first attempt and includes it in the context pack right after the rules files, so the agent stops exploring the repo with `cat`, `ls` and `grep` to find things the map already shows.
 
-## Dashboard
+## Board (`harn serve` + `web/`)
 
-A local web panel over `.harn/`: every run with status, attempts, tokens and cost; a run page with the live agent feed, checks, tool calls and context size per turn; and the eval history compared with the first run. It reads the files only and refreshes every couple of seconds, so you can watch a run while it happens.
+The web app is where you organize and run the work. `harn serve` manages several projects (git repositories); each has its own kanban board, and an "All projects" board shows every card together.
+
+| Column | What happens |
+|---|---|
+| Backlog | Drafts. Edit, reorder, nothing runs. |
+| Ready | The queue. A worker takes cards from the top, up to `maxParallel` agents at once across all projects (Settings, default 2). |
+| Running | `harn run` on the card's title and details. The card shows the agent's latest action; open it for the live feed. |
+| Review | Checks passed. Open the card for the diff, then Merge (into the branch checked out in the repo) or Discard back to the backlog. |
+| Failed | Out of attempts, agent error, or the server stopped. Edit and Retry, or Discard. |
+| Done | Merged. |
+
+Drag cards between Backlog and Ready and within them; the other moves happen on their own or through the card's buttons. Each project also has a Config tab (its `harn.toml`) and an Evals tab.
 
 ```sh
-cd web && npm install && npm run dev   # http://localhost:7777
+cargo run -q -- serve            # API + worker on 127.0.0.1:7778
+cd web && npm install && npm run dev   # board on http://localhost:7777
 ```
 
-It reads the repository it lives in. Set `HARN_ROOT=/path/to/repo` to point it at another one.
+Or build the web app once and let harn serve it: `cd web && npm run build`, then `harn serve --web web/dist` and open http://127.0.0.1:7778.
+
+Projects live in `~/.harn/projects.json` (`HARN_HOME` overrides). Each project's cards are JSON files in its own `.harn/board/`, never committed.
 
 ## Development
 
