@@ -69,9 +69,9 @@ export function Run({ project, log }: { project: string; log: string }) {
       <div className={feed.length || s.status === "running" ? "split" : ""}>
         {(feed.length > 0 || s.status === "running") && <Feed feed={feed} live={s.status === "running"} />}
         <div className="col">
-          {attempts.map((a) => (
-            <Attempt key={a.n} a={a} />
-          ))}
+          {events
+            .filter((e) => e.event === "attempt" || e.event === "review")
+            .map((e) => (e.event === "review" ? <ReviewCard key={`r${e.round}`} r={e} /> : <Attempt key={e.n} a={e} />))}
           {attempts.length === 0 && <p className="muted card">First attempt in progress…</p>}
         </div>
       </div>
@@ -104,15 +104,42 @@ export function Feed({ feed, live }: { feed: RunEvent[]; live: boolean }) {
           const line = String(e.line);
           const kind = line.startsWith("→") ? "tool" : line.startsWith("✗") ? "err" : "say";
           const prev = feed[i - 1];
+          const mark = (x: RunEvent) =>
+            `${x.role ?? "agent"} · ${x.round ? `review ${x.round}` : `attempt ${x.attempt}`}`;
           return (
             <div key={i} className={`line ${kind}`}>
-              {(!prev || prev.attempt !== e.attempt) && <div className="attempt-mark">attempt {e.attempt}</div>}
+              {(!prev || mark(prev) !== mark(e)) && (
+                <div className={`attempt-mark ${e.round ? "reviewer" : ""}`}>{mark(e)}</div>
+              )}
               <time>{clock(e.ts_ms)}</time>
               <span>{line.replace(/^[→✗│]\s?/, "")}</span>
             </div>
           );
         })}
       </div>
+    </section>
+  );
+}
+
+function ReviewCard({ r }: { r: RunEvent }) {
+  const comments: string[] = r.comments ?? [];
+  return (
+    <section className="card">
+      <h2>
+        Review {r.round}
+        <span className={r.verdict === "approve" ? "ok" : "bad"}>
+          {r.verdict === "approve" ? "approved" : r.verdict === "changes" ? "changes requested" : "no verdict"}
+        </span>
+        <span className="tag">{r.role}</span>
+        <span className="muted">{usd(r.agent?.total_cost_usd ?? 0)}</span>
+      </h2>
+      {comments.length > 0 && (
+        <ul className="comments">
+          {comments.map((c, i) => (
+            <li key={i}>{c}</li>
+          ))}
+        </ul>
+      )}
     </section>
   );
 }

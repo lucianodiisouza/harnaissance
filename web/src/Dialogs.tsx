@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { api, type Column, type Project, type Settings } from "./api";
+import { api, useAgents, type Column, type Project, type Settings } from "./api";
 
 export function Modal({
   title,
@@ -63,10 +63,12 @@ export function NewTask({
   const [pid, setPid] = useState(project ?? projects[0]?.id ?? "");
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
+  const [agent, setAgent] = useState("");
+  const agents = useAgents(pid);
   const { busy, error, run } = useSubmit();
   const create = (column: Column) =>
     run(async () => {
-      await api("POST", "/api/tasks", { project: pid, title, body, column });
+      await api("POST", "/api/tasks", { project: pid, title, body, column, agent: agent || null });
       onCreated();
     });
   return (
@@ -78,17 +80,13 @@ export function NewTask({
           create("backlog");
         }}
       >
-        {!project && (
-          <label>
-            Project
-            <select value={pid} onChange={(e) => setPid(e.target.value)}>
-              {projects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-          </label>
+        {!project && projects.length > 1 && (
+          <Choice
+            label="Project"
+            value={pid}
+            onChange={setPid}
+            options={projects.map((p) => ({ value: p.id, label: p.name }))}
+          />
         )}
         <label>
           Title
@@ -100,7 +98,9 @@ export function NewTask({
           />
         </label>
         <label>
-          Details <span className="muted">optional</span>
+          <span>
+            Details <span className="opt">· optional</span>
+          </span>
           <textarea
             rows={7}
             value={body}
@@ -108,6 +108,7 @@ export function NewTask({
             placeholder="What done looks like, files to look at, constraints. Paths named here go into the agent's context."
           />
         </label>
+        <AgentPicker agents={agents} value={agent} onChange={setAgent} />
         {error && <p className="form-err">{error}</p>}
         <div className="actions">
           <button type="button" className="ghost" onClick={onClose}>
@@ -149,7 +150,9 @@ export function AddProject({ onClose, onAdded }: { onClose: () => void; onAdded:
           />
         </label>
         <label>
-          Name <span className="muted">optional, defaults to the folder name</span>
+          <span>
+            Name <span className="opt">· optional, defaults to the folder name</span>
+          </span>
           <input value={name} onChange={(e) => setName(e.target.value)} />
         </label>
         <p className="muted small">
@@ -212,5 +215,106 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
         </form>
       )}
     </Modal>
+  );
+}
+
+/** A row of selectable pills; the selected one's hint shows underneath. */
+export function Choice<T extends string>({
+  label,
+  options,
+  value,
+  onChange,
+}: {
+  label: string;
+  options: { value: T; label: string; hint?: string }[];
+  value: T;
+  onChange: (v: T) => void;
+}) {
+  const hint = options.find((o) => o.value === value)?.hint;
+  return (
+    <div className="field">
+      <span className="field-label">{label}</span>
+      <div className="choice" role="radiogroup" aria-label={label}>
+        {options.map((o) => (
+          <button
+            key={o.value}
+            type="button"
+            role="radio"
+            aria-checked={o.value === value}
+            className={`choice-item ${o.value === value ? "on" : ""}`}
+            onClick={() => onChange(o.value)}
+          >
+            {o.label}
+          </button>
+        ))}
+      </div>
+      {hint && <span className="field-hint">{hint}</span>}
+    </div>
+  );
+}
+
+/** Agent picker: the base agent plus the project's implementing roles. */
+export function AgentPicker({
+  agents,
+  value,
+  onChange,
+}: {
+  agents: ReturnType<typeof useAgents>;
+  value: string;
+  onChange: (v: string) => void;
+}) {
+  const roles = agents?.agents.filter((a) => a.implements) ?? [];
+  if (!agents || roles.length === 0) return null;
+  return (
+    <Choice
+      label="Agent"
+      value={value}
+      onChange={onChange}
+      options={[
+        { value: "", label: "Default", hint: "The base [agent] from harn.toml." },
+        ...roles.map((a) => ({ value: a.name, label: a.name, hint: a.description || undefined })),
+      ]}
+    />
+  );
+}
+
+/** A destructive button that asks inline instead of a browser dialog. */
+export function ConfirmButton({
+  label,
+  question,
+  onConfirm,
+  disabled,
+}: {
+  label: string;
+  question: string;
+  onConfirm: () => void;
+  disabled?: boolean;
+}) {
+  const [asking, setAsking] = useState(false);
+  if (!asking) {
+    return (
+      <button type="button" className="ghost danger" disabled={disabled} onClick={() => setAsking(true)}>
+        {label}
+      </button>
+    );
+  }
+  return (
+    <span className="confirm">
+      <span className="confirm-q">{question}</span>
+      <button type="button" className="ghost" onClick={() => setAsking(false)}>
+        Cancel
+      </button>
+      <button
+        type="button"
+        className="danger-solid"
+        disabled={disabled}
+        onClick={() => {
+          setAsking(false);
+          onConfirm();
+        }}
+      >
+        {label}
+      </button>
+    </span>
   );
 }

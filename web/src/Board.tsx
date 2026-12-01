@@ -216,8 +216,29 @@ function Card({
       onDragOver={onDragOver}
       onClick={onOpen}
     >
-      {project && <span className="proj">{project}</span>}
+      {(project || t.agent) && (
+        <div className="chips-row">
+          {project && <span className="proj">{project}</span>}
+          {t.agent && <span className="role">{t.agent}</span>}
+        </div>
+      )}
       <h3>{t.title}</h3>
+      {t.planning && (
+        <div className="status-line planning">
+          <i className="pulse" />
+          planner is writing the spec
+        </div>
+      )}
+      {t.feedback && t.column === "ready" && <div className="status-line feedback">change request: {t.feedback}</div>}
+      {t.column === "review" && t.review && (
+        <div className={`status-line ${t.review.verdict === "approve" ? "approved" : "changes"}`}>
+          {t.review.verdict === "approve"
+            ? `reviewer approved`
+            : t.review.verdict === "changes"
+              ? `reviewer still has ${t.review.comments.length} comment${t.review.comments.length === 1 ? "" : "s"}`
+              : "reviewer gave no verdict"}
+        </div>
+      )}
       {t.column === "running" && <LiveLine t={t} />}
       {t.column === "failed" && t.error && <p className="card-err">{t.error}</p>}
       {(t.attempts > 0 || t.branch) && (
@@ -241,11 +262,13 @@ function LiveLine({ t }: { t: Task }) {
   );
   const line = data?.summary.lastLine ?? "starting…";
   const attempt = data?.summary.attempts;
+  const last = [...(data?.events ?? [])].reverse().find((e) => e.event === "feed");
+  const who = last?.round ? `reviewer · round ${last.round}` : data ? `attempt ${(attempt ?? 0) + 1}` : null;
   return (
     <div className="live-line">
       <i className="pulse" />
       <code>{line.replace(/^[→✗│]\s?/, "")}</code>
-      {data ? <small>attempt {(attempt ?? 0) + 1}</small> : null}
+      {who ? <small>{who}</small> : null}
     </div>
   );
 }

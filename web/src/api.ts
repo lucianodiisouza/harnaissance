@@ -78,6 +78,24 @@ export type Task = {
   attempts: number;
   tokens: number;
   costUsd: number;
+  agent: string | null;
+  planning: boolean;
+  review: { verdict: "approve" | "changes" | "unknown"; comments: string[]; round: number } | null;
+  feedback: string | null;
+  parent: string | null;
+};
+
+export type AgentProfile = {
+  name: string;
+  description: string;
+  model: string | null;
+  builtin: boolean;
+  implements: boolean;
+};
+
+export type AgentsInfo = {
+  agents: AgentProfile[];
+  review: { enabled: boolean; agent: string; maxRounds: number };
 };
 
 export type Project = {
@@ -134,4 +152,22 @@ export function usePoll<T>(
     };
   }, [url, ms, tick]);
   return { data, error, reload: () => setTick((n) => n + 1) };
+}
+
+/** The project's agent profiles and review setup, loaded once per project. */
+export function useAgents(project: string | null): AgentsInfo | null {
+  const [info, setInfo] = useState<AgentsInfo | null>(null);
+  useEffect(() => {
+    setInfo(null);
+    if (!project || project === "all") return;
+    let alive = true;
+    api<AgentsInfo>("GET", `/api/projects/${encodeURIComponent(project)}/agents`).then(
+      (r) => alive && setInfo(r),
+      () => {},
+    );
+    return () => {
+      alive = false;
+    };
+  }, [project]);
+  return info;
 }

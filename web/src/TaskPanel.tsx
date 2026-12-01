@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { api, usePoll, type RunDetail, type Task } from "./api";
-import { ago, tokens, usd } from "./format";
+import { api, useAgents, usePoll, type RunDetail, type Task } from "./api";
+import { AgentPicker, ConfirmButton } from "./Dialogs";
+import { ago, clock, tokens, usd } from "./format";
 import { COLUMNS } from "./Board";
 import { Feed } from "./Run";
 
@@ -47,9 +48,18 @@ function Body({
   onClose: () => void;
   onChange: () => void;
 }) {
-  const editable = t.column === "backlog" || t.column === "ready" || t.column === "failed";
+  const editable = (t.column === "backlog" || t.column === "ready" || t.column === "failed") && !t.planning;
   const [title, setTitle] = useState(t.title);
   const [body, setBody] = useState(t.body);
+  const [change, setChange] = useState("");
+  const agents = useAgents(t.project);
+  // The planner rewrites the card; show its version once it is done.
+  useEffect(() => {
+    if (!t.planning) {
+      setTitle(t.title);
+      setBody(t.body);
+    }
+  }, [t.planning, t.title, t.body]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const dirty = title !== t.title || body !== t.body;
@@ -80,6 +90,12 @@ function Body({
           {col.label}
         </span>
         {projectName && <span className="muted small">{projectName}</span>}
+        {t.agent && <span className="role-chip">{t.agent}</span>}
+        {agents?.review.enabled && (
+          <span className="meta-chip" title={`After the checks pass, the ${agents.review.agent} agent reads the diff (up to ${agents.review.maxRounds} rounds).`}>
+            review on
+          </span>
+        )}
         <span className="spacer" />
         <button className="icon" onClick={onClose} aria-label="Close">
           ×
@@ -105,6 +121,46 @@ function Body({
           </>
         )}
 
+        {editable && (
+          <AgentPicker agents={agents} value={t.agent ?? ""} onChange={(v) => act("PATCH", "", { agent: v })} />
+        )}
+
+        {t.planning && (
+          <div className="status-line planning big">
+            <i className="pulse" />
+            The planner is reading the repo and rewriting this card.
+          </div>
+        )}
+        {t.parent && (
+          <p className="muted small">
+            Split from{" "}
+            <a className="link" href={`#/p/${proj}/t/${t.parent}`}>
+              its parent card
+            </a>{" "}
+            by the planner.
+          </p>
+        )}
+        {t.feedback && (
+          <div className="note">
+            <b>Change request</b>
+            <p>{t.feedback}</p>
+          </div>
+        )}
+        {t.review && (t.column === "review" || t.column === "done") && (
+          <div className={`note ${t.review.verdict === "approve" ? "ok-note" : "warn-note"}`}>
+            <b>
+              Reviewer {t.review.verdict === "approve" ? "approved" : t.review.verdict === "changes" ? "asked for changes" : "gave no verdict"}
+              <span className="muted"> · round {t.review.round}</span>
+            </b>
+            {t.review.comments.length > 0 && (
+              <ul className="comments">
+                {t.review.comments.map((c, i) => (
+                  <li key={i}>{c}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
         {t.error && <pre className="errors boxed">{t.error}</pre>}
         {error && <p className="form-err">{error}</p>}
 
@@ -115,8 +171,13 @@ function Body({
             </button>
           )}
           {t.column === "backlog" && (
-            <button className="primary" disabled={busy} onClick={() => move("ready")}>
+            <button className="primary" disabled={busy || t.planning} onClick={() => move("ready")}>
               Queue it
+            </button>
+          )}
+          {t.column === "backlog" && (
+            <button disabled={busy || t.planning || dirty} onClick={() => act("POST", "/plan")} title="The planner reads the repo and rewrites this card as a spec; big requests become several cards.">
+              {t.planning ? "Planning…" : "Plan with planner"}
             </button>
           )}
           {t.column === "ready" && (
@@ -141,13 +202,12 @@ function Body({
           )}
           <span className="spacer" />
           {t.column !== "running" && (
-            <button
-              className="ghost danger"
+            <ConfirmButton
+              label="Delete"
+              question="Delete the card, its branch and worktree?"
               disabled={busy}
-              onClick={() => confirm("Delete this task? Its branch and worktree go too.") && act("DELETE", "", undefined, true)}
-            >
-              Delete
-            </button>
+              onConfirm={() => act("DELETE", "", undefined, true)}
+            />
           )}
         </div>
 
@@ -177,18 +237,43 @@ function Body({
 
         {t.column === "running" && t.runs.length > 0 && <LiveRun project={t.project} log={t.runs[t.runs.length - 1]} />}
         {t.column === "review" && <DiffView id={t.id} />}
+        {t.column === "review" && (
+          <section className="form change-box">
+            <h3>Request changes</h3>
+            <label>
+              <textarea
+                rows={3}
+                value={change}
+                placeholder="What should change. The agent continues on the same branch with this."
+                onChange={(e) => setChange(e.target.value)}
+              />
+            </label>
+            <div className="actions left">
+              <button disabled={busy || !change.trim()} onClick={() => act("POST", "/changes", { text: change })}>
+                Send back to the agent
+              </button>
+            </div>
+          </section>
+        )}
+
 
         {t.runs.length > 0 && (
           <section>
             <h3>Runs</h3>
             <ul className="run-list">
-              {[...t.runs].reverse().map((r) => (
-                <li key={r}>
-                  <a href={`#/p/${proj}/runs/${encodeURIComponent(r)}`}>
-                    <code>{r}</code> →
-                  </a>
-                </li>
-              ))}
+              {[...t.runs].reverse().map((r) => {
+                const ts = Number(r.split("-")[0]);
+                const planner = r.slice(String(ts).length + 1).startsWith("plan-");
+                return (
+                  <li key={r}>
+                    <a href={`#/p/${proj}/runs/${encodeURIComponent(r)}`}>
+                      <span className={`run-kind ${planner ? "planner" : ""}`}>{planner ? "planner" : t.agent ?? "implementer"}</span>
+                      <span className="run-when">{ts ? `${clock(ts)} · ${ago(ts)}` : r}</span>
+                      <span className="run-go">Open run →</span>
+                    </a>
+                  </li>
+                );
+              })}
             </ul>
           </section>
         )}
@@ -216,9 +301,9 @@ function DiffView({ id }: { id: string }) {
       <h3>Changes</h3>
       <pre className="stat">{diff.stat || "No changes."}</pre>
       {diff.patch && (
-        <pre className="diff">
+        <div className="diff">
           {diff.patch.split("\n").map((l, i) => (
-            <span
+            <div
               key={i}
               className={
                 l.startsWith("+++") || l.startsWith("---") || l.startsWith("diff ") || l.startsWith("index ")
@@ -232,11 +317,10 @@ function DiffView({ id }: { id: string }) {
                         : ""
               }
             >
-              {l}
-              {"\n"}
-            </span>
+              {l || " "}
+            </div>
           ))}
-        </pre>
+        </div>
       )}
     </section>
   );

@@ -1,11 +1,13 @@
 import { useEffect, useState } from "react";
-import { api } from "./api";
+import { api, useAgents } from "./api";
+import { ConfirmButton } from "./Dialogs";
 
 export function ConfigPage({ project, onRemoved }: { project: string; onRemoved: () => void }) {
   const url = `/api/projects/${encodeURIComponent(project)}/config`;
   const [text, setText] = useState<string | null>(null);
   const [saved, setSaved] = useState("");
   const [status, setStatus] = useState<{ ok: boolean; msg: string } | null>(null);
+  const agents = useAgents(project);
   useEffect(() => {
     api<{ text: string }>("GET", url).then((r) => {
       setText(r.text);
@@ -60,19 +62,44 @@ export function ConfigPage({ project, onRemoved }: { project: string; onRemoved:
         </div>
       </section>
       <section className="card">
+        <h2>
+          Agents <span className="muted">roles a card can be given</span>
+        </h2>
+        <div className="agent-list">
+          {agents?.agents.map((a) => (
+            <div key={a.name} className="agent-item">
+              <code className="role-name">{a.name}</code>
+              <span>{a.description || <span className="muted">no description</span>}</span>
+              <span className="muted small">{a.builtin ? "built in" : "harn.toml"}{a.model ? ` · ${a.model}` : ""}</span>
+            </div>
+          ))}
+        </div>
+        <p className="muted small">
+          Review is {agents?.review.enabled ? <b className="ok">on</b> : "off"}. Add a role or turn review on in harn.toml:
+        </p>
+        <pre className="snippet">{`[agents.web]
+description = "Frontend: React, the design tokens"
+prompt = "Use the tokens in web/src/styles.css; no new colors."
+skills = ["docs/web.md"]          # files added to its context
+checks = ["cd web && npx tsc --noEmit"]
+model = "sonnet"
+
+[review]
+enabled = true                    # the reviewer reads the diff after the checks
+max_rounds = 1`}</pre>
+      </section>
+      <section className="card">
         <h2>Remove project</h2>
         <p className="muted small">harn forgets this project. The repository and its .harn/ folder stay where they are.</p>
         <div className="actions left">
-          <button
-            className="ghost danger"
-            onClick={async () => {
-              if (!confirm("Remove this project from harn?")) return;
+          <ConfirmButton
+            label="Remove project"
+            question="harn forgets it; the repo stays."
+            onConfirm={async () => {
               await api("DELETE", `/api/projects/${encodeURIComponent(project)}`);
               onRemoved();
             }}
-          >
-            Remove project
-          </button>
+          />
         </div>
       </section>
     </div>
