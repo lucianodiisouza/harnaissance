@@ -206,6 +206,10 @@ pub fn agent_config(cfg: &Config) -> Config {
             .extra_args
             .extend(["--tools".into(), CHAT_TOOLS.into()]);
     }
+    // Nor the person's MCP servers.
+    if !has(&c, "--strict-mcp-config") {
+        c.agent.extra_args.push("--strict-mcp-config".into());
+    }
     if !has(&c, PARTIAL) {
         c.agent.extra_args.push(PARTIAL.into());
     }
@@ -362,6 +366,7 @@ mod tests {
         let args = c.agent.extra_args.join(" ");
         assert!(args.contains("--tools Read,Grep,Glob,Bash"), "{args}");
         assert!(args.contains("--include-partial-messages"), "{args}");
+        assert!(args.contains("--strict-mcp-config"), "{args}");
         assert_eq!(agent_config(&c).agent.extra_args, c.agent.extra_args);
     }
 
