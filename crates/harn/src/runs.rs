@@ -63,6 +63,11 @@ pub fn summary(path: &Path, events: &[Value]) -> Value {
     let start = find("run_start");
     let end = find("run_end");
     let attempts: Vec<&Value> = events.iter().filter(|e| e["event"] == "attempt").collect();
+    // Every agent call: implementer attempts and reviewer rounds.
+    let calls: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["event"] == "attempt" || e["event"] == "review")
+        .collect();
     let mtime = std::fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
@@ -72,17 +77,17 @@ pub fn summary(path: &Path, events: &[Value]) -> Value {
 
     let mut usage = serde_json::Map::new();
     for k in USAGE_KEYS {
-        let n: u64 = attempts
+        let n: u64 = calls
             .iter()
             .map(|a| a["agent"]["usage"][k].as_u64().unwrap_or(0))
             .sum();
         usage.insert(k.into(), json!(n));
     }
-    let cost: f64 = attempts
+    let cost: f64 = calls
         .iter()
         .map(|a| a["agent"]["total_cost_usd"].as_f64().unwrap_or(0.0))
         .sum();
-    let turns: u64 = attempts
+    let turns: u64 = calls
         .iter()
         .map(|a| a["agent"]["num_turns"].as_u64().unwrap_or(0))
         .sum();
