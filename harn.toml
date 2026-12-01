@@ -19,3 +19,8 @@ allowed_tools = ["Bash(cargo *)", "Bash(git status *)", "Bash(git diff *)"]
 [review]
 enabled = true
 max_rounds = 1
+
+# Cards the planner wrote go straight to Ready; merging stays with a person.
+[autopilot]
+queue = true
+land = "review"
