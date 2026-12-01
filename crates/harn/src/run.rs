@@ -53,6 +53,10 @@ pub fn system_prompt(branch: &str, cfg: &Config, ctx: &str) -> String {
          Do not commit, push or switch branches: harn runs the checks and commits when they pass.\n\
          The task is done when all of these commands succeed:\n{checks}\
          Keep changes minimal and focused on the task.\n\
+         Do not run that list yourself before stopping: harn runs it as soon as you stop \
+         and sends you only the errors, and formatting is applied automatically. A quick \
+         `cargo build` or one targeted test while you work is fine.\n\
+         Make independent edits in the same turn instead of one per turn.\n\
          The context below has a map of the repository (`.harn/index.md`: every file with \
          its symbols) and the full current contents of each `<file>` entry. Do not read \
          those entries again, and use the map instead of exploring with ls, find or grep. \
@@ -280,6 +284,7 @@ mod tests {
         let p = system_prompt("harn/x", &Config::default(), "CTX");
         assert!(p.contains("- `cargo test`\n"));
         assert!(p.contains("branch `harn/x`"));
+        assert!(p.contains("Do not run that list yourself"));
         assert!(p.ends_with("CTX"));
     }
 
