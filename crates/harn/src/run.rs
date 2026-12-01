@@ -84,14 +84,41 @@ fn commit_message(task: &str, attempt: u32, log: &Path) -> String {
     format!("harn: {title}\n\nTask: {task}\n\nHarn-Attempt: {attempt}\nHarn-Run: {log_name}\n")
 }
 
+/// Where a run lives, known as soon as its worktree and log exist.
+#[derive(Debug, Clone)]
+pub struct Started {
+    pub branch: String,
+    pub worktree: PathBuf,
+    pub base: String,
+    pub log: PathBuf,
+}
+
 /// Runs `task` in the repo containing `cwd`. `base` is the revision the task
 /// branch starts from (defaults to HEAD when `None`). Progress goes to stderr.
 pub fn run(cwd: &Path, task: &str, cfg: &Config, base: Option<&str>) -> Result<Summary> {
+    run_observed(cwd, task, cfg, base, &mut |_| {})
+}
+
+/// Like [`run`], calling `on_start` once the branch and run log exist, so a
+/// caller (the board) can link to the run while it happens.
+pub fn run_observed(
+    cwd: &Path,
+    task: &str,
+    cfg: &Config,
+    base: Option<&str>,
+    on_start: &mut dyn FnMut(&Started),
+) -> Result<Summary> {
     let root = git::repo_root(cwd)?;
     let base = git::resolve_rev(&root, base.unwrap_or("HEAD"))?;
     let slug = slugify(task);
     let wt = git::create_worktree(&root, &slug, &base)?;
     let mut log = RunLog::create(&root, &slug)?;
+    on_start(&Started {
+        branch: wt.branch.clone(),
+        worktree: wt.path.clone(),
+        base: wt.base.clone(),
+        log: log.path.clone(),
+    });
     index::update(&wt.path)?;
     let map_bytes = std::fs::metadata(index::md_path(&wt.path))
         .map(|m| m.len())
