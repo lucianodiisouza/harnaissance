@@ -57,8 +57,8 @@ A role is not a persona: it is what the agent gets and may do. Profiles live in 
 
 ## Conversation and mobile 🔄
 
-- ⬜ Card conversation: one thread per card with your messages, the planner's spec, each run's summary, the reviewer's comments and status changes. A message goes to whoever holds the card (planner in Backlog, change request in Review, fix in Failed)
-- ⬜ Mobile layout: one column at a time with a column switcher, full-screen card thread
+- ✅ Card conversation: one thread per card with your messages, the planner's spec, each run's summary, the reviewer's comments and status changes. A message goes to whoever holds the card (planner in Backlog, change request in Review, fix in Failed)
+- ✅ Mobile layout: one column at a time with a column switcher, full-screen card thread
 - ⬜ Project chat ("harn" itself) with past sessions: create and move cards, ask what is running, what it cost; its tools are harn's API, it does not touch code
 - ⬜ Installable (PWA) and a notification when a card reaches Review
 - ⬜ Remote access, pluggable: more than one provider at a time, each with its own auth story. To evaluate: Tailscale (private network, no public URL), Cloudflare Tunnel + Access (public URL behind SSO), ngrok, the VPS mode. Criteria: who can reach it, login, cost, latency of the live feed, setup on a new machine

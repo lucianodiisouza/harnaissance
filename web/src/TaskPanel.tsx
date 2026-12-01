@@ -1,11 +1,26 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, useAgents, usePoll, type RunDetail, type Task } from "./api";
 import { AgentPicker, ConfirmButton } from "./Dialogs";
 import { ago, clock, tokens, usd } from "./format";
 import { COLUMNS } from "./Board";
-import { Feed } from "./Run";
 
 type Diff = { stat: string; patch: string };
+
+export type ChatEntry = {
+  ts: number;
+  author: string;
+  kind: "message" | "spec" | "summary" | "review" | "status" | "error";
+  text: string;
+  meta?: {
+    run?: string | null;
+    verdict?: string;
+    comments?: string[];
+    round?: number;
+    subtasks?: { id: string; title: string }[];
+  };
+};
+
+type Tab = "conversation" | "details" | "changes";
 
 export function TaskPanel({
   task,
@@ -48,23 +63,14 @@ function Body({
   onClose: () => void;
   onChange: () => void;
 }) {
-  const editable = (t.column === "backlog" || t.column === "ready" || t.column === "failed") && !t.planning;
-  const [title, setTitle] = useState(t.title);
-  const [body, setBody] = useState(t.body);
-  const [change, setChange] = useState("");
-  const agents = useAgents(t.project);
-  // The planner rewrites the card; show its version once it is done.
-  useEffect(() => {
-    if (!t.planning) {
-      setTitle(t.title);
-      setBody(t.body);
-    }
-  }, [t.planning, t.title, t.body]);
+  const [tab, setTab] = useState<Tab>("conversation");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const dirty = title !== t.title || body !== t.body;
+  const agents = useAgents(t.project);
+  const chat = usePoll<ChatEntry[]>(`/api/tasks/${t.id}/chat`, 1500);
   const col = COLUMNS.find((c) => c.id === t.column)!;
-  const proj = encodeURIComponent(t.project);
+  const hasBranch = !!t.branch && t.column !== "done";
+  const shown: Tab = tab === "changes" && !hasBranch ? "conversation" : tab;
 
   const act = async (method: string, path: string, payload?: unknown, close = false) => {
     setBusy(true);
@@ -72,6 +78,7 @@ function Body({
     try {
       await api(method, `/api/tasks/${t.id}${path}`, payload);
       onChange();
+      chat.reload();
       if (close) onClose();
     } catch (e) {
       setError((e as Error).message);
@@ -79,8 +86,12 @@ function Body({
       setBusy(false);
     }
   };
-  const save = () => act("PATCH", "", { title, body });
-  const move = (column: string) => act("PATCH", "", dirty ? { title, body, column } : { column });
+
+  const tabs: { id: Tab; label: string }[] = [
+    { id: "conversation", label: "Conversation" },
+    { id: "details", label: "Details" },
+    ...(hasBranch ? [{ id: "changes" as Tab, label: "Changes" }] : []),
+  ];
 
   return (
     <>
@@ -89,10 +100,13 @@ function Body({
           <i className={`dot ${t.column}`} />
           {col.label}
         </span>
-        {projectName && <span className="muted small">{projectName}</span>}
+        {projectName && <span className="muted small ellip">{projectName}</span>}
         {t.agent && <span className="role-chip">{t.agent}</span>}
         {agents?.review.enabled && (
-          <span className="meta-chip" title={`After the checks pass, the ${agents.review.agent} agent reads the diff (up to ${agents.review.maxRounds} rounds).`}>
+          <span
+            className="meta-chip"
+            title={`After the checks pass, the ${agents.review.agent} agent reads the diff (up to ${agents.review.maxRounds} rounds).`}
+          >
             review on
           </span>
         )}
@@ -102,91 +116,30 @@ function Body({
         </button>
       </header>
 
-      <div className="drawer-body">
-        {editable ? (
-          <>
-            <input className="title-input" value={title} onChange={(e) => setTitle(e.target.value)} />
-            <textarea
-              className="body-input"
-              rows={Math.min(14, Math.max(4, body.split("\n").length + 1))}
-              value={body}
-              placeholder="Details for the agent: what done looks like, files, constraints."
-              onChange={(e) => setBody(e.target.value)}
-            />
-          </>
-        ) : (
-          <>
-            <h2 className="title">{t.title}</h2>
-            {t.body && <p className="body-text">{t.body}</p>}
-          </>
-        )}
-
-        {editable && (
-          <AgentPicker agents={agents} value={t.agent ?? ""} onChange={(v) => act("PATCH", "", { agent: v })} />
-        )}
-
-        {t.planning && (
-          <div className="status-line planning big">
-            <i className="pulse" />
-            The planner is reading the repo and rewriting this card.
-          </div>
-        )}
-        {t.parent && (
-          <p className="muted small">
-            Split from{" "}
-            <a className="link" href={`#/p/${proj}/t/${t.parent}`}>
-              its parent card
-            </a>{" "}
-            by the planner.
-          </p>
-        )}
-        {t.feedback && (
-          <div className="note">
-            <b>Change request</b>
-            <p>{t.feedback}</p>
-          </div>
-        )}
-        {t.review && (t.column === "review" || t.column === "done") && (
-          <div className={`note ${t.review.verdict === "approve" ? "ok-note" : "warn-note"}`}>
-            <b>
-              Reviewer {t.review.verdict === "approve" ? "approved" : t.review.verdict === "changes" ? "asked for changes" : "gave no verdict"}
-              <span className="muted"> · round {t.review.round}</span>
-            </b>
-            {t.review.comments.length > 0 && (
-              <ul className="comments">
-                {t.review.comments.map((c, i) => (
-                  <li key={i}>{c}</li>
-                ))}
-              </ul>
-            )}
-          </div>
-        )}
-        {t.error && <pre className="errors boxed">{t.error}</pre>}
-        {error && <p className="form-err">{error}</p>}
-
+      <div className="drawer-top">
+        <h2 className="title">{t.title}</h2>
         <div className="actions left">
-          {dirty && (
-            <button disabled={busy || !title.trim()} onClick={save}>
-              Save
-            </button>
-          )}
           {t.column === "backlog" && (
-            <button className="primary" disabled={busy || t.planning} onClick={() => move("ready")}>
+            <button className="primary" disabled={busy || t.planning} onClick={() => act("PATCH", "", { column: "ready" })}>
               Queue it
             </button>
           )}
           {t.column === "backlog" && (
-            <button disabled={busy || t.planning || dirty} onClick={() => act("POST", "/plan")} title="The planner reads the repo and rewrites this card as a spec; big requests become several cards.">
+            <button
+              disabled={busy || t.planning}
+              onClick={() => act("POST", "/plan")}
+              title="The planner reads the repo and rewrites this card as a spec; big requests become several cards."
+            >
               {t.planning ? "Planning…" : "Plan with planner"}
             </button>
           )}
           {t.column === "ready" && (
-            <button disabled={busy} onClick={() => move("backlog")}>
+            <button disabled={busy} onClick={() => act("PATCH", "", { column: "backlog" })}>
               Back to backlog
             </button>
           )}
           {t.column === "failed" && (
-            <button className="primary" disabled={busy} onClick={() => move("ready")}>
+            <button className="primary" disabled={busy} onClick={() => act("PATCH", "", { column: "ready" })}>
               Retry
             </button>
           )}
@@ -210,82 +163,367 @@ function Body({
             />
           )}
         </div>
-
-        <dl className="facts">
-          <div>
-            <dt>Attempts</dt>
-            <dd>{t.attempts || "–"}</dd>
-          </div>
-          <div>
-            <dt>Tokens</dt>
-            <dd>{t.tokens ? tokens(t.tokens) : "–"}</dd>
-          </div>
-          <div>
-            <dt>Cost</dt>
-            <dd>{t.costUsd ? usd(t.costUsd) : "–"}</dd>
-          </div>
-          <div>
-            <dt>Updated</dt>
-            <dd>{ago(t.updatedAt)}</dd>
-          </div>
-        </dl>
-        {t.branch && (
-          <p className="muted small">
-            branch <code>{t.branch}</code>
-          </p>
-        )}
-
-        {t.column === "running" && t.runs.length > 0 && <LiveRun project={t.project} log={t.runs[t.runs.length - 1]} />}
-        {t.column === "review" && <DiffView id={t.id} />}
-        {t.column === "review" && (
-          <section className="form change-box">
-            <h3>Request changes</h3>
-            <label>
-              <textarea
-                rows={3}
-                value={change}
-                placeholder="What should change. The agent continues on the same branch with this."
-                onChange={(e) => setChange(e.target.value)}
-              />
-            </label>
-            <div className="actions left">
-              <button disabled={busy || !change.trim()} onClick={() => act("POST", "/changes", { text: change })}>
-                Send back to the agent
-              </button>
-            </div>
-          </section>
-        )}
-
-
-        {t.runs.length > 0 && (
-          <section>
-            <h3>Runs</h3>
-            <ul className="run-list">
-              {[...t.runs].reverse().map((r) => {
-                const ts = Number(r.split("-")[0]);
-                const planner = r.slice(String(ts).length + 1).startsWith("plan-");
-                return (
-                  <li key={r}>
-                    <a href={`#/p/${proj}/runs/${encodeURIComponent(r)}`}>
-                      <span className={`run-kind ${planner ? "planner" : ""}`}>{planner ? "planner" : t.agent ?? "implementer"}</span>
-                      <span className="run-when">{ts ? `${clock(ts)} · ${ago(ts)}` : r}</span>
-                      <span className="run-go">Open run →</span>
-                    </a>
-                  </li>
-                );
-              })}
-            </ul>
-          </section>
-        )}
+        {error && <p className="form-err">{error}</p>}
+        <nav className="dtabs" role="tablist">
+          {tabs.map((x) => (
+            <button
+              key={x.id}
+              role="tab"
+              aria-selected={shown === x.id}
+              className={shown === x.id ? "on" : ""}
+              onClick={() => setTab(x.id)}
+            >
+              {x.label}
+            </button>
+          ))}
+        </nav>
       </div>
+
+      {shown === "conversation" && (
+        <Conversation
+          t={t}
+          entries={chat.data}
+          onSent={() => {
+            chat.reload();
+            onChange();
+          }}
+        />
+      )}
+      {shown === "details" && <Details t={t} agents={agents} busy={busy} act={act} />}
+      {shown === "changes" && (
+        <div className="drawer-body">
+          <DiffView id={t.id} />
+        </div>
+      )}
     </>
   );
 }
 
-function LiveRun({ project, log }: { project: string; log: string }) {
-  const { data } = usePoll<RunDetail>(`/api/projects/${encodeURIComponent(project)}/runs/${encodeURIComponent(log)}`, 1500);
-  const feed = (data?.events ?? []).filter((e) => e.event === "feed");
-  return <Feed feed={feed} live />;
+const COMPOSER: Record<Task["column"], { placeholder: string; send: string; hint: string } | null> = {
+  backlog: {
+    placeholder: "Tell the planner what you want…",
+    send: "Send to planner",
+    hint: "The planner reads the repo and rewrites the card.",
+  },
+  ready: { placeholder: "Add something before it runs…", send: "Add", hint: "Goes into the task details." },
+  running: {
+    placeholder: "Leave a note…",
+    send: "Add note",
+    hint: "The agent is mid-run and won't see this. Ask for changes once it lands in Review.",
+  },
+  review: {
+    placeholder: "Ask for changes…",
+    send: "Send back",
+    hint: "The agent continues on the same branch.",
+  },
+  failed: {
+    placeholder: "Tell the agent what to fix…",
+    send: "Send to agent",
+    hint: "The agent continues on the same branch.",
+  },
+  done: null,
+};
+
+function Conversation({ t, entries, onSent }: { t: Task; entries: ChatEntry[] | null; onSent: () => void }) {
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const box = useRef<HTMLDivElement>(null);
+  const count = entries?.length ?? 0;
+  useEffect(() => {
+    const el = box.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [count, t.planning, t.column]);
+  const composer = COMPOSER[t.column];
+  const proj = encodeURIComponent(t.project);
+
+  const send = async () => {
+    if (!text.trim() || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await api("POST", `/api/tasks/${t.id}/chat`, { text });
+      setText("");
+      onSent();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <div className="thread" ref={box}>
+        {entries === null && <p className="muted small">Loading…</p>}
+        {entries?.length === 0 && (
+          <p className="muted small thread-empty">No conversation yet. Cards made before conversations existed start empty.</p>
+        )}
+        {entries?.map((e, i) => <Entry key={i} e={e} proj={proj} prev={entries[i - 1]} />)}
+        {t.planning && <Working who="planner" line="Reading the repo and rewriting the card…" />}
+        {t.column === "running" && <LiveWorking t={t} />}
+      </div>
+      {composer ? (
+        <form
+          className="composer"
+          onSubmit={(e) => {
+            e.preventDefault();
+            send();
+          }}
+        >
+          <div className="composer-box">
+            <textarea
+              rows={Math.min(6, Math.max(1, text.split("\n").length))}
+              value={text}
+              placeholder={composer.placeholder}
+              onChange={(e) => setText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  send();
+                }
+              }}
+            />
+            <button type="submit" className="primary" disabled={busy || !text.trim() || t.planning}>
+              {composer.send}
+            </button>
+          </div>
+          <p className="composer-hint">{error ? <span className="form-err">{error}</span> : composer.hint}</p>
+        </form>
+      ) : (
+        <p className="composer-done">Merged. The conversation is closed.</p>
+      )}
+    </>
+  );
+}
+
+const tone = (author: string) =>
+  author === "you" ? "you" : author === "planner" ? "planner" : author === "reviewer" ? "reviewer" : "agent";
+
+function Entry({ e, proj, prev }: { e: ChatEntry; proj: string; prev?: ChatEntry }) {
+  if (e.kind === "status" || e.kind === "error") {
+    return (
+      <div className={`sys ${e.kind}`}>
+        <span>{e.text}</span>
+        <time>{clock(e.ts)}</time>
+      </div>
+    );
+  }
+  const who = tone(e.author);
+  const mine = who === "you";
+  const grouped =
+    prev && prev.author === e.author && prev.kind !== "status" && prev.kind !== "error" && e.ts - prev.ts < 5 * 60_000;
+  const label = e.kind === "spec" ? "spec" : e.kind === "summary" ? "summary" : e.kind === "review" ? "review" : "";
+  const approved = e.kind === "review" && e.meta?.verdict === "approve";
+  return (
+    <div className={`msg ${mine ? "mine" : ""} ${grouped ? "grouped" : ""}`}>
+      {!grouped && (
+        <div className="msg-head">
+          {!mine && <i className={`av ${who}`} />}
+          <b className={who}>{mine ? "You" : e.author}</b>
+          {label && <span className="msg-kind">{label}</span>}
+          <time>{clock(e.ts)}</time>
+          {e.meta?.run && (
+            <a className="run-link" href={`#/p/${proj}/runs/${encodeURIComponent(e.meta.run)}`}>
+              run →
+            </a>
+          )}
+        </div>
+      )}
+      <div className={`bubble ${who}`}>
+        {e.kind === "review" && e.meta?.verdict && (
+          <span className={`verdict ${e.meta.verdict}`}>
+            {approved ? "Approved" : e.meta.verdict === "changes" ? "Changes requested" : "No verdict"}
+            {e.meta.round ? <span className="verdict-round"> · round {e.meta.round}</span> : null}
+          </span>
+        )}
+        {e.kind === "review" && e.meta?.comments?.length ? (
+          <ul className="comments">
+            {e.meta.comments.map((c, i) => (
+              <li key={i}>{c}</li>
+            ))}
+          </ul>
+        ) : approved ? null : (
+          e.text && <p>{e.text}</p>
+        )}
+        {e.meta?.subtasks && e.meta.subtasks.length > 0 && (
+          <div className="subtasks">
+            <span className="subtasks-label">Split off {e.meta.subtasks.length} more</span>
+            {e.meta.subtasks.map((s) => (
+              <a key={s.id} className="sub-link" href={`#/p/${proj}/t/${s.id}`}>
+                <span>{s.title}</span>
+                <span className="arrow">→</span>
+              </a>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function Working({ who, line, sub }: { who: string; line: string; sub?: string }) {
+  const w = tone(who);
+  return (
+    <div className="msg">
+      <div className="msg-head">
+        <i className={`av ${w}`} />
+        <b className={w}>{who}</b>
+        <span className="msg-kind">working{sub ? ` · ${sub}` : ""}</span>
+      </div>
+      <div className={`bubble ${w} working`}>
+        <span className="typing" aria-hidden>
+          <i />
+          <i />
+          <i />
+        </span>
+        <code>{line}</code>
+      </div>
+    </div>
+  );
+}
+
+function LiveWorking({ t }: { t: Task }) {
+  const log = t.runs[t.runs.length - 1];
+  const { data } = usePoll<RunDetail>(
+    log ? `/api/projects/${encodeURIComponent(t.project)}/runs/${encodeURIComponent(log)}` : null,
+    1500,
+  );
+  const last = [...(data?.events ?? [])].reverse().find((e) => e.event === "feed");
+  const who = last?.round ? "reviewer" : t.agent ?? "agent";
+  const line = String(last?.line ?? "starting…").replace(/^[→✗│]\s?/, "");
+  const sub = last?.round ? `round ${last.round}` : data ? `attempt ${(data.summary.attempts ?? 0) + 1}` : undefined;
+  return (
+    <>
+      <Working who={who} line={line} sub={sub} />
+      {log && (
+        <a className="run-link live-link" href={`#/p/${encodeURIComponent(t.project)}/runs/${encodeURIComponent(log)}`}>
+          Watch the full feed →
+        </a>
+      )}
+    </>
+  );
+}
+
+function Details({
+  t,
+  agents,
+  busy,
+  act,
+}: {
+  t: Task;
+  agents: ReturnType<typeof useAgents>;
+  busy: boolean;
+  act: (method: string, path: string, payload?: unknown) => Promise<void>;
+}) {
+  const editable = (t.column === "backlog" || t.column === "ready" || t.column === "failed") && !t.planning;
+  const [title, setTitle] = useState(t.title);
+  const [body, setBody] = useState(t.body);
+  useEffect(() => {
+    setTitle(t.title);
+    setBody(t.body);
+  }, [t.title, t.body]);
+  const dirty = title !== t.title || body !== t.body;
+  const proj = encodeURIComponent(t.project);
+
+  return (
+    <div className="drawer-body">
+      {editable ? (
+        <section className="form">
+          <label>
+            Title
+            <input value={title} onChange={(e) => setTitle(e.target.value)} />
+          </label>
+          <label>
+            Details
+            <textarea
+              rows={Math.min(14, Math.max(4, body.split("\n").length + 1))}
+              value={body}
+              placeholder="What done looks like, files, constraints."
+              onChange={(e) => setBody(e.target.value)}
+            />
+          </label>
+          {dirty && (
+            <div className="actions left">
+              <button className="primary" disabled={busy || !title.trim()} onClick={() => act("PATCH", "", { title, body })}>
+                Save
+              </button>
+              <button
+                className="ghost"
+                onClick={() => {
+                  setTitle(t.title);
+                  setBody(t.body);
+                }}
+              >
+                Revert
+              </button>
+            </div>
+          )}
+          <AgentPicker agents={agents} value={t.agent ?? ""} onChange={(v) => act("PATCH", "", { agent: v })} />
+        </section>
+      ) : t.body ? (
+        <p className="body-text">{t.body}</p>
+      ) : (
+        <p className="muted small">No details.</p>
+      )}
+
+      {t.parent && (
+        <p className="muted small">
+          Split from{" "}
+          <a className="link" href={`#/p/${proj}/t/${t.parent}`}>
+            its parent card
+          </a>{" "}
+          by the planner.
+        </p>
+      )}
+      {t.error && <pre className="errors boxed">{t.error}</pre>}
+
+      <dl className="facts">
+        <div>
+          <dt>Attempts</dt>
+          <dd>{t.attempts || "–"}</dd>
+        </div>
+        <div>
+          <dt>Tokens</dt>
+          <dd>{t.tokens ? tokens(t.tokens) : "–"}</dd>
+        </div>
+        <div>
+          <dt>Cost</dt>
+          <dd>{t.costUsd ? usd(t.costUsd) : "–"}</dd>
+        </div>
+        <div>
+          <dt>Updated</dt>
+          <dd>{ago(t.updatedAt)}</dd>
+        </div>
+      </dl>
+      {t.branch && (
+        <p className="muted small">
+          branch <code>{t.branch}</code>
+        </p>
+      )}
+
+      {t.runs.length > 0 && (
+        <section>
+          <h3>Runs</h3>
+          <ul className="run-list">
+            {[...t.runs].reverse().map((r) => {
+              const ts = Number(r.split("-")[0]);
+              const planner = r.slice(String(ts).length + 1).startsWith("plan-");
+              return (
+                <li key={r}>
+                  <a href={`#/p/${proj}/runs/${encodeURIComponent(r)}`}>
+                    <span className={`run-kind ${planner ? "planner" : ""}`}>{planner ? "planner" : t.agent ?? "implementer"}</span>
+                    <span className="run-when">{ts ? `${clock(ts)} · ${ago(ts)}` : r}</span>
+                    <span className="run-go">Open run →</span>
+                  </a>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
+    </div>
+  );
 }
 
 function DiffView({ id }: { id: string }) {
@@ -298,8 +536,7 @@ function DiffView({ id }: { id: string }) {
   if (!diff) return <p className="muted">Loading diff…</p>;
   return (
     <section>
-      <h3>Changes</h3>
-      <pre className="stat">{diff.stat || "No changes."}</pre>
+      <pre className="stat">{diff.stat || "No changes yet."}</pre>
       {diff.patch && (
         <div className="diff">
           {diff.patch.split("\n").map((l, i) => (

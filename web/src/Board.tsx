@@ -35,6 +35,7 @@ export function Board({
   const [dragging, setDragging] = useState<Task | null>(null);
   const [over, setOver] = useState<{ col: Column; before: string | null } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [phoneCol, setPhoneCol] = useState<Column | null>(null);
   const all = project === "all";
   const names = Object.fromEntries(projects.map((p) => [p.id, p.name]));
   const base = all ? "#/" : `#/p/${encodeURIComponent(project)}`;
@@ -87,6 +88,9 @@ export function Board({
   }
 
   const open = data.find((t) => t.id === openTask);
+  // On a phone the board shows one column at a time; start on the one that needs you.
+  const shownCol: Column =
+    phoneCol ?? (["review", "running", "failed", "ready", "backlog"] as Column[]).find((c) => byCol(c).length > 0) ?? "backlog";
 
   return (
     <>
@@ -99,6 +103,27 @@ export function Board({
           + New task
         </button>
       </div>
+      <nav className="col-switch" role="tablist" aria-label="Columns">
+        {COLUMNS.map((c) => {
+          const n = byCol(c.id).length;
+          return (
+            <button
+              key={c.id}
+              role="tab"
+              aria-selected={shownCol === c.id}
+              className={shownCol === c.id ? "on" : ""}
+              ref={(el) => {
+                if (el && shownCol === c.id) el.scrollIntoView({ inline: "nearest", block: "nearest" });
+              }}
+              onClick={() => setPhoneCol(c.id)}
+            >
+              <i className={`dot ${c.id}`} />
+              {c.label}
+              <span className="count">{n}</span>
+            </button>
+          );
+        })}
+      </nav>
       <div className="board">
         {COLUMNS.map((c) => {
           const cards = byCol(c.id);
@@ -106,7 +131,7 @@ export function Board({
           return (
             <section
               key={c.id}
-              className={`col col-${c.id} ${canDrop ? "can-drop" : ""} ${dragging && !canDrop ? "no-drop" : ""} ${over?.col === c.id && canDrop ? "over" : ""}`}
+              className={`col col-${c.id} ${shownCol === c.id ? "shown" : ""} ${canDrop ? "can-drop" : ""} ${dragging && !canDrop ? "no-drop" : ""} ${over?.col === c.id && canDrop ? "over" : ""}`}
               onDragOver={(e) => {
                 if (!canDrop) return;
                 e.preventDefault();

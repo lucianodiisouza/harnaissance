@@ -116,6 +116,17 @@ The web app is where you organize and run the work. `harn serve` manages several
 
 Drag cards between Backlog and Ready and within them; the other moves happen on their own or through the card's buttons. Each project also has a Config tab (its `harn.toml`) and an Evals tab.
 
+Each card is a conversation. It holds your messages, the planner's spec, a summary of each run, the reviewer's comments and every status change, and shows what the agent is doing while it runs. What you type goes to whoever holds the card:
+
+| Column | Your message |
+|---|---|
+| Backlog | Goes to the planner, which rewrites the card. |
+| Ready | Is added to the card's details. |
+| Review | Is a change request: the agent continues on the same branch. |
+| Failed | Tells the agent what to fix, on the same branch. |
+
+On a phone the board shows one column at a time, and a card opens full screen.
+
 ```sh
 cargo run -q -- serve            # API + worker on 127.0.0.1:7778
 cd web && npm install && npm run dev   # board on http://localhost:7777
@@ -123,7 +134,7 @@ cd web && npm install && npm run dev   # board on http://localhost:7777
 
 Or build the web app once and let harn serve it: `cd web && npm run build`, then `harn serve --web web/dist` and open http://127.0.0.1:7778.
 
-Projects live in `~/.harn/projects.json` (`HARN_HOME` overrides). Each project's cards are JSON files in its own `.harn/board/`, never committed.
+Projects live in `~/.harn/projects.json` (`HARN_HOME` overrides). Each project's cards are JSON files in its own `.harn/board/` (with one `.chat.jsonl` per card), never committed.
 
 ## Agents
 
