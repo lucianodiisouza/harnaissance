@@ -1,0 +1,11 @@
+[package]
+name = "harn"
+description = "Harnaissance: orchestrator for coding agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
