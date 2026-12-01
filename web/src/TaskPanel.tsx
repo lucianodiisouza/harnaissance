@@ -3,6 +3,7 @@ import { api, useAgents, usePoll, type RunDetail, type Task } from "./api";
 import { AgentPicker, ConfirmButton } from "./Dialogs";
 import { ago, clock, tokens, usd } from "./format";
 import { COLUMNS } from "./Board";
+import { Markdown } from "./Markdown";
 
 type Diff = { stat: string; patch: string };
 
@@ -17,6 +18,7 @@ export type ChatEntry = {
     comments?: string[];
     round?: number;
     subtasks?: { id: string; title: string }[];
+    cards?: { id: string; title: string }[];
   };
 };
 
@@ -298,9 +300,43 @@ function Conversation({ t, entries, onSent }: { t: Task; entries: ChatEntry[] | 
 }
 
 const tone = (author: string) =>
-  author === "you" ? "you" : author === "planner" ? "planner" : author === "reviewer" ? "reviewer" : "agent";
+  author === "you"
+    ? "you"
+    : author === "planner"
+      ? "planner"
+      : author === "reviewer"
+        ? "reviewer"
+        : author === "harn"
+          ? "harn"
+          : "agent";
 
-function Entry({ e, proj, prev }: { e: ChatEntry; proj: string; prev?: ChatEntry }) {
+export function Entry({ e, proj, prev }: { e: ChatEntry; proj: string; prev?: ChatEntry }) {
+  if (e.kind === "status" && e.meta?.cards) {
+    const cards = e.meta.cards;
+    return (
+      <div className="acts">
+        <div className="acts-head">
+          <span>Board</span>
+          <time>{clock(e.ts)}</time>
+        </div>
+        {e.text.split("\n").map((line, i) => (
+          <div key={i} className={`act ${line.startsWith("Could not") ? "bad" : ""}`}>
+            {line}
+          </div>
+        ))}
+        {cards.length > 0 && (
+          <div className="act-cards">
+            {cards.map((c) => (
+              <a key={c.id} className="sub-link" href={`#/p/${proj}/t/${c.id}`}>
+                <span>{c.title}</span>
+                <span className="arrow">→</span>
+              </a>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  }
   if (e.kind === "status" || e.kind === "error") {
     return (
       <div className={`sys ${e.kind}`}>
@@ -343,8 +379,10 @@ function Entry({ e, proj, prev }: { e: ChatEntry; proj: string; prev?: ChatEntry
               <li key={i}>{c}</li>
             ))}
           </ul>
-        ) : approved ? null : (
+        ) : approved ? null : mine ? (
           e.text && <p>{e.text}</p>
+        ) : (
+          e.text && <Markdown text={e.text} />
         )}
         {e.meta?.subtasks && e.meta.subtasks.length > 0 && (
           <div className="subtasks">
@@ -362,7 +400,7 @@ function Entry({ e, proj, prev }: { e: ChatEntry; proj: string; prev?: ChatEntry
   );
 }
 
-function Working({ who, line, sub }: { who: string; line: string; sub?: string }) {
+export function Working({ who, line, sub }: { who: string; line: string; sub?: string }) {
   const w = tone(who);
   return (
     <div className="msg">

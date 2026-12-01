@@ -127,6 +127,8 @@ Each card is a conversation. It holds your messages, the planner's spec, a summa
 
 On a phone the board shows one column at a time, and a card opens full screen.
 
+Each project also has a **Chat** tab: conversations with harn about that board. It sees every card (what is running and its latest action, what failed and why, what it cost) and reads the repository, read-only. Ask what is going on, or describe work and it writes the cards. It can create, edit, queue and plan cards; it cannot merge, discard or delete, and it never edits code. Conversations are kept in `.harn/chat/`, and a reply resumes the same `claude` session.
+
 ```sh
 cargo run -q -- serve            # API + worker on 127.0.0.1:7778
 cd web && npm install && npm run dev   # board on http://localhost:7777

@@ -3,6 +3,7 @@ import { usePoll, type Project } from "./api";
 import { Board } from "./Board";
 import { Run } from "./Run";
 import { Evals } from "./Evals";
+import { Chat } from "./Chat";
 import { ConfigPage } from "./Config";
 import { AddProject, SettingsDialog } from "./Dialogs";
 
@@ -81,6 +82,9 @@ export function App() {
                   <a className={route.view === "board" || route.view === "t" ? "on" : ""} href={base}>
                     Board
                   </a>
+                  <a className={route.view === "chat" ? "on" : ""} href={`${base}/chat`}>
+                    Chat
+                  </a>
                   <a className={route.view === "config" ? "on" : ""} href={`${base}/config`}>
                     Config
                   </a>
@@ -90,7 +94,9 @@ export function App() {
                 </nav>
               )}
             </header>
-            {route.view === "config" ? (
+            {route.view === "chat" && route.project !== "all" ? (
+              <Chat project={route.project} session={route.arg} />
+            ) : route.view === "config" ? (
               <ConfigPage project={route.project} onRemoved={() => { projects.reload(); go("#/"); }} />
             ) : route.view === "evals" ? (
               <Evals project={route.project} />
