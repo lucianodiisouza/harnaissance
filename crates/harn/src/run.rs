@@ -1,0 +1,214 @@
+//! `harn run "task"`: worktree, context, agent, checks, retry, commit, log.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use serde::Serialize;
+use serde_json::json;
+
+use crate::agent::{self, Usage};
+use crate::checks;
+use crate::config::Config;
+use crate::context;
+use crate::git;
+use crate::runlog::RunLog;
+use crate::slug::slugify;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    /// Checks passed; the result is committed on the branch.
+    Passed,
+    /// Out of attempts; the last changes are left uncommitted in the worktree.
+    Failed,
+    /// The agent itself reported an error (not logged in, crashed…).
+    AgentError,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Summary {
+    pub status: Status,
+    pub task: String,
+    pub branch: String,
+    pub worktree: PathBuf,
+    pub base: String,
+    pub attempts: u32,
+    pub commits: Vec<String>,
+    pub usage: Usage,
+    pub cost_usd: f64,
+    pub log: PathBuf,
+    /// The agent's error message, for `AgentError`.
+    pub error: Option<String>,
+}
+
+pub fn system_prompt(branch: &str, cfg: &Config, ctx: &str) -> String {
+    let checks: String = cfg.checks.iter().map(|c| format!("- `{c}`\n")).collect();
+    format!(
+        "You are running under harn (Harnaissance), an orchestrator for coding agents.\n\
+         You work in a git worktree on branch `{branch}`; stay inside the current directory.\n\
+         Do not commit, push or switch branches: harn runs the checks and commits when they pass.\n\
+         The task is done when all of these commands succeed:\n{checks}\
+         Keep changes minimal and focused on the task.\n\n\
+         Repository context:\n{ctx}"
+    )
+}
+
+pub fn retry_prompt(feedback: &str) -> String {
+    format!(
+        "The checks failed. Fix the problems below (only the relevant errors are shown), \
+         then stop.\n\n{feedback}"
+    )
+}
+
+fn commit_message(task: &str, attempt: u32, log: &Path) -> String {
+    let mut title: String = task.lines().next().unwrap_or("").chars().take(64).collect();
+    if title.len() < task.lines().next().unwrap_or("").len() {
+        title.push('…');
+    }
+    let log_name = log.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    format!("harn: {title}\n\nTask: {task}\n\nHarn-Attempt: {attempt}\nHarn-Run: {log_name}\n")
+}
+
+/// Runs `task` in the repo containing `cwd`. Progress goes to stderr.
+pub fn run(cwd: &Path, task: &str, cfg: &Config) -> Result<Summary> {
+    let root = git::repo_root(cwd)?;
+    let slug = slugify(task);
+    let wt = git::create_worktree(&root, &slug)?;
+    let mut log = RunLog::create(&root, &slug)?;
+    let ctx = context::build(&wt.path, task);
+    eprintln!("harn: branch {} in {}", wt.branch, wt.path.display());
+    if !ctx.files.is_empty() {
+        let names: Vec<String> = ctx.files.iter().map(|p| p.display().to_string()).collect();
+        eprintln!("harn: context {}", names.join(", "));
+    }
+    log.event(
+        "run_start",
+        &json!({
+            "task": task,
+            "branch": wt.branch,
+            "base": wt.base,
+            "worktree": wt.path,
+            "context_files": ctx.files,
+            "context_bytes": ctx.text.len(),
+            "checks": cfg.checks,
+            "max_attempts": cfg.max_attempts,
+            "agent": { "command": cfg.agent.command, "model": cfg.agent.model },
+        }),
+    )?;
+
+    let system = system_prompt(&wt.branch, cfg, &ctx.text);
+    let mut summary = Summary {
+        status: Status::Failed,
+        task: task.to_string(),
+        branch: wt.branch.clone(),
+        worktree: wt.path.clone(),
+        base: wt.base.clone(),
+        attempts: 0,
+        commits: Vec::new(),
+        usage: Usage::default(),
+        cost_usd: 0.0,
+        log: log.path.clone(),
+        error: None,
+    };
+    let mut prompt = task.to_string();
+    let mut session: Option<String> = None;
+
+    for attempt in 1..=cfg.max_attempts {
+        summary.attempts = attempt;
+        eprintln!("harn: attempt {attempt}/{}: running {}", cfg.max_attempts, cfg.agent.command);
+        let req = agent::Request {
+            prompt: &prompt,
+            // The first call carries the context; resumed sessions already have it.
+            system: if session.is_none() { &system } else { "" },
+            resume: session.as_deref(),
+        };
+        let res = agent::run(&wt.path, &cfg.agent, &req)?;
+        summary.usage.add(&res.usage);
+        summary.cost_usd += res.total_cost_usd;
+        if res.session_id.is_some() {
+            session = res.session_id.clone();
+        }
+        if res.is_error {
+            summary.status = Status::AgentError;
+            summary.error = Some(res.result.clone());
+            log.event("attempt", &json!({ "n": attempt, "agent": res, "checks": [] }))?;
+            break;
+        }
+
+        eprintln!("harn: attempt {attempt}: checking");
+        let results = checks::run_all(&wt.path, &cfg.checks)?;
+        let passed = results.iter().all(|r| r.ok);
+        let mut commit = None;
+        if passed && git::has_changes(&wt.path)? {
+            commit = Some(git::commit_all(&wt.path, &commit_message(task, attempt, &log.path))?);
+        }
+        log.event(
+            "attempt",
+            &json!({ "n": attempt, "agent": res, "checks": results, "passed": passed, "commit": commit }),
+        )?;
+        if let Some(c) = commit {
+            summary.commits.push(c);
+        }
+        if passed {
+            summary.status = Status::Passed;
+            break;
+        }
+        let feedback = checks::feedback(&results);
+        eprintln!("harn: attempt {attempt}: checks failed ({} bytes of errors)", feedback.len());
+        prompt = retry_prompt(&feedback);
+    }
+
+    log.event("run_end", &summary)?;
+    Ok(summary)
+}
+
+/// Human-readable summary printed at the end of a run.
+pub fn render(s: &Summary) -> String {
+    let status = match s.status {
+        Status::Passed => "passed",
+        Status::Failed => "failed",
+        Status::AgentError => "agent error",
+    };
+    let mut out = format!(
+        "status:   {status}\nattempts: {}\ntokens:   {} (in {}, out {}, cache write {}, cache read {})\ncost:     ${:.4}\nbranch:   {}\nworktree: {}\n",
+        s.attempts,
+        s.usage.total(),
+        s.usage.input_tokens,
+        s.usage.output_tokens,
+        s.usage.cache_creation_input_tokens,
+        s.usage.cache_read_input_tokens,
+        s.cost_usd,
+        s.branch,
+        s.worktree.display(),
+    );
+    for c in &s.commits {
+        out.push_str(&format!("commit:   {}\n", &c[..c.len().min(12)]));
+    }
+    if let Some(e) = &s.error {
+        out.push_str(&format!("error:    {e}\n"));
+    }
+    out.push_str(&format!("log:      {}\n", s.log.display()));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commit_message_has_title_and_trailers() {
+        let m = commit_message("add a flag", 2, Path::new("/x/.harn/runs/1-add-a-flag.jsonl"));
+        assert!(m.starts_with("harn: add a flag\n\nTask: add a flag\n"));
+        assert!(m.contains("Harn-Attempt: 2\nHarn-Run: 1-add-a-flag.jsonl"));
+        let long = "x".repeat(100);
+        assert!(commit_message(&long, 1, Path::new("l")).lines().next().unwrap().ends_with('…'));
+    }
+
+    #[test]
+    fn system_prompt_lists_checks() {
+        let p = system_prompt("harn/x", &Config::default(), "CTX");
+        assert!(p.contains("- `cargo test`\n"));
+        assert!(p.contains("branch `harn/x`"));
+        assert!(p.ends_with("CTX"));
+    }
+}
