@@ -43,7 +43,7 @@ Goal: cut tokens per task, measured by the eval suite.
 
 ## Stage 4 · it reviews itself on its own screen ⬜
 
-- ⬜ Dashboard (TypeScript): runs, evals, cost
+- ✅ Dashboard (`web/`, Vite + React): runs, run detail with live feed, checks, tools and context per turn, eval history
 - ⬜ Inbox where its PRs about itself are approved
 - ⬜ VPS mode: Docker Compose, Postgres
 

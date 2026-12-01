@@ -22,7 +22,7 @@ What it does:
 
 The result stays on the branch for you to review and merge. A failed run leaves its last changes uncommitted in the worktree.
 
-Not yet here, on purpose: queue, planner, hash index, dashboard, VPS mode. Those get built by `harn` itself.
+Not yet here, on purpose: queue, planner, VPS mode.
 
 ## Requirements
 
@@ -100,6 +100,16 @@ harn index
 Builds or updates a hash index of the repository at `.harn/index.json`: for every tracked file plus untracked, non-ignored file (skipping binaries and files over 1 MiB), the git blob hash, size, line count and a list of symbols found by simple line-based patterns (Rust, TypeScript/JavaScript, Python, Go). Updating is incremental — a file whose hash hasn't changed since the last run keeps its stored entry instead of being re-read.
 
 It also renders a compact markdown map from that index to `.harn/index.md`, one line per file (path, line count and symbols, test helpers under `mod tests` dropped, capped at 40 symbols). `harn run` regenerates this map for the task's worktree before the first attempt and includes it in the context pack right after the rules files, so the agent stops exploring the repo with `cat`, `ls` and `grep` to find things the map already shows.
+
+## Dashboard
+
+A local web panel over `.harn/`: every run with status, attempts, tokens and cost; a run page with the live agent feed, checks, tool calls and context size per turn; and the eval history compared with the first run. It reads the files only and refreshes every couple of seconds, so you can watch a run while it happens.
+
+```sh
+cd web && npm install && npm run dev   # http://localhost:7777
+```
+
+It reads the repository it lives in. Set `HARN_ROOT=/path/to/repo` to point it at another one.
 
 ## Development
 
