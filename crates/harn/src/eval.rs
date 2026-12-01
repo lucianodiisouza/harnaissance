@@ -1,4 +1,4 @@
-//! `harn eval "suite"`: replays a versioned suite of tasks through `run::run`
+//! `harn eval`: replays a versioned suite of tasks through `run::run`
 //! and reports attempts, tokens and cost per case, so changes to harn can be
 //! measured against a fixed baseline.
 
