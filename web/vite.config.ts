@@ -7,6 +7,7 @@ export default defineConfig({
   plugins: [react()],
   server: {
     port: 7777,
+    strictPort: true,
     proxy: { "/api": process.env.HARN_API ?? "http://127.0.0.1:7778" },
   },
 });
