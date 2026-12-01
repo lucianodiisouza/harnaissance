@@ -272,4 +272,48 @@ fn planner_implementer_reviewer_and_change_request() {
     assert_eq!(again["branch"], branch);
     let calls = std::fs::read_to_string(d.path().join("implementer")).unwrap();
     assert_eq!(calls, "second\nchanges\n");
+
+    // The card's conversation tells the whole story, in order.
+    let chat = call(&app, Method::Get, &format!("{url}/chat"), json!(null));
+    let who: Vec<String> = chat
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            format!(
+                "{}:{}",
+                e["author"].as_str().unwrap(),
+                e["kind"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(
+        who,
+        vec![
+            "you:message",
+            "planner:spec",
+            "writer:summary",
+            "reviewer:review",
+            "writer:summary",
+            "reviewer:review",
+            "harn:status",
+            "you:message",
+            "writer:summary",
+            "reviewer:review",
+            "harn:status",
+        ],
+        "{chat}"
+    );
+    assert!(chat[3]["text"].as_str().unwrap().contains("add a newline"));
+    assert_eq!(chat[5]["meta"]["verdict"], "approve");
+
+    // A message on a Review card is a change request; on a Done card it is refused.
+    let r = call(
+        &app,
+        Method::Post,
+        &format!("{url}/chat"),
+        json!({ "text": "one more thing" }),
+    );
+    assert_eq!(r["task"]["column"], "ready");
+    assert_eq!(r["task"]["feedback"], "one more thing");
 }

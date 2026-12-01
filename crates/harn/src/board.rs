@@ -168,6 +168,38 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 32 && id.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
+/// One entry in a card's conversation (`<id>.chat.jsonl`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatEntry {
+    pub ts: u64,
+    /// `you`, `planner`, `reviewer`, `harn`, or the implementing role's name.
+    pub author: String,
+    /// `message`, `spec`, `summary`, `review`, `status` or `error`.
+    pub kind: String,
+    pub text: String,
+    /// Extra fields: the run log name, a verdict, comments.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub meta: serde_json::Value,
+}
+
+impl ChatEntry {
+    pub fn new(author: &str, kind: &str, text: impl Into<String>) -> Self {
+        Self {
+            ts: now_ms() as u64,
+            author: author.into(),
+            kind: kind.into(),
+            text: text.into(),
+            meta: serde_json::Value::Null,
+        }
+    }
+
+    pub fn with_meta(mut self, meta: serde_json::Value) -> Self {
+        self.meta = meta;
+        self
+    }
+}
+
 pub struct Board {
     dir: PathBuf,
 }
@@ -224,6 +256,7 @@ impl Board {
 
     pub fn delete(&self, id: &str) -> Result<()> {
         if valid_id(id) {
+            let _ = std::fs::remove_file(self.dir.join(format!("{id}.chat.jsonl")));
             match std::fs::remove_file(self.path(id)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
@@ -245,6 +278,36 @@ impl Board {
 
     fn path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.json"))
+    }
+
+    /// Appends to the card's conversation.
+    pub fn post(&self, id: &str, entry: &ChatEntry) -> Result<()> {
+        use std::io::Write;
+        if !valid_id(id) {
+            bail!("invalid task id: {id}");
+        }
+        std::fs::create_dir_all(&self.dir)?;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join(format!("{id}.chat.jsonl")))?;
+        writeln!(f, "{}", serde_json::to_string(entry)?)?;
+        Ok(())
+    }
+
+    /// The card's conversation, oldest first.
+    pub fn chat(&self, id: &str) -> Result<Vec<ChatEntry>> {
+        if !valid_id(id) {
+            return Ok(Vec::new());
+        }
+        match std::fs::read_to_string(self.dir.join(format!("{id}.chat.jsonl"))) {
+            Ok(text) => Ok(text
+                .lines()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .collect()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
+        }
     }
 }
 
@@ -272,6 +335,31 @@ mod tests {
         board.delete(&a.id).unwrap();
         assert!(board.get(&a.id).unwrap().is_none());
         assert!(board.get("../x").unwrap().is_none());
+    }
+
+    #[test]
+    fn keeps_a_conversation_per_card() {
+        let d = tempfile::tempdir().unwrap();
+        let board = Board::open(d.path());
+        let mut t = Task::new("p", "t", "", Column::Backlog, 1.0);
+        board.save(&mut t).unwrap();
+        assert!(board.chat(&t.id).unwrap().is_empty());
+        board
+            .post(&t.id, &ChatEntry::new("you", "message", "hi"))
+            .unwrap();
+        board
+            .post(
+                &t.id,
+                &ChatEntry::new("planner", "spec", "do x")
+                    .with_meta(serde_json::json!({"run": "1-plan.jsonl"})),
+            )
+            .unwrap();
+        let chat = board.chat(&t.id).unwrap();
+        assert_eq!(chat.len(), 2);
+        assert_eq!(chat[1].meta["run"], "1-plan.jsonl");
+        assert_eq!(board.list().unwrap().len(), 1, "chat files are not tasks");
+        board.delete(&t.id).unwrap();
+        assert!(board.chat(&t.id).unwrap().is_empty());
     }
 
     #[test]

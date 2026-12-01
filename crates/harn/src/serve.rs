@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, Server};
 
-use crate::board::{Board, Column, Task};
+use crate::board::{Board, ChatEntry, Column, Task};
 use crate::config::{self, Config};
 use crate::git;
 use crate::planner;
@@ -184,6 +184,33 @@ impl App {
                     });
                 })
             });
+        let author = task.agent.clone().unwrap_or_else(|| "agent".into());
+        let board = Board::open(&p.path);
+        match &outcome {
+            Ok(s) => {
+                let log = s.log.file_name().map(|n| n.to_string_lossy().into_owned());
+                post_run(&board, &task.id, &author, &s.log, log.as_deref());
+                let text = match s.status {
+                    Status::Passed => "Checks passed. Waiting for your review.".to_string(),
+                    Status::Failed => {
+                        format!("Checks still failing after {} attempts.", s.attempts)
+                    }
+                    Status::AgentError => format!(
+                        "The agent stopped with an error: {}",
+                        s.error.clone().unwrap_or_default()
+                    ),
+                };
+                let kind = if s.status == Status::Passed {
+                    "status"
+                } else {
+                    "error"
+                };
+                let _ = board.post(&task.id, &ChatEntry::new("harn", kind, text));
+            }
+            Err(e) => {
+                let _ = board.post(&task.id, &ChatEntry::new("harn", "error", format!("{e:#}")));
+            }
+        }
         let _ = self.update(p, &task.id, |t| match outcome {
             Ok(s) => {
                 t.attempts += s.attempts;
@@ -210,6 +237,25 @@ impl App {
 
     /// Runs the planner on a backlog card in the background.
     fn plan_task(&self, p: &Project, task: &Task) {
+        let board = Board::open(&p.path);
+        // Everything the person said after creating the card steers the plan.
+        let said: Vec<String> = board
+            .chat(&task.id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| e.author == "you" && e.kind == "message")
+            .skip(1)
+            .map(|e| format!("- {}", e.text))
+            .collect();
+        let request = if said.is_empty() {
+            task.prompt()
+        } else {
+            format!(
+                "{}\n\nThe person also said:\n{}",
+                task.prompt(),
+                said.join("\n")
+            )
+        };
         let outcome = Config::load(&p.path).and_then(|cfg| {
             let profiles: Vec<(String, String)> = cfg
                 .agents
@@ -217,10 +263,9 @@ impl App {
                 .map(|(n, pr)| (n.clone(), pr.description.clone()))
                 .collect();
             let pcfg = cfg.for_agent("planner")?;
-            planner::plan(&p.path, &task.prompt(), &pcfg, &profiles, &mut |_| {}).map(|o| (o, cfg))
+            planner::plan(&p.path, &request, &pcfg, &profiles, &mut |_| {}).map(|o| (o, cfg))
         });
         let _g = self.lock.lock().unwrap();
-        let board = Board::open(&p.path);
         let Ok(Some(mut t)) = board.get(&task.id) else {
             return;
         };
@@ -237,15 +282,35 @@ impl App {
                     .extend(o.log.file_name().map(|n| n.to_string_lossy().into_owned()));
                 t.error = None;
                 let mut order = t.order;
+                let mut subs = Vec::new();
                 for sub in &o.plan.subtasks {
                     order += 0.001;
                     let mut st = Task::new(&p.id, &sub.title, &sub.body, Column::Backlog, order);
                     st.agent = valid(&sub.agent);
                     st.parent = Some(t.id.clone());
-                    let _ = board.save(&mut st);
+                    if board.save(&mut st).is_ok() {
+                        let _ = board.post(
+                            &st.id,
+                            &ChatEntry::new(
+                                "planner",
+                                "spec",
+                                format!("Split from \"{}\".\n\n{}", t.title, st.prompt()),
+                            ),
+                        );
+                        subs.push(json!({ "id": st.id, "title": st.title }));
+                    }
                 }
+                let log = o.log.file_name().map(|n| n.to_string_lossy().into_owned());
+                let _ = board.post(
+                    &t.id,
+                    &ChatEntry::new("planner", "spec", t.prompt())
+                        .with_meta(json!({ "run": log, "agent": t.agent, "subtasks": subs })),
+                );
             }
-            Err(e) => t.error = Some(format!("planner: {e:#}")),
+            Err(e) => {
+                t.error = Some(format!("planner: {e:#}"));
+                let _ = board.post(&t.id, &ChatEntry::new("planner", "error", format!("{e:#}")));
+            }
         }
         let _ = board.save(&mut t);
     }
@@ -357,26 +422,12 @@ impl App {
                 )
             }
             (Post, ["api", "tasks", id, "discard"]) => self.discard_task(id),
-            (Post, ["api", "tasks", id, "plan"]) => {
-                let (p, t) = {
-                    let _g = self.lock.lock().unwrap();
-                    let (p, board, mut t) = self.task(id)?;
-                    if t.column != Column::Backlog || t.planning {
-                        return Err(conflict("only backlog cards that are not being planned"));
-                    }
-                    t.planning = true;
-                    t.error = None;
-                    board.save(&mut t)?;
-                    (p, t)
-                };
-                let app = self
-                    .this
-                    .get()
-                    .and_then(|w| w.upgrade())
-                    .ok_or_else(|| Fail(500, "server not ready".into()))?;
-                std::thread::spawn(move || app.plan_task(&p, &t));
-                Ok(json!({ "ok": true }))
+            (Post, ["api", "tasks", id, "plan"]) => self.start_plan(id),
+            (Get, ["api", "tasks", id, "chat"]) => {
+                let (_, board, _) = self.task(id)?;
+                Ok(json!(board.chat(id)?))
             }
+            (Post, ["api", "tasks", id, "chat"]) => self.chat_message(id, body),
             _ => Err(not_found()),
         }
     }
@@ -458,6 +509,7 @@ impl App {
         let mut t = Task::new(&p.id, &b.title, &b.body, column, board.next_order(column)?);
         t.agent = b.agent.filter(|a| !a.is_empty());
         board.save(&mut t)?;
+        board.post(&t.id, &ChatEntry::new("you", "message", t.prompt()))?;
         Ok(json!(t))
     }
 
@@ -550,7 +602,90 @@ impl App {
         t.column = Column::Done;
         t.order = board.next_order(Column::Done)?;
         board.save(&mut t)?;
+        let short = &head[..head.len().min(10)];
+        board.post(
+            id,
+            &ChatEntry::new("harn", "status", format!("Merged {branch} ({short}).")),
+        )?;
         Ok(json!({ "task": t, "head": head }))
+    }
+
+    fn start_plan(&self, id: &str) -> Reply {
+        let (p, t) = {
+            let _g = self.lock.lock().unwrap();
+            let (p, board, mut t) = self.task(id)?;
+            if t.column != Column::Backlog || t.planning {
+                return Err(conflict("only backlog cards that are not being planned"));
+            }
+            t.planning = true;
+            t.error = None;
+            board.save(&mut t)?;
+            (p, t)
+        };
+        let app = self
+            .this
+            .get()
+            .and_then(|w| w.upgrade())
+            .ok_or_else(|| Fail(500, "server not ready".into()))?;
+        std::thread::spawn(move || app.plan_task(&p, &t));
+        Ok(json!({ "ok": true }))
+    }
+
+    /// A message from the person goes to whoever holds the card: the planner
+    /// in Backlog, the implementer (on the same branch) in Review and Failed.
+    fn chat_message(&self, id: &str, body: &str) -> Reply {
+        let text = parse::<TextBody>(body)?.text.trim().to_string();
+        if text.is_empty() {
+            return Err(bad("empty message"));
+        }
+        let column = self.task(id)?.2.column;
+        match column {
+            Column::Review => {
+                self.request_changes(id, body)?;
+            }
+            Column::Backlog => {
+                let (_, board, t) = self.task(id)?;
+                board.post(id, &ChatEntry::new("you", "message", &text))?;
+                if !t.planning {
+                    self.start_plan(id)?;
+                }
+            }
+            Column::Failed => {
+                let _g = self.lock.lock().unwrap();
+                let (_, board, mut t) = self.task(id)?;
+                board.post(id, &ChatEntry::new("you", "message", &text))?;
+                t.feedback = Some(text.clone());
+                t.column = Column::Ready;
+                t.order = board.next_order(Column::Ready)?;
+                board.save(&mut t)?;
+            }
+            Column::Ready => {
+                let _g = self.lock.lock().unwrap();
+                let (_, board, mut t) = self.task(id)?;
+                board.post(id, &ChatEntry::new("you", "message", &text))?;
+                t.body = if t.body.is_empty() {
+                    text.clone()
+                } else {
+                    format!("{}\n\n{text}", t.body)
+                };
+                board.save(&mut t)?;
+                board.post(
+                    id,
+                    &ChatEntry::new("harn", "status", "Added to the task details for the run."),
+                )?;
+            }
+            Column::Running => {
+                let (_, board, _) = self.task(id)?;
+                board.post(id, &ChatEntry::new("you", "message", &text))?;
+                board.post(
+                    id,
+                    &ChatEntry::new("harn", "status", "The agent is mid-run and cannot read this. When it reaches Review, reply there to send it back."),
+                )?;
+            }
+            Column::Done => return Err(conflict("this card is done; open a new one")),
+        }
+        let (_, board, t) = self.task(id)?;
+        Ok(json!({ "task": t, "chat": board.chat(id)? }))
     }
 
     fn request_changes(&self, id: &str, body: &str) -> Reply {
@@ -564,6 +699,7 @@ impl App {
             return Err(conflict("only tasks in review"));
         }
         t.feedback = Some(text.trim().into());
+        board.post(id, &ChatEntry::new("you", "message", text.trim()))?;
         t.column = Column::Ready;
         t.order = board.next_order(Column::Ready)?;
         board.save(&mut t)?;
@@ -580,7 +716,75 @@ impl App {
         t.column = Column::Backlog;
         t.order = board.next_order(Column::Backlog)?;
         board.save(&mut t)?;
+        board.post(
+            id,
+            &ChatEntry::new(
+                "harn",
+                "status",
+                "Discarded the branch. Back in the backlog.",
+            ),
+        )?;
         Ok(json!(t))
+    }
+}
+
+/// Posts what a run said to the card's conversation: each reviewer round and
+/// the implementer's final message.
+fn post_run(board: &Board, id: &str, author: &str, log_path: &Path, log: Option<&str>) {
+    let Ok(events) = runs::read_jsonl(log_path) else {
+        return;
+    };
+    let mut last_summary: Option<(String, u64)> = None;
+    for e in &events {
+        match e["event"].as_str() {
+            Some("attempt") => {
+                if let Some(text) = e["agent"]["result"]
+                    .as_str()
+                    .filter(|t| !t.trim().is_empty())
+                {
+                    last_summary = Some((text.trim().to_string(), e["n"].as_u64().unwrap_or(0)));
+                }
+            }
+            Some("review") => {
+                if let Some((text, n)) = last_summary.take() {
+                    let _ = board.post(
+                        id,
+                        &ChatEntry::new(author, "summary", text)
+                            .with_meta(json!({ "run": log, "attempt": n })),
+                    );
+                }
+                let verdict = e["verdict"].as_str().unwrap_or("unknown");
+                let comments: Vec<String> = e["comments"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|c| c.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let text = match verdict {
+                    "approve" => "Approved.".to_string(),
+                    "changes" => comments
+                        .iter()
+                        .map(|c| format!("- {c}"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    _ => "No verdict.".to_string(),
+                };
+                let _ = board.post(
+                    id,
+                    &ChatEntry::new(e["role"].as_str().unwrap_or("reviewer"), "review", text)
+                        .with_meta(json!({ "run": log, "verdict": verdict, "comments": comments, "round": e["round"] })),
+                );
+            }
+            _ => {}
+        }
+    }
+    if let Some((text, n)) = last_summary {
+        let _ = board.post(
+            id,
+            &ChatEntry::new(author, "summary", text).with_meta(json!({ "run": log, "attempt": n })),
+        );
     }
 }
 
