@@ -753,6 +753,7 @@ impl App {
         match (method, seg.as_slice()) {
             (Get, ["api", "projects"]) => self.projects(),
             (Post, ["api", "projects"]) => self.add_project(body),
+            (Post, ["api", "projects", "inspect"]) => self.inspect_project(body),
             (Delete, ["api", "projects", id]) => {
                 if self.reg.remove(id)? {
                     Ok(json!({ "ok": true }))
@@ -930,14 +931,50 @@ impl App {
         struct B {
             path: String,
             name: Option<String>,
+            toml: Option<String>,
         }
         let b: B = parse(body)?;
         let path = expand_home(b.path.trim());
+        if let Some(t) = &b.toml {
+            crate::config::Config::parse(t).map_err(|e| bad(format!("harn.toml: {e:#}")))?;
+        }
         let p = self
             .reg
             .add(&path, b.name.as_deref())
             .map_err(|e| bad(format!("{e:#}")))?;
-        Ok(json!(p))
+        // A harn.toml the person reviewed in the dialog; never over one the repo has.
+        let toml_path = p.path.join(crate::config::FILE_NAME);
+        let wrote_toml = match &b.toml {
+            Some(t) if !toml_path.exists() => {
+                std::fs::write(&toml_path, t).map_err(anyhow::Error::from)?;
+                true
+            }
+            _ => false,
+        };
+        // The repository map agents get, built now so the first card doesn't wait for it.
+        crate::git::exclude_harn_dir(&p.path)?;
+        let (_, stats) = crate::index::update(&p.path)?;
+        let mut v = json!(p);
+        v["wroteToml"] = json!(wrote_toml);
+        v["indexed"] = json!({ "files": stats.files, "symbols": stats.symbols });
+        Ok(v)
+    }
+
+    fn inspect_project(&self, body: &str) -> Reply {
+        #[derive(Deserialize)]
+        struct B {
+            path: String,
+        }
+        let b: B = parse(body)?;
+        let path = expand_home(b.path.trim());
+        if !path.is_dir() {
+            return Err(bad(format!("{} is not a folder", path.display())));
+        }
+        let found = crate::inspect::inspect(&path).map_err(|e| bad(format!("{e:#}")))?;
+        let registered = self.reg.list()?.into_iter().find(|p| p.path == found.root);
+        let mut v = json!(found);
+        v["registeredAs"] = json!(registered.map(|p| p.id));
+        Ok(v)
     }
 
     fn tasks(&self, project: Option<&str>) -> Reply {

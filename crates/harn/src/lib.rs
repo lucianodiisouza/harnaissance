@@ -11,6 +11,7 @@ pub mod eval;
 pub mod feed;
 pub mod git;
 pub mod index;
+pub mod inspect;
 pub mod planner;
 pub mod projects;
 pub mod run;

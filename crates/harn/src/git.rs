@@ -99,7 +99,8 @@ pub fn remove_worktree(root: &Path, wt: &Worktree) -> Result<()> {
     Ok(())
 }
 
-fn exclude_harn_dir(root: &Path) -> Result<()> {
+/// Keeps `.harn/` out of git through `.git/info/exclude`.
+pub fn exclude_harn_dir(root: &Path) -> Result<()> {
     let git_dir = PathBuf::from(git(root, &["rev-parse", "--git-common-dir"])?);
     let git_dir = if git_dir.is_absolute() {
         git_dir
