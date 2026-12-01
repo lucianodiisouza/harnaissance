@@ -11,6 +11,7 @@ use crate::checks;
 use crate::config::Config;
 use crate::context;
 use crate::git;
+use crate::index;
 use crate::runlog::RunLog;
 use crate::slug::slugify;
 
@@ -48,7 +49,10 @@ pub fn system_prompt(branch: &str, cfg: &Config, ctx: &str) -> String {
          You work in a git worktree on branch `{branch}`; stay inside the current directory.\n\
          Do not commit, push or switch branches: harn runs the checks and commits when they pass.\n\
          The task is done when all of these commands succeed:\n{checks}\
-         Keep changes minimal and focused on the task.\n\n\
+         Keep changes minimal and focused on the task.\n\
+         The context already contains the repository map and the current contents of the \
+         files listed in it; do not read those files again or explore the repo to find \
+         things the map already shows. Open other files only when needed.\n\n\
          Repository context:\n{ctx}"
     )
 }
@@ -80,6 +84,10 @@ pub fn run(cwd: &Path, task: &str, cfg: &Config, base: Option<&str>) -> Result<S
     let slug = slugify(task);
     let wt = git::create_worktree(&root, &slug, &base)?;
     let mut log = RunLog::create(&root, &slug)?;
+    index::update(&wt.path)?;
+    let map_bytes = std::fs::metadata(index::md_path(&wt.path))
+        .map(|m| m.len())
+        .unwrap_or(0);
     let ctx = context::build(&wt.path, task);
     eprintln!("harn: branch {} in {}", wt.branch, wt.path.display());
     if !ctx.files.is_empty() {
@@ -95,6 +103,7 @@ pub fn run(cwd: &Path, task: &str, cfg: &Config, base: Option<&str>) -> Result<S
             "worktree": wt.path,
             "context_files": ctx.files,
             "context_bytes": ctx.text.len(),
+            "index_md_bytes": map_bytes,
             "checks": cfg.checks,
             "max_attempts": cfg.max_attempts,
             "agent": { "command": cfg.agent.command, "model": cfg.agent.model },

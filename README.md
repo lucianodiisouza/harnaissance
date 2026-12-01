@@ -13,7 +13,7 @@ harn run "add a --max-attempts flag to harn run"
 What it does:
 
 1. Creates a git worktree for the task on a new branch, `harn/<slug>`, under `.harn/worktrees/`.
-2. Packs a small context: the repo's rules file (`AGENTS.md`, `CLAUDE.md`) plus any file named in the task.
+2. Packs a small context: the repo's rules file (`AGENTS.md`, `CLAUDE.md`, `INDEX.md` or `index.md`), a generated map of the repository (updated for the task's worktree and capped at 32 KiB), plus any file named in the task.
 3. Runs the official Claude Code CLI in the worktree: `claude -p --output-format json --append-system-prompt <context>`.
 4. Runs the checks from `harn.toml` (by default `cargo build`, `cargo clippy -- -D warnings`, `cargo test`).
 5. If a check fails, sends the agent only the compressed errors (not the whole log), resuming the same session, up to `max_attempts` (default 3).
@@ -94,7 +94,9 @@ Each case writes one line to `.harn/evals/<unix-ms>.jsonl`; the command exits 1 
 harn index
 ```
 
-Builds or updates a hash index of the repository at `.harn/index.json`: for every tracked file plus untracked, non-ignored file (skipping binaries and files over 1 MiB), the git blob hash, size, line count and a list of symbols found by simple line-based patterns (Rust, TypeScript/JavaScript, Python, Go). Updating is incremental — a file whose hash hasn't changed since the last run keeps its stored entry instead of being re-read. Not yet wired into the context pack.
+Builds or updates a hash index of the repository at `.harn/index.json`: for every tracked file plus untracked, non-ignored file (skipping binaries and files over 1 MiB), the git blob hash, size, line count and a list of symbols found by simple line-based patterns (Rust, TypeScript/JavaScript, Python, Go). Updating is incremental — a file whose hash hasn't changed since the last run keeps its stored entry instead of being re-read.
+
+It also renders a compact markdown map from that index to `.harn/index.md`, one line per file (path, line count and symbols, test helpers under `mod tests` dropped, capped at 40 symbols). `harn run` regenerates this map for the task's worktree before the first attempt and includes it in the context pack right after the rules files, so the agent stops exploring the repo with `cat`, `ls` and `grep` to find things the map already shows.
 
 ## Development
 

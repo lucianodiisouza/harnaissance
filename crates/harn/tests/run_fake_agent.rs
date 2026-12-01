@@ -80,6 +80,7 @@ fn retries_with_feedback_then_commits_on_branch() {
     let calls: Vec<&str> = calls.split("---\n").filter(|c| !c.is_empty()).collect();
     assert_eq!(calls.len(), 2);
     assert!(calls[0].contains("--append-system-prompt") && calls[0].contains("rules"));
+    assert!(calls[0].contains("- AGENTS.md (1 lines)"));
     assert!(calls[1].contains("--resume s1"));
     assert!(calls[1].contains("error: done.txt is not fixed"));
     assert!(!calls[1].contains("--append-system-prompt"));

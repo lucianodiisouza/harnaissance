@@ -93,11 +93,12 @@ fn main() -> Result<()> {
             let root = harn::git::repo_root(&cwd)?;
             let (_, stats) = harn::index::update(&root)?;
             println!(
-                "{} files indexed, {} re-read, {} symbols -> {}",
+                "{} files indexed, {} re-read, {} symbols -> {} ({})",
                 stats.files,
                 stats.reread,
                 stats.symbols,
-                harn::index::index_path(&root).display()
+                harn::index::index_path(&root).display(),
+                harn::index::md_path(&root).display()
             );
             Ok(())
         }
