@@ -1,0 +1,92 @@
+import { usePoll, totalTokens, type EvalRun } from "./api";
+import { ago, duration, pct, tokens, usd } from "./format";
+import { Status } from "./Status";
+
+const totals = (e: EvalRun) => ({
+  passed: e.cases.filter((c) => c.status === "passed").length,
+  tokens: e.cases.reduce((s, c) => s + totalTokens(c.usage), 0),
+  cost: e.cases.reduce((s, c) => s + c.cost_usd, 0),
+  ms: e.cases.reduce((s, c) => s + c.duration_ms, 0),
+});
+
+export function Evals() {
+  const { data, error } = usePoll<EvalRun[]>("/api/evals", 4000);
+  if (!data) return <p className="muted">{error ?? "Loading…"}</p>;
+  if (data.length === 0) return <p className="empty card">No evals yet. Run harn eval.</p>;
+
+  const oldest = data[data.length - 1];
+  const base = totals(oldest);
+  const chrono = [...data].reverse();
+  const maxCost = Math.max(...chrono.map((e) => totals(e).cost));
+
+  return (
+    <>
+      <section className="card">
+        <h2>
+          Cost per eval run <span className="muted">first run is the baseline</span>
+        </h2>
+        <div className="bars">
+          {chrono.map((e, i) => {
+            const t = totals(e);
+            return (
+              <div key={e.id} className="bar-col" title={`${usd(t.cost)} · ${tokens(t.tokens)} tokens`}>
+                <span className="val">{usd(t.cost)}</span>
+                <i style={{ height: `${(t.cost / maxCost) * 100}%` }} className={i === 0 ? "base" : ""} />
+                <span className="lbl">#{i + 1}</span>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {data.map((e, idx) => {
+        const t = totals(e);
+        const n = data.length - idx;
+        return (
+          <section key={e.id} className="card">
+            <h2>
+              Eval #{n}
+              <span className="muted">{ago(e.startedAt)}</span>
+              <span className="spacer" />
+              <span className="sum">
+                {t.passed}/{e.cases.length} passed · {tokens(t.tokens)} <em>{pct(t.tokens, base.tokens)}</em> ·{" "}
+                {usd(t.cost)} <em>{pct(t.cost, base.cost)}</em> · {duration(t.ms)}
+              </span>
+            </h2>
+            <table>
+              <thead>
+                <tr>
+                  <th>Case</th>
+                  <th>Status</th>
+                  <th className="num">Attempts</th>
+                  <th className="num">Tokens</th>
+                  <th className="num">Cost</th>
+                  <th className="num">Time</th>
+                </tr>
+              </thead>
+              <tbody>
+                {e.cases.map((c) => {
+                  const run = c.log.split("/").pop()!;
+                  return (
+                    <tr key={c.name} onClick={() => (window.location.hash = `#/runs/${encodeURIComponent(run)}`)}>
+                      <td>
+                        <code>{c.name}</code>
+                      </td>
+                      <td>
+                        <Status status={c.status} />
+                      </td>
+                      <td className="num">{c.attempts}</td>
+                      <td className="num">{tokens(totalTokens(c.usage))}</td>
+                      <td className="num">{usd(c.cost_usd)}</td>
+                      <td className="num">{duration(c.duration_ms)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </section>
+        );
+      })}
+    </>
+  );
+}
