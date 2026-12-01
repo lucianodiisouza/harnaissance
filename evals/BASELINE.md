@@ -31,3 +31,14 @@ harn `26b80a1`, same agent and settings. One run per case, so expect noise of th
 | **total** | **5/5** | **79 (91)** | **4,050,264** | **1.8698** | **−13% turns, −11% tokens, −3% cost** |
 
 Read: the map removes some exploration turns, so tokens drop, but cost barely moves: each run writes a slightly bigger prompt to cache, and output (the expensive part per token) is unchanged. Next lever: see where the remaining turns go (the run log does not record tool calls yet).
+
+## 2026-12-01 · same pack, first run with tool calls recorded
+
+harn `8fb973a`. 5/5 passed, 79 turns, 4,278,384 tokens, $1.5940 (−17% cost vs. seed; same pack as the previous run, so the gap is mostly run-to-run noise).
+
+Where the 102 tool calls went: 33 edits, 27 `cargo` commands, 18 file reads (4 of them files already in the context), 1 other. Findings:
+
+- The agent re-runs every check itself (fmt, build, clippy, test, the proof check) before finishing, although harn runs them right after: about a third of all turns.
+- 4 of 5 cases spend 1–2 turns on `cargo fmt --check` failing and then `cargo fmt`.
+- The test files (`crates/harn/tests/*.rs`) and `git.rs`/`run.rs` are read in most cases without being in the pack.
+- Edits mostly go one per turn.
