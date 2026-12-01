@@ -87,6 +87,21 @@ pub struct Task {
     pub tokens: u64,
     #[serde(default)]
     pub cost_usd: f64,
+    /// The agent profile that implements it; `None` is the base `[agent]`.
+    #[serde(default)]
+    pub agent: Option<String>,
+    /// The planner is rewriting this card right now.
+    #[serde(default)]
+    pub planning: bool,
+    /// The reviewer agent's last verdict: `{verdict, comments, round}`.
+    #[serde(default)]
+    pub review: Option<serde_json::Value>,
+    /// A change request from a person; the next run continues on the branch.
+    #[serde(default)]
+    pub feedback: Option<String>,
+    /// The card this one was split from by the planner.
+    #[serde(default)]
+    pub parent: Option<String>,
 }
 
 impl Task {
@@ -110,6 +125,11 @@ impl Task {
             attempts: 0,
             tokens: 0,
             cost_usd: 0.0,
+            agent: None,
+            planning: false,
+            review: None,
+            feedback: None,
+            parent: None,
         }
     }
 

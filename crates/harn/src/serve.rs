@@ -15,6 +15,7 @@ use tiny_http::{Header, Method, Request, Response, Server};
 use crate::board::{Board, Column, Task};
 use crate::config::{self, Config};
 use crate::git;
+use crate::planner;
 use crate::projects::{Project, Registry, Settings};
 use crate::run::{self, Status};
 use crate::runs;
@@ -25,6 +26,9 @@ pub struct App {
     lock: Mutex<()>,
     /// Ids of tasks whose agent is running in this process.
     running: Mutex<HashSet<String>>,
+    /// A handle to the `Arc` this app lives in, for background work started
+    /// from a request.
+    this: std::sync::OnceLock<std::sync::Weak<App>>,
 }
 
 /// An HTTP error: status code and message.
@@ -50,11 +54,14 @@ type Reply = std::result::Result<Value, Fail>;
 
 impl App {
     pub fn new(home: PathBuf) -> Arc<Self> {
-        Arc::new(Self {
+        let app = Arc::new(Self {
             reg: Registry::new(home),
             lock: Mutex::new(()),
             running: Mutex::new(HashSet::new()),
-        })
+            this: std::sync::OnceLock::new(),
+        });
+        let _ = app.this.set(Arc::downgrade(&app));
+        app
     }
 
     /// Tasks left in Running by a previous server go to Failed.
@@ -63,6 +70,11 @@ impl App {
         for p in self.reg.list()? {
             let board = Board::open(&p.path);
             for mut t in board.list()? {
+                if t.planning {
+                    t.planning = false;
+                    t.error = Some("interrupted: the server stopped while planning".into());
+                    board.save(&mut t)?;
+                }
                 if t.column == Column::Running {
                     t.column = Column::Failed;
                     t.error = Some("interrupted: the server stopped while this task ran".into());
@@ -135,22 +147,49 @@ impl App {
     }
 
     fn run_task(&self, p: &Project, task: &Task) {
-        let outcome = Config::load(&p.path).and_then(|cfg| {
-            run::run_observed(&p.path, &task.prompt(), &cfg, None, &mut |s| {
-                let log = s.log.file_name().map(|n| n.to_string_lossy().into_owned());
-                let _ = self.update(p, &task.id, |t| {
-                    t.branch = Some(s.branch.clone());
-                    t.worktree = Some(s.worktree.clone());
-                    t.base = Some(s.base.clone());
-                    t.runs.extend(log);
-                });
+        // A change request continues on the branch the card already has.
+        let existing = match (&task.feedback, &task.worktree, &task.branch, &task.base) {
+            (Some(_), Some(path), Some(branch), Some(base)) if path.exists() => {
+                Some(git::Worktree {
+                    path: path.clone(),
+                    branch: branch.clone(),
+                    base: base.clone(),
+                })
+            }
+            _ => None,
+        };
+        let prompt = match (&task.feedback, &existing) {
+            (Some(f), Some(wt)) => format!(
+                "{}\n\nYou already worked on this task on this branch (see `git log {}..HEAD`). \
+                 A person reviewed it and asks for these changes:\n\n{f}",
+                task.prompt(),
+                wt.base
+            ),
+            _ => task.prompt(),
+        };
+        let outcome = Config::load(&p.path)
+            .and_then(|cfg| match &task.agent {
+                Some(a) => cfg.for_agent(a),
+                None => Ok(cfg),
             })
-        });
+            .and_then(|cfg| {
+                run::run_observed(&p.path, &prompt, &cfg, None, existing.as_ref(), &mut |s| {
+                    let log = s.log.file_name().map(|n| n.to_string_lossy().into_owned());
+                    let _ = self.update(p, &task.id, |t| {
+                        t.branch = Some(s.branch.clone());
+                        t.worktree = Some(s.worktree.clone());
+                        t.base = Some(s.base.clone());
+                        t.runs.extend(log);
+                        t.feedback = None;
+                    });
+                })
+            });
         let _ = self.update(p, &task.id, |t| match outcome {
             Ok(s) => {
                 t.attempts += s.attempts;
                 t.tokens += s.usage.total();
                 t.cost_usd += s.cost_usd;
+                t.review = s.review.as_ref().map(|r| json!(r));
                 if s.status == Status::Passed {
                     t.column = Column::Review;
                     t.error = None;
@@ -167,6 +206,48 @@ impl App {
             }
         });
         self.running.lock().unwrap().remove(&task.id);
+    }
+
+    /// Runs the planner on a backlog card in the background.
+    fn plan_task(&self, p: &Project, task: &Task) {
+        let outcome = Config::load(&p.path).and_then(|cfg| {
+            let profiles: Vec<(String, String)> = cfg
+                .agents
+                .iter()
+                .map(|(n, pr)| (n.clone(), pr.description.clone()))
+                .collect();
+            let pcfg = cfg.for_agent("planner")?;
+            planner::plan(&p.path, &task.prompt(), &pcfg, &profiles, &mut |_| {}).map(|o| (o, cfg))
+        });
+        let _g = self.lock.lock().unwrap();
+        let board = Board::open(&p.path);
+        let Ok(Some(mut t)) = board.get(&task.id) else {
+            return;
+        };
+        t.planning = false;
+        match outcome {
+            Ok((o, cfg)) => {
+                let valid = |a: &Option<String>| a.clone().filter(|n| cfg.agents.contains_key(n));
+                t.title = o.plan.task.title.trim().into();
+                t.body = o.plan.task.body.trim().into();
+                t.agent = valid(&o.plan.task.agent).or(t.agent.take());
+                t.tokens += o.agent.usage.total();
+                t.cost_usd += o.agent.total_cost_usd;
+                t.runs
+                    .extend(o.log.file_name().map(|n| n.to_string_lossy().into_owned()));
+                t.error = None;
+                let mut order = t.order;
+                for sub in &o.plan.subtasks {
+                    order += 0.001;
+                    let mut st = Task::new(&p.id, &sub.title, &sub.body, Column::Backlog, order);
+                    st.agent = valid(&sub.agent);
+                    st.parent = Some(t.id.clone());
+                    let _ = board.save(&mut st);
+                }
+            }
+            Err(e) => t.error = Some(format!("planner: {e:#}")),
+        }
+        let _ = board.save(&mut t);
     }
 
     // ---- HTTP ---------------------------------------------------------------
@@ -254,7 +335,48 @@ impl App {
                 Ok(json!({ "stat": stat, "patch": patch }))
             }
             (Post, ["api", "tasks", id, "merge"]) => self.merge_task(id),
+            (Post, ["api", "tasks", id, "changes"]) => self.request_changes(id, body),
+            (Get, ["api", "projects", id, "agents"]) => {
+                let p = self.project(id)?;
+                let cfg = Config::load(&p.path).map_err(|e| bad(format!("{e:#}")))?;
+                let list: Vec<Value> = cfg
+                    .profile_names()
+                    .into_iter()
+                    .map(|(name, pr)| {
+                        json!({
+                            "name": name,
+                            "description": pr.description,
+                            "model": pr.model.or(cfg.agent.model.clone()),
+                            "builtin": config::builtin_profile(&name).is_some() && !cfg.agents.contains_key(&name),
+                            "implements": name != "planner" && name != "reviewer",
+                        })
+                    })
+                    .collect();
+                Ok(
+                    json!({ "agents": list, "review": { "enabled": cfg.review.enabled, "agent": cfg.review.agent, "maxRounds": cfg.review.max_rounds } }),
+                )
+            }
             (Post, ["api", "tasks", id, "discard"]) => self.discard_task(id),
+            (Post, ["api", "tasks", id, "plan"]) => {
+                let (p, t) = {
+                    let _g = self.lock.lock().unwrap();
+                    let (p, board, mut t) = self.task(id)?;
+                    if t.column != Column::Backlog || t.planning {
+                        return Err(conflict("only backlog cards that are not being planned"));
+                    }
+                    t.planning = true;
+                    t.error = None;
+                    board.save(&mut t)?;
+                    (p, t)
+                };
+                let app = self
+                    .this
+                    .get()
+                    .and_then(|w| w.upgrade())
+                    .ok_or_else(|| Fail(500, "server not ready".into()))?;
+                std::thread::spawn(move || app.plan_task(&p, &t));
+                Ok(json!({ "ok": true }))
+            }
             _ => Err(not_found()),
         }
     }
@@ -320,6 +442,7 @@ impl App {
             #[serde(default)]
             body: String,
             column: Option<Column>,
+            agent: Option<String>,
         }
         let b: B = parse(body)?;
         if b.title.trim().is_empty() {
@@ -333,6 +456,7 @@ impl App {
         let _g = self.lock.lock().unwrap();
         let board = Board::open(&p.path);
         let mut t = Task::new(&p.id, &b.title, &b.body, column, board.next_order(column)?);
+        t.agent = b.agent.filter(|a| !a.is_empty());
         board.save(&mut t)?;
         Ok(json!(t))
     }
@@ -344,12 +468,17 @@ impl App {
             body: Option<String>,
             column: Option<Column>,
             order: Option<f64>,
+            /// Empty string clears it.
+            agent: Option<String>,
         }
         let b: B = parse(body)?;
         let _g = self.lock.lock().unwrap();
         let (p, board, mut t) = self.task(id)?;
         let editable = matches!(t.column, Column::Backlog | Column::Ready | Column::Failed);
-        if (b.title.is_some() || b.body.is_some()) && !editable {
+        if t.planning && (b.column.is_some() || b.title.is_some() || b.body.is_some()) {
+            return Err(conflict("the planner is still working on this card"));
+        }
+        if (b.title.is_some() || b.body.is_some() || b.agent.is_some()) && !editable {
             return Err(conflict(
                 "only backlog, ready and failed tasks can be edited",
             ));
@@ -362,6 +491,9 @@ impl App {
         }
         if let Some(text) = b.body {
             t.body = text.trim().into();
+        }
+        if let Some(a) = b.agent {
+            t.agent = Some(a).filter(|a| !a.is_empty());
         }
         if let Some(col) = b.column.filter(|c| *c != t.column) {
             if !col.is_manual() {
@@ -419,6 +551,23 @@ impl App {
         t.order = board.next_order(Column::Done)?;
         board.save(&mut t)?;
         Ok(json!({ "task": t, "head": head }))
+    }
+
+    fn request_changes(&self, id: &str, body: &str) -> Reply {
+        let text = parse::<TextBody>(body)?.text;
+        if text.trim().is_empty() {
+            return Err(bad("say what should change"));
+        }
+        let _g = self.lock.lock().unwrap();
+        let (_, board, mut t) = self.task(id)?;
+        if t.column != Column::Review {
+            return Err(conflict("only tasks in review"));
+        }
+        t.feedback = Some(text.trim().into());
+        t.column = Column::Ready;
+        t.order = board.next_order(Column::Ready)?;
+        board.save(&mut t)?;
+        Ok(json!(t))
     }
 
     fn discard_task(&self, id: &str) -> Reply {

@@ -25,6 +25,9 @@ enum Command {
         /// Start the task branch from this revision instead of HEAD.
         #[arg(long, value_name = "REV")]
         base: Option<String>,
+        /// Agent profile to use (`[agents.<name>]` in harn.toml).
+        #[arg(long, value_name = "NAME")]
+        agent: Option<String>,
     },
     /// Replay a versioned suite of tasks and report attempts, tokens and cost.
     Eval {
@@ -61,10 +64,14 @@ fn main() -> Result<()> {
             task,
             max_attempts,
             base,
+            agent,
         } => {
             let cwd = std::env::current_dir()?;
             let root = harn::git::repo_root(&cwd)?;
             let mut config = Config::load(&root)?;
+            if let Some(a) = agent {
+                config = config.for_agent(&a)?;
+            }
             if let Some(n) = max_attempts {
                 config.max_attempts = n;
             }

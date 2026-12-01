@@ -43,12 +43,21 @@ pub struct Summary {
     pub log: PathBuf,
     /// The agent's error message, for `AgentError`.
     pub error: Option<String>,
+    /// The reviewer's last verdict, when `[review]` is enabled.
+    pub review: Option<ReviewOutcome>,
 }
 
 pub fn system_prompt(branch: &str, cfg: &Config, ctx: &str) -> String {
     let checks: String = cfg.checks.iter().map(|c| format!("- `{c}`\n")).collect();
+    let role = match &cfg.role {
+        Some(r) if !r.prompt.trim().is_empty() => {
+            format!("Your role: {}. {}\n", r.name, r.prompt.trim())
+        }
+        _ => String::new(),
+    };
     format!(
         "You are running under harn (Harnaissance), an orchestrator for coding agents.\n\
+         {role}\
          You work in a git worktree on branch `{branch}`; stay inside the current directory.\n\
          Do not commit, push or switch branches: harn runs the checks and commits when they pass.\n\
          The task is done when all of these commands succeed:\n{checks}\
@@ -96,23 +105,31 @@ pub struct Started {
 /// Runs `task` in the repo containing `cwd`. `base` is the revision the task
 /// branch starts from (defaults to HEAD when `None`). Progress goes to stderr.
 pub fn run(cwd: &Path, task: &str, cfg: &Config, base: Option<&str>) -> Result<Summary> {
-    run_observed(cwd, task, cfg, base, &mut |_| {})
+    run_observed(cwd, task, cfg, base, None, &mut |_| {})
 }
 
 /// Like [`run`], calling `on_start` once the branch and run log exist, so a
-/// caller (the board) can link to the run while it happens.
+/// caller (the board) can link to the run while it happens. With `existing`,
+/// the run continues on that worktree and branch instead of making new ones
+/// (a change request on work already done).
 pub fn run_observed(
     cwd: &Path,
     task: &str,
     cfg: &Config,
     base: Option<&str>,
+    existing: Option<&git::Worktree>,
     on_start: &mut dyn FnMut(&Started),
 ) -> Result<Summary> {
     let root = git::repo_root(cwd)?;
-    let base = git::resolve_rev(&root, base.unwrap_or("HEAD"))?;
     // The branch is named after the first line, the task's title.
     let slug = slugify(task.lines().next().unwrap_or(task));
-    let wt = git::create_worktree(&root, &slug, &base)?;
+    let wt = match existing {
+        Some(wt) => wt.clone(),
+        None => {
+            let base = git::resolve_rev(&root, base.unwrap_or("HEAD"))?;
+            git::create_worktree(&root, &slug, &base)?
+        }
+    };
     let mut log = RunLog::create(&root, &slug)?;
     on_start(&Started {
         branch: wt.branch.clone(),
@@ -124,12 +141,22 @@ pub fn run_observed(
     let map_bytes = std::fs::metadata(index::md_path(&wt.path))
         .map(|m| m.len())
         .unwrap_or(0);
-    let ctx = context::build(&wt.path, task);
+    let skills = cfg
+        .role
+        .as_ref()
+        .map(|r| r.skills.clone())
+        .unwrap_or_default();
+    let ctx = context::build_with(&wt.path, task, &skills);
     eprintln!("harn: branch {} in {}", wt.branch, wt.path.display());
     if !ctx.files.is_empty() {
         let names: Vec<String> = ctx.files.iter().map(|p| p.display().to_string()).collect();
         eprintln!("harn: context {}", names.join(", "));
     }
+    let review_cfg = if cfg.review.enabled {
+        Some(cfg.for_agent(&cfg.review.agent)?)
+    } else {
+        None
+    };
     log.event(
         "run_start",
         &json!({
@@ -137,11 +164,14 @@ pub fn run_observed(
             "branch": wt.branch,
             "base": wt.base,
             "worktree": wt.path,
+            "continued": existing.is_some(),
             "context_files": ctx.files,
             "context_bytes": ctx.text.len(),
             "index_md_bytes": map_bytes,
             "checks": cfg.checks,
             "max_attempts": cfg.max_attempts,
+            "role": cfg.role.as_ref().map(|r| &r.name),
+            "review": review_cfg.as_ref().map(|r| json!({ "agent": cfg.review.agent, "model": r.agent.model, "max_rounds": cfg.review.max_rounds })),
             "agent": { "command": cfg.agent.command, "model": cfg.agent.model },
         }),
     )?;
@@ -160,9 +190,16 @@ pub fn run_observed(
         tools: Vec::new(),
         log: log.path.clone(),
         error: None,
+        review: None,
     };
+    let role_name = cfg
+        .role
+        .as_ref()
+        .map(|r| r.name.clone())
+        .unwrap_or_else(|| "implementer".into());
     let mut prompt = task.to_string();
     let mut session: Option<String> = None;
+    let mut review_rounds = 0;
 
     for attempt in 1..=cfg.max_attempts {
         summary.attempts = attempt;
@@ -182,7 +219,7 @@ pub fn run_observed(
             eprintln!("{line}");
             let _ = log.event(
                 "feed",
-                &json!({ "attempt": attempt, "line": line.trim_start() }),
+                &json!({ "attempt": attempt, "role": role_name, "line": line.trim_start() }),
             );
         })?;
         summary.usage.add(&res.usage);
@@ -221,7 +258,23 @@ pub fn run_observed(
         }
         if passed {
             summary.status = Status::Passed;
-            break;
+            let Some(rcfg) = &review_cfg else { break };
+            if review_rounds >= cfg.review.max_rounds {
+                break;
+            }
+            review_rounds += 1;
+            eprintln!("harn: attempt {attempt}: review round {review_rounds}");
+            let (verdict, rres) = review(&wt, task, cfg, rcfg, &ctx.text, review_rounds, &mut log)?;
+            summary.usage.add(&rres.usage);
+            summary.cost_usd += rres.total_cost_usd;
+            summary.tools.extend(rres.tools.iter().cloned());
+            let send_back = verdict.verdict == Verdict::Changes && attempt < cfg.max_attempts;
+            summary.review = Some(verdict.clone());
+            if !send_back {
+                break;
+            }
+            prompt = review_feedback_prompt(&verdict.comments);
+            continue;
         }
         let feedback = checks::feedback(&results);
         eprintln!(
@@ -233,6 +286,119 @@ pub fn run_observed(
 
     log.event("run_end", &summary)?;
     Ok(summary)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Approve,
+    Changes,
+    /// The reviewer did not end with a readable verdict.
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ReviewOutcome {
+    pub verdict: Verdict,
+    pub comments: Vec<String>,
+    pub round: u32,
+}
+
+/// The marker the reviewer ends its answer with, followed by JSON.
+pub const VERDICT_MARKER: &str = "VERDICT:";
+
+/// Reads `VERDICT: {"verdict": "approve"|"changes", "comments": [...]}` from
+/// the reviewer's final message (the last marker wins).
+pub fn parse_verdict(text: &str) -> (Verdict, Vec<String>) {
+    #[derive(serde::Deserialize)]
+    struct V {
+        verdict: Verdict,
+        #[serde(default)]
+        comments: Vec<String>,
+    }
+    let Some(i) = text.rfind(VERDICT_MARKER) else {
+        return (Verdict::Unknown, Vec::new());
+    };
+    let rest = text[i + VERDICT_MARKER.len()..].trim();
+    let rest = rest.trim_start_matches("```json").trim_start_matches("```");
+    let json = match (rest.find('{'), rest.rfind('}')) {
+        (Some(a), Some(b)) if b > a => &rest[a..=b],
+        _ => return (Verdict::Unknown, Vec::new()),
+    };
+    match serde_json::from_str::<V>(json) {
+        Ok(v) => (v.verdict, v.comments),
+        Err(_) => (Verdict::Unknown, Vec::new()),
+    }
+}
+
+pub fn review_system_prompt(rcfg: &Config, task: &str, base: &str, ctx: &str) -> String {
+    let role = rcfg.role.as_ref().map(|r| r.prompt.as_str()).unwrap_or("");
+    let checks: String = rcfg.checks.iter().map(|c| format!("- `{c}`\n")).collect();
+    format!(
+        "You are running under harn (Harnaissance), an orchestrator for coding agents.\n\
+         {role}\n\n\
+         The task given to the implementer:\n<task>\n{task}\n</task>\n\n\
+         These checks already passed:\n{checks}\n\
+         See the change with `git diff {base}..HEAD` and read whatever code you need. \
+         Do not edit files.\n\
+         End your answer with one line: {VERDICT_MARKER} followed by JSON, \
+         {{\"verdict\": \"approve\"}} or {{\"verdict\": \"changes\", \"comments\": [\"...\"]}}. \
+         Each comment says what is wrong and where (file and symbol), in one or two sentences.\n\n\
+         Repository context:\n{ctx}"
+    )
+}
+
+pub fn review_feedback_prompt(comments: &[String]) -> String {
+    let list: String = comments.iter().map(|c| format!("- {c}\n")).collect();
+    format!(
+        "The checks passed, but the reviewer asked for changes. Address each point, \
+         then stop.\n\n{list}"
+    )
+}
+
+/// Runs the reviewer agent once on the worktree and logs a `review` event.
+fn review(
+    wt: &git::Worktree,
+    task: &str,
+    cfg: &Config,
+    rcfg: &Config,
+    ctx: &str,
+    round: u32,
+    log: &mut RunLog,
+) -> Result<(ReviewOutcome, agent::AgentResult)> {
+    let role = &cfg.review.agent;
+    let system = review_system_prompt(rcfg, task, &wt.base, ctx);
+    let req = agent::Request {
+        prompt: "Review the change on this branch.",
+        system: &system,
+        resume: None,
+    };
+    let res = agent::run(&wt.path, &rcfg.agent, &req, &mut |line| {
+        eprintln!("{line}");
+        let _ = log.event(
+            "feed",
+            &json!({ "round": round, "role": role, "line": line.trim_start() }),
+        );
+    })?;
+    let (verdict, comments) = if res.is_error {
+        (
+            Verdict::Unknown,
+            vec![format!("reviewer error: {}", res.result)],
+        )
+    } else {
+        parse_verdict(&res.result)
+    };
+    let outcome = ReviewOutcome {
+        verdict,
+        comments,
+        round,
+    };
+    log.event(
+        "review",
+        &json!({ "round": round, "role": role, "agent": res, "verdict": outcome.verdict, "comments": outcome.comments }),
+    )?;
+    eprintln!("harn: review round {round}: {:?}", outcome.verdict);
+    Ok((outcome, res))
 }
 
 /// Tool call counts by name across all attempts, most used first, e.g.
@@ -316,6 +482,31 @@ mod tests {
     }
 
     #[test]
+    fn parses_the_last_verdict() {
+        let (v, c) = parse_verdict(
+            "Looks fine.\nVERDICT: {\"verdict\": \"changes\", \"comments\": [\"x\"]}\n",
+        );
+        assert_eq!(v, Verdict::Changes);
+        assert_eq!(c, vec!["x"]);
+        let (v, _) = parse_verdict(
+            "VERDICT: {\"verdict\":\"changes\"}\nVERDICT: ```json\n{\"verdict\":\"approve\"}\n```",
+        );
+        assert_eq!(v, Verdict::Approve);
+        assert_eq!(parse_verdict("no marker").0, Verdict::Unknown);
+        assert_eq!(parse_verdict("VERDICT: maybe").0, Verdict::Unknown);
+    }
+
+    #[test]
+    fn role_prompt_goes_into_the_system_prompt() {
+        let cfg = Config::parse("[agents.web]\nprompt = \"Use tokens.\"\n")
+            .unwrap()
+            .for_agent("web")
+            .unwrap();
+        assert!(system_prompt("harn/x", &cfg, "").contains("Your role: web. Use tokens.\n"));
+        assert!(!system_prompt("harn/x", &Config::default(), "").contains("Your role"));
+    }
+
+    #[test]
     fn system_prompt_lists_checks() {
         let p = system_prompt("harn/x", &Config::default(), "CTX");
         assert!(p.contains("- `cargo test`\n"));
@@ -345,6 +536,7 @@ mod tests {
             tools: vec![tool("Bash", false), tool("Edit", true), tool("Bash", false)],
             log: PathBuf::from("/log.jsonl"),
             error: None,
+            review: None,
         };
         assert!(render(&s).contains("tools:    Bash 2, Edit 1 (1 failed)\n"));
         assert!(!render(&Summary {

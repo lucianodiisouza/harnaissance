@@ -130,3 +130,146 @@ fn ready_task_runs_lands_in_review_and_merges() {
         "branch removed"
     );
 }
+
+/// One fake `claude` for every role: the planner answers with a PLAN line,
+/// the reviewer asks for changes once and then approves, the implementer
+/// writes the file.
+const ROLES_AGENT: &str = r#"#!/bin/sh
+emit() { printf '{"type":"result","is_error":false,"result":"%s","session_id":"s1","num_turns":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5}}\n' "$1"; }
+case "$*" in
+  *"Plan this request"*)
+    emit 'PLAN: {\"title\": \"Make done.txt say fixed\", \"body\": \"Write done.txt.\", \"agent\": \"writer\", \"subtasks\": [{\"title\": \"Document done.txt\", \"agent\": \"ghost\"}]}' ;;
+  *"You are the reviewer"*)
+    n=$(cat "$HARN_TEST_DIR/reviews" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$HARN_TEST_DIR/reviews"
+    if [ "$n" = 1 ]; then emit 'VERDICT: {\"verdict\": \"changes\", \"comments\": [\"add a newline\"]}'
+    else emit 'VERDICT: {\"verdict\": \"approve\"}'; fi ;;
+  *)
+    echo "$*" | grep -q "add a newline" && echo second >> "$HARN_TEST_DIR/implementer"
+    echo "$*" | grep -q "asks for these changes" && echo changes >> "$HARN_TEST_DIR/implementer"
+    echo fixed > done.txt; emit ok ;;
+esac
+"#;
+
+fn wait_until(app: &App, url: &str, done: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let t = call(app, Method::Get, url, json!(null));
+        if done(&t) {
+            return t;
+        }
+        assert!(Instant::now() < deadline, "timed out: {t}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn planner_implementer_reviewer_and_change_request() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let agent = d.path().join("fake-agent");
+    std::fs::write(&agent, ROLES_AGENT).unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = [\"grep -q fixed done.txt\"]\nfixes = []\nmax_attempts = 3\n\
+             [agent]\ncommand = \"{}\"\n\
+             [agents.writer]\ndescription = \"writes files\"\nprompt = \"You write files.\"\n\
+             [review]\nenabled = true\nmax_rounds = 3\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    // SAFETY: tests in this file do not read HARN_TEST_DIR concurrently.
+    unsafe { std::env::set_var("HARN_TEST_DIR", d.path()) };
+
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "roles" }),
+    );
+    let agents = call(&app, Method::Get, "/api/projects/roles/agents", json!(null));
+    assert_eq!(agents["agents"][0]["name"], "writer");
+    assert_eq!(agents["review"]["enabled"], true);
+
+    // Planner: rewrites the card, keeps only known profiles, adds a subtask.
+    let t = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "roles", "title": "the file thing" }),
+    );
+    let id = t["id"].as_str().unwrap().to_string();
+    let url = format!("/api/tasks/{id}");
+    call(&app, Method::Post, &format!("{url}/plan"), json!(null));
+    let planned = wait_until(&app, &url, |t| t["planning"] == false);
+    assert_eq!(planned["title"], "Make done.txt say fixed", "{planned}");
+    assert_eq!(planned["agent"], "writer");
+    let all = call(&app, Method::Get, "/api/tasks?project=roles", json!(null));
+    let sub = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["parent"] == id.as_str())
+        .expect("subtask");
+    assert_eq!(sub["title"], "Document done.txt");
+    assert!(sub["agent"].is_null(), "unknown profile dropped");
+
+    // Implementer + reviewer: the first review sends it back, the second approves.
+    call(&app, Method::Patch, &url, json!({ "column": "ready" }));
+    app.tick().unwrap();
+    let reviewed = wait_until(&app, &url, |t| {
+        t["column"] != "running" && t["column"] != "ready"
+    });
+    assert_eq!(reviewed["column"], "review", "{reviewed}");
+    assert_eq!(reviewed["review"]["verdict"], "approve");
+    assert_eq!(reviewed["attempts"], 2);
+    let log = reviewed["runs"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .as_str()
+        .unwrap();
+    let run = call(
+        &app,
+        Method::Get,
+        &format!("/api/projects/roles/runs/{log}"),
+        json!(null),
+    );
+    let reviews = run["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event"] == "review")
+        .count();
+    assert_eq!(reviews, 2);
+    assert_eq!(run["events"][0]["role"], "writer");
+
+    // A person asks for changes: same branch, the agent gets the comment.
+    let branch = reviewed["branch"].clone();
+    let back = call(
+        &app,
+        Method::Post,
+        &format!("{url}/changes"),
+        json!({ "text": "use caps" }),
+    );
+    assert_eq!(back["column"], "ready");
+    app.tick().unwrap();
+    let again = wait_until(&app, &url, |t| {
+        t["column"] == "review"
+            && t["feedback"].is_null()
+            && t["runs"].as_array().unwrap().len() == 3
+    });
+    assert_eq!(again["branch"], branch);
+    let calls = std::fs::read_to_string(d.path().join("implementer")).unwrap();
+    assert_eq!(calls, "second\nchanges\n");
+}

@@ -27,6 +27,12 @@ pub struct Context {
 
 /// Builds the pack from files under `dir` (the task's worktree).
 pub fn build(dir: &Path, task: &str) -> Context {
+    build_with(dir, task, &[])
+}
+
+/// Like [`build`], adding `extra` repo-relative files (a role's skills) right
+/// after the repository map.
+pub fn build_with(dir: &Path, task: &str, extra: &[String]) -> Context {
     let mut paths: Vec<PathBuf> = RULES_FILES
         .iter()
         .map(PathBuf::from)
@@ -36,7 +42,11 @@ pub fn build(dir: &Path, task: &str) -> Context {
     if dir.join(&map_path).is_file() && !paths.contains(&map_path) {
         paths.push(map_path.clone());
     }
-    for p in mentioned_files(dir, task) {
+    let extra = extra
+        .iter()
+        .map(PathBuf::from)
+        .filter(|p| !p.is_absolute() && !p.components().any(|c| c.as_os_str() == ".."));
+    for p in extra.chain(mentioned_files(dir, task)) {
         if !paths.contains(&p) {
             paths.push(p);
         }
