@@ -1,0 +1,107 @@
+//! End-to-end `harn run` against a fake agent script, so the whole loop
+//! (worktree, retry with feedback, commit, log) runs without network.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Command;
+
+fn sh(dir: &Path, cmd: &str) -> String {
+    let out = Command::new("sh").arg("-c").arg(cmd).current_dir(dir).output().unwrap();
+    assert!(out.status.success(), "{cmd}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A repo whose agent is `script` and whose only check needs `done.txt` to say "fixed".
+fn setup(script: &str) -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let agent = d.path().join("fake-agent");
+    std::fs::write(&agent, script).unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = [\"grep -q fixed done.txt || {{ echo 'error: done.txt is not fixed'; exit 1; }}\"]\n\
+             [agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(repo.join("AGENTS.md"), "rules\n").unwrap();
+    sh(&repo, "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init");
+    d
+}
+
+const RESULT: &str = r#"{"type":"result","is_error":false,"result":"ok","session_id":"s1","num_turns":2,"total_cost_usd":0.01,"usage":{"input_tokens":100,"output_tokens":50,"cache_creation_input_tokens":0,"cache_read_input_tokens":1000}}"#;
+
+#[test]
+fn retries_with_feedback_then_commits_on_branch() {
+    // First call writes a wrong file; the resumed call fixes it.
+    let d = setup(&format!(
+        "#!/bin/sh\nprintf '%s\\n---\\n' \"$*\" >> \"$FAKE_LOG\"\n\
+         case \"$*\" in *--resume*) echo fixed > done.txt ;; *) echo broken > done.txt ;; esac\n\
+         echo '{RESULT}'\n"
+    ));
+    let repo = d.path().join("repo");
+    let log = d.path().join("agent.log");
+    let out = Command::new(env!("CARGO_BIN_EXE_harn"))
+        .args(["run", "make done.txt say fixed"])
+        .current_dir(&repo)
+        .env("FAKE_LOG", &log)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("status:   passed"));
+    assert!(stdout.contains("attempts: 2"));
+    assert!(stdout.contains("tokens:   2300"));
+    assert!(stdout.contains("cost:     $0.0200"));
+
+    // The second call resumed the session and got only the compressed error.
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let calls: Vec<&str> = calls.split("---\n").filter(|c| !c.is_empty()).collect();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].contains("--append-system-prompt") && calls[0].contains("rules"));
+    assert!(calls[1].contains("--resume s1"));
+    assert!(calls[1].contains("error: done.txt is not fixed"));
+    assert!(!calls[1].contains("--append-system-prompt"));
+
+    // One verified commit on the task branch; main is untouched.
+    let branch = "harn/make-done-txt-say-fixed";
+    assert_eq!(sh(&repo, &format!("git show {branch}:done.txt")), "fixed");
+    assert_eq!(sh(&repo, &format!("git rev-list --count main..{branch}")), "1");
+    assert!(sh(&repo, &format!("git log -1 --format=%B {branch}")).contains("Harn-Attempt: 2"));
+    assert!(!repo.join("done.txt").exists());
+    assert_eq!(sh(&repo, "git status --porcelain"), "");
+
+    // The run log has start, two attempts and end.
+    let runs = sh(&repo, "cat .harn/runs/*.jsonl");
+    let events: Vec<serde_json::Value> = runs.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let names: Vec<&str> = events.iter().map(|e| e["event"].as_str().unwrap()).collect();
+    assert_eq!(names, ["run_start", "attempt", "attempt", "run_end"]);
+    assert_eq!(events[1]["passed"], false);
+    assert_eq!(events[3]["status"], "passed");
+}
+
+#[test]
+fn agent_error_stops_without_retrying() {
+    let d = setup(
+        "#!/bin/sh\necho x >> \"$FAKE_LOG\"\n\
+         echo '{\"type\":\"result\",\"is_error\":true,\"result\":\"Not logged in\",\"usage\":{}}'\n",
+    );
+    let repo = d.path().join("repo");
+    let log = d.path().join("agent.log");
+    let out = Command::new(env!("CARGO_BIN_EXE_harn"))
+        .args(["run", "anything"])
+        .current_dir(&repo)
+        .env("FAKE_LOG", &log)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success());
+    assert!(stdout.contains("status:   agent error"));
+    assert!(stdout.contains("error:    Not logged in"));
+    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+}
