@@ -1,0 +1,164 @@
+//! Runs the official Claude Code CLI in print mode inside the worktree.
+//!
+//! harn never reads, stores or forwards the user's Claude credentials: it only
+//! starts the `claude` binary the user installed and logged into, and reads the
+//! JSON result it prints.
+
+use std::path::Path;
+use std::process::Command;
+use std::time::Instant;
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::config::AgentConfig;
+
+/// What one `claude -p` call reported.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgentResult {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub is_error: bool,
+    #[serde(default)]
+    pub result: String,
+    #[serde(default)]
+    pub num_turns: u32,
+    #[serde(default)]
+    pub total_cost_usd: f64,
+    #[serde(default)]
+    pub usage: Usage,
+    #[serde(default, skip_deserializing)]
+    pub duration_ms: u128,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_input_tokens: u64,
+    #[serde(default)]
+    pub cache_read_input_tokens: u64,
+}
+
+impl Usage {
+    pub fn total(&self) -> u64 {
+        self.input_tokens + self.output_tokens + self.cache_creation_input_tokens + self.cache_read_input_tokens
+    }
+
+    pub fn add(&mut self, other: &Usage) {
+        self.input_tokens += other.input_tokens;
+        self.output_tokens += other.output_tokens;
+        self.cache_creation_input_tokens += other.cache_creation_input_tokens;
+        self.cache_read_input_tokens += other.cache_read_input_tokens;
+    }
+}
+
+pub struct Request<'a> {
+    pub prompt: &'a str,
+    /// Appended to Claude Code's own system prompt.
+    pub system: &'a str,
+    /// Continue this session instead of starting a new one (retries).
+    pub resume: Option<&'a str>,
+}
+
+/// The argument list for `claude`, without the program name.
+///
+/// `--allowedTools` is variadic, so it goes first (the next `--flag` ends it),
+/// and the prompt goes last, right after `-p`.
+pub fn args(cfg: &AgentConfig, req: &Request) -> Vec<String> {
+    let mut a: Vec<String> = Vec::new();
+    if !cfg.allowed_tools.is_empty() {
+        a.push("--allowedTools".into());
+        a.extend(cfg.allowed_tools.iter().cloned());
+    }
+    a.extend(["--output-format".into(), "json".into()]);
+    a.extend(["--permission-mode".into(), cfg.permission_mode.clone()]);
+    if let Some(m) = &cfg.model {
+        a.extend(["--model".into(), m.clone()]);
+    }
+    if let Some(id) = req.resume {
+        a.extend(["--resume".into(), id.into()]);
+    }
+    if !req.system.is_empty() {
+        a.extend(["--append-system-prompt".into(), req.system.into()]);
+    }
+    a.extend(cfg.extra_args.iter().cloned());
+    a.extend(["-p".into(), req.prompt.into()]);
+    a
+}
+
+pub fn parse(stdout: &str) -> Result<AgentResult> {
+    // Print mode emits one JSON object; take the last line that parses, in case
+    // anything else was printed before it.
+    stdout
+        .lines()
+        .rev()
+        .find_map(|l| serde_json::from_str::<AgentResult>(l.trim()).ok())
+        .context("agent did not print a JSON result")
+}
+
+pub fn run(dir: &Path, cfg: &AgentConfig, req: &Request) -> Result<AgentResult> {
+    let start = Instant::now();
+    let out = Command::new(&cfg.command)
+        .args(args(cfg, req))
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .with_context(|| format!("failed to start `{}`; is it installed and on PATH?", cfg.command))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut res = match parse(&stdout) {
+        Ok(r) => r,
+        Err(e) => bail!(
+            "{e} (exit {:?}): {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    };
+    res.duration_ms = start.elapsed().as_millis();
+    Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":4,"result":"Done.","session_id":"abc","total_cost_usd":0.0123,"usage":{"input_tokens":10,"output_tokens":200,"cache_creation_input_tokens":1000,"cache_read_input_tokens":5000,"service_tier":"standard"},"extra":1}"#;
+
+    #[test]
+    fn parses_claude_json() {
+        let r = parse(&format!("noise\n{SAMPLE}\n")).unwrap();
+        assert_eq!(r.session_id.as_deref(), Some("abc"));
+        assert_eq!(r.num_turns, 4);
+        assert!(!r.is_error);
+        assert_eq!(r.usage.total(), 6210);
+        assert!((r.total_cost_usd - 0.0123).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rejects_non_json() {
+        assert!(parse("hello").is_err());
+    }
+
+    #[test]
+    fn builds_args() {
+        let cfg = AgentConfig { model: Some("sonnet".into()), ..AgentConfig::default() };
+        let a = args(&cfg, &Request { prompt: "do it", system: "ctx", resume: Some("s1") });
+        let s = a.join(" ");
+        assert!(s.starts_with("--allowedTools Bash(cargo *) Bash(git status *) Bash(git diff *) --output-format json"));
+        assert!(s.ends_with("--model sonnet --resume s1 --append-system-prompt ctx -p do it"));
+        let a = args(&AgentConfig::default(), &Request { prompt: "x", system: "", resume: None });
+        assert!(!a.contains(&"--append-system-prompt".to_string()));
+        assert!(!a.contains(&"--resume".to_string()));
+    }
+
+    #[test]
+    fn sums_usage() {
+        let mut u = Usage { input_tokens: 1, ..Usage::default() };
+        u.add(&Usage { output_tokens: 2, cache_read_input_tokens: 3, ..Usage::default() });
+        assert_eq!(u.total(), 6);
+    }
+}
