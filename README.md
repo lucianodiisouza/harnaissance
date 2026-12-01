@@ -49,6 +49,7 @@ Optional, at the repo root. Defaults shown:
 
 ```toml
 checks = ["cargo build", "cargo clippy -- -D warnings", "cargo test"]
+fixes = ["cargo fmt"]   # run before the checks on every attempt; failures ignored
 max_attempts = 3
 
 [agent]

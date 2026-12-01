@@ -161,6 +161,7 @@ pub fn run(cwd: &Path, task: &str, cfg: &Config, base: Option<&str>) -> Result<S
             break;
         }
 
+        let fixes = checks::run_fixes(&wt.path, &cfg.fixes)?;
         eprintln!("harn: attempt {attempt}: checking");
         let results = checks::run_all(&wt.path, &cfg.checks)?;
         let passed = results.iter().all(|r| r.ok);
@@ -173,7 +174,7 @@ pub fn run(cwd: &Path, task: &str, cfg: &Config, base: Option<&str>) -> Result<S
         }
         log.event(
             "attempt",
-            &json!({ "n": attempt, "agent": res, "checks": results, "passed": passed, "commit": commit }),
+            &json!({ "n": attempt, "agent": res, "fixes": fixes, "checks": results, "passed": passed, "commit": commit }),
         )?;
         if let Some(c) = commit {
             summary.commits.push(c);

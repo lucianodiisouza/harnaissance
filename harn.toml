@@ -5,6 +5,7 @@ checks = [
   "cargo clippy --all-targets -- -D warnings",
   "cargo test",
 ]
+fixes = ["cargo fmt"]
 max_attempts = 3
 
 [agent]

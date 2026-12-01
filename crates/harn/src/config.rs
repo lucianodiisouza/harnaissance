@@ -12,6 +12,10 @@ pub const FILE_NAME: &str = "harn.toml";
 pub struct Config {
     /// Shell commands that must all succeed for a step to count as done.
     pub checks: Vec<String>,
+    /// Shell commands run before the checks on every attempt, such as a
+    /// formatter, so the agent never spends turns on what a tool can fix.
+    /// Their failures are ignored; the checks decide.
+    pub fixes: Vec<String>,
     /// How many times the agent may try before the run gives up.
     pub max_attempts: u32,
     pub agent: AgentConfig,
@@ -44,6 +48,7 @@ impl Default for Config {
                 "cargo clippy -- -D warnings".into(),
                 "cargo test".into(),
             ],
+            fixes: vec!["cargo fmt".into()],
             max_attempts: 3,
             agent: AgentConfig::default(),
         }
@@ -99,6 +104,7 @@ mod tests {
         let c = Config::default();
         assert_eq!(c.max_attempts, 3);
         assert_eq!(c.checks[1], "cargo clippy -- -D warnings");
+        assert_eq!(c.fixes, vec!["cargo fmt"]);
         assert_eq!(c.agent.command, "claude");
     }
 

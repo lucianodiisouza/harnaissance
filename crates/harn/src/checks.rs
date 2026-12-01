@@ -60,6 +60,11 @@ pub fn run_one(dir: &Path, command: &str) -> Result<CheckResult> {
     })
 }
 
+/// Runs each fix command in `dir`, all of them, whatever their outcome.
+pub fn run_fixes(dir: &Path, commands: &[String]) -> Result<Vec<CheckResult>> {
+    commands.iter().map(|c| run_one(dir, c)).collect()
+}
+
 /// The feedback sent back to the agent after a failed attempt.
 pub fn feedback(results: &[CheckResult]) -> String {
     results
@@ -93,6 +98,16 @@ mod tests {
             feedback(&rs),
             "$ echo 'error: boom' >&2; exit 2\nerror: boom\n"
         );
+    }
+
+    #[test]
+    fn fixes_all_run_even_after_a_failure() {
+        let d = tempfile::tempdir().unwrap();
+        let cmds = vec!["exit 1".to_string(), "touch fixed".to_string()];
+        let rs = run_fixes(d.path(), &cmds).unwrap();
+        assert_eq!(rs.len(), 2);
+        assert!(!rs[0].ok && rs[1].ok);
+        assert!(d.path().join("fixed").exists());
     }
 
     #[test]
