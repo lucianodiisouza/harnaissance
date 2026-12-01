@@ -394,7 +394,6 @@ pre.diff .hunk { color: var(--info); }
 pre.diff .meta { color: var(--subtle); }
 
 /* ---- config ------------------------------------------------------------- */
-.config { max-width: 860px; }
 .code-input { line-height: 1.6; }
 
 @media (max-width: 760px) {
