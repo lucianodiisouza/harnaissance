@@ -5,3 +5,4 @@ pub mod slug;
 pub mod git;
 pub mod context;
 pub mod compress;
+pub mod checks;
