@@ -852,7 +852,7 @@ impl App {
                     })
                     .collect();
                 Ok(
-                    json!({ "agents": list, "review": { "enabled": cfg.review.enabled, "agent": cfg.review.agent, "maxRounds": cfg.review.max_rounds } }),
+                    json!({ "agents": list, "review": { "enabled": cfg.review.enabled, "agent": cfg.review.agent, "maxRounds": cfg.review.max_rounds }, "autopilot": { "queue": cfg.autopilot.queue, "land": cfg.autopilot.land }, "maxCostUsd": cfg.max_cost_usd }),
                 )
             }
             (Post, ["api", "tasks", id, "discard"]) => self.discard_task(id),

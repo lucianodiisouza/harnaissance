@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { api, usePoll, type Column, type Project, type RunDetail, type Task } from "./api";
+import { api, useAgents, usePoll, type Column, type Project, type RunDetail, type ServerStatus, type Task } from "./api";
 import { tokens, usd } from "./format";
 import { go } from "./App";
 import { NewTask } from "./Dialogs";
@@ -98,6 +98,7 @@ export function Board({
         <span className="muted small">
           {data.length} tasks · {data.filter((t) => t.column === "ready").length} queued
         </span>
+        <WorkerStatus project={project} />
         <span className="spacer" />
         <button className="primary" onClick={() => setCreating(true)}>
           + New task
@@ -295,5 +296,50 @@ function LiveLine({ t }: { t: Task }) {
       <code>{line.replace(/^[→✗│]\s?/, "")}</code>
       {who ? <small>{who}</small> : null}
     </div>
+  );
+}
+
+const hhmm = (ts: number) => new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+/** Autopilot for this project, and whatever holds the worker back. */
+function WorkerStatus({ project }: { project: string }) {
+  const { data: st, reload } = usePoll<ServerStatus>("/api/status", 3000);
+  const agents = useAgents(project === "all" ? null : project);
+  const ap = agents?.autopilot;
+  const money = (n: number) => `$${n.toFixed(n < 10 ? 2 : 0)}`;
+  const does = ap ? [ap.queue && "queues planned cards", ap.land === "merge" && "merges approved ones"].filter(Boolean) : [];
+  return (
+    <>
+      {does.length > 0 && (
+        <span className="ap-chip" title={`Autopilot ${does.join(" and ")}. Set in harn.toml under [autopilot].`}>
+          <i className="pulse" />
+          Autopilot
+        </span>
+      )}
+      {st?.hold?.kind === "usage_limit" && (
+        <span className="hold-chip" title={st.hold.reason}>
+          Paused by the usage limit{st.hold.until ? ` · resumes ${hhmm(st.hold.until)}` : ""}
+          <button
+            className="hold-act"
+            onClick={async () => {
+              await api("POST", "/api/status/resume");
+              reload();
+            }}
+          >
+            Resume now
+          </button>
+        </span>
+      )}
+      {st?.hold?.kind === "budget" && (
+        <span className="hold-chip" title="Change it in Settings">
+          Budget reached · {money(st.spent24h)} of {money(st.dailyBudgetUsd)} in 24 h
+        </span>
+      )}
+      {st && !st.hold && st.dailyBudgetUsd > 0 && (
+        <span className="muted small num" title="Agent spending in the last 24 hours, against the budget in Settings">
+          {money(st.spent24h)} of {money(st.dailyBudgetUsd)} in 24 h
+        </span>
+      )}
+    </>
   );
 }

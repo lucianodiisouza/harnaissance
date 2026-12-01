@@ -63,11 +63,18 @@ A role is not a persona: it is what the agent gets and may do. Profiles live in 
 - ⬜ Installable (PWA) and a notification when a card reaches Review
 - ⬜ Remote access, pluggable: more than one provider at a time, each with its own auth story. To evaluate: Tailscale (private network, no public URL), Cloudflare Tunnel + Access (public URL behind SSO), ngrok, the VPS mode. Criteria: who can reach it, login, cost, latency of the live feed, setup on a new machine
 
-## Stage 2 · it runs on its own ⬜
+## Stage 2 · it runs on its own 🔄
 
-- ⬜ Backlog file → plan → task → verification → PR, without a human in the loop
-- ⬜ Stuck-agent detector (no progress, loops, token budget per task)
-- ⬜ Overnight runs on its own backlog; we only review PRs
+- ✅ Autopilot per project (`[autopilot]`): planned cards queue themselves, approved cards merge themselves
+- ✅ Stuck-agent detector: a call is stopped after `timeout_minutes`, or `idle_minutes` without output
+- ✅ Spending limits: a cost cap per card (`max_cost_usd`) and a budget for the last 24 hours (Settings)
+- ✅ Usage limits: a card that hits the provider's limit goes back to Ready and the worker waits for the reset (or backs off 15, 30, 60 minutes)
+- ✅ A server restart puts autopilot cards back in Ready instead of Failed
+- ⬜ Land as a pull request instead of a local merge (`land = "pr"`)
+- ⬜ A goal for the project chat to break into cards on a schedule, so the backlog refills itself
+- ⬜ Run as a service (launchd on macOS, systemd on a VPS) and keep the Mac awake while cards run
+- ⬜ A push notification when something needs a person; a morning summary of the night
+- ⬜ Resume a card killed by a restart on its own branch instead of starting over
 
 ## Stage 3 · it builds itself in parallel ⬜
 

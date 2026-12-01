@@ -199,10 +199,29 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
               min={1}
               max={16}
               value={s.maxParallel}
-              onChange={(e) => setS({ maxParallel: Number(e.target.value) })}
+              onChange={(e) => setS({ ...s, maxParallel: Number(e.target.value) })}
             />
           </label>
           <p className="muted small">Across all projects. Each agent works in its own worktree and spends its own tokens.</p>
+          <label>
+            <span>
+              Budget for 24 hours <span className="opt">· USD, 0 for none</span>
+            </span>
+            <div className="money">
+              <span>$</span>
+              <input
+                type="number"
+                min={0}
+                step={1}
+                value={s.dailyBudgetUsd}
+                onChange={(e) => setS({ ...s, dailyBudgetUsd: Math.max(0, Number(e.target.value) || 0) })}
+              />
+            </div>
+          </label>
+          <p className="muted small">
+            Once agents spent this much in the last 24 hours, no new card starts until older spending rolls off. Running cards
+            finish. Each card can also have its own cap: <code>max_cost_usd</code> in harn.toml.
+          </p>
           {error && <p className="form-err">{error}</p>}
           <div className="actions">
             <button type="button" className="ghost" onClick={onClose}>

@@ -138,6 +138,35 @@ Or build the web app once and let harn serve it: `cd web && npm run build`, then
 
 Projects live in `~/.harn/projects.json` (`HARN_HOME` overrides). Each project's cards are JSON files in its own `.harn/board/` (with one `.chat.jsonl` per card), never committed.
 
+## Autopilot and limits
+
+By default every card stops at a person twice: someone queues it, and someone merges it. A project can hand both to harn:
+
+```toml
+max_cost_usd = 3          # stop a card once its runs cost this much (0: no cap)
+
+[autopilot]
+queue = true              # cards the planner wrote, and their subtasks, go straight to Ready
+land = "merge"            # merge a card on its own once checks pass and the reviewer approves
+
+[review]
+enabled = true            # required by land = "merge": harn merges only what the reviewer approved
+
+[agent]
+timeout_minutes = 45      # stop one agent call after this long (0: never)
+idle_minutes = 10         # stop it when it prints nothing for this long: stuck
+```
+
+`land = "merge"` merges into the branch checked out in the repository. To review the night's work in the morning, check out an integration branch (say `harn/integration`) before you leave and merge that one yourself.
+
+Limits that keep it safe to leave running:
+
+- **Budget for 24 hours** (Settings): once agents spent this much across all projects, no new card starts until older spending rolls off. Running cards finish. Spending is recorded in `~/.harn/spend.jsonl`.
+- **Usage limits**: when the `claude` CLI reports the plan's usage or rate limit, the card goes back to Ready (it was not its fault) and the worker starts nothing until the reset, or backs off 15, 30, then 60 minutes when the reset time is unknown. The board shows the pause and a Resume now button.
+- **Restarts**: on autopilot, a card that was running when the server stopped goes back to Ready; otherwise it goes to Failed for a person to look at.
+
+The board shows an Autopilot chip on projects that have it, and whatever is holding the worker back.
+
 ## Agents
 
 A card can be given a role. Roles are profiles in `harn.toml`; each one changes what the agent gets and may do, not how it talks:

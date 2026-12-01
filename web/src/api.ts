@@ -96,6 +96,8 @@ export type AgentProfile = {
 export type AgentsInfo = {
   agents: AgentProfile[];
   review: { enabled: boolean; agent: string; maxRounds: number };
+  autopilot: { queue: boolean; land: "review" | "merge" };
+  maxCostUsd: number;
 };
 
 export type Project = {
@@ -105,7 +107,16 @@ export type Project = {
   counts: Record<Column, number>;
 };
 
-export type Settings = { maxParallel: number };
+export type Settings = { maxParallel: number; dailyBudgetUsd: number };
+
+export type Hold = { kind: "usage_limit" | "budget"; reason: string; until: number | null };
+export type ServerStatus = {
+  hold: Hold | null;
+  spent24h: number;
+  dailyBudgetUsd: number;
+  running: number;
+  maxParallel: number;
+};
 
 /** Calls the harn serve API; throws the server's error message on failure. */
 export async function api<T = unknown>(method: string, url: string, body?: unknown): Promise<T> {

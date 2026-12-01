@@ -531,3 +531,18 @@ button.primary:disabled { background: var(--surface-2); color: var(--muted); bor
   .start-back { position: absolute; margin: 10px 0 0 12px; }
   .chat-start { position: relative; }
 }
+
+/* ---- autopilot, holds, budget ------------------------------------------ */
+.board-bar { flex-wrap: wrap; row-gap: 8px; }
+.ap-chip { display: inline-flex; align-items: center; gap: 6px; font: 500 12px var(--sans); color: var(--accent); background: #16190b; border: 1px solid #2c3116; border-radius: 999px; padding: 2px 10px 2px 9px; cursor: default; }
+.ap-chip .pulse { width: 6px; height: 6px; }
+.hold-chip { display: inline-flex; align-items: center; gap: 8px; font: 500 12.5px var(--sans); color: var(--warn); background: var(--warn-bg); border: 1px solid #4a2e15; border-radius: 999px; padding: 2px 4px 2px 11px; min-height: 28px; }
+.hold-chip:not(:has(.hold-act)) { padding-right: 11px; }
+.hold-act { font: 500 12px var(--sans); color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 999px; padding: 2px 10px; min-height: 22px; }
+.hold-act:hover { border-color: #3a3a40; }
+.small.num { font-family: var(--mono); font-size: 12px; }
+.money { display: flex; align-items: center; background: var(--bg); border: 1px solid var(--border); border-radius: 12px; padding-left: 12px; }
+.money:focus-within { border-color: #4a4a52; box-shadow: 0 0 0 3px rgba(232, 255, 89, 0.08); }
+.money span { color: var(--muted); font-family: var(--mono); }
+.money input { border: 0; background: transparent; box-shadow: none; padding-left: 6px; font-family: var(--mono); }
+.money input:focus { box-shadow: none; }
