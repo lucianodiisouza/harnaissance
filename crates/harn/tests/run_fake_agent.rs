@@ -100,10 +100,15 @@ fn retries_with_feedback_then_commits_on_branch() {
 
     // The run log has start, two attempts and end.
     let runs = sh(&repo, "cat .harn/runs/*.jsonl");
-    let events: Vec<serde_json::Value> = runs
+    let all: Vec<serde_json::Value> = runs
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
+    // The live feed is logged too, line by line, while the agent runs.
+    let feed: Vec<&serde_json::Value> = all.iter().filter(|e| e["event"] == "feed").collect();
+    assert!(!feed.is_empty());
+    assert_eq!(feed[0]["attempt"], 1);
+    let events: Vec<serde_json::Value> = all.into_iter().filter(|e| e["event"] != "feed").collect();
     let names: Vec<&str> = events
         .iter()
         .map(|e| e["event"].as_str().unwrap())

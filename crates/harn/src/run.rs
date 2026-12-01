@@ -148,7 +148,15 @@ pub fn run(cwd: &Path, task: &str, cfg: &Config, base: Option<&str>) -> Result<S
             system: if session.is_none() { &system } else { "" },
             resume: session.as_deref(),
         };
-        let res = agent::run(&wt.path, &cfg.agent, &req, true)?;
+        // The feed goes to stderr and, line by line, to the run log, so a
+        // dashboard can follow the run while it happens.
+        let res = agent::run(&wt.path, &cfg.agent, &req, &mut |line| {
+            eprintln!("{line}");
+            let _ = log.event(
+                "feed",
+                &json!({ "attempt": attempt, "line": line.trim_start() }),
+            );
+        })?;
         summary.usage.add(&res.usage);
         summary.cost_usd += res.total_cost_usd;
         summary.tools.extend(res.tools.iter().cloned());

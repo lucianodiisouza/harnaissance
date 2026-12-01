@@ -246,8 +246,13 @@ where
     vars
 }
 
-/// Runs the agent, printing the live feed to stderr when `live` is set.
-pub fn run(dir: &Path, cfg: &AgentConfig, req: &Request, live: bool) -> Result<AgentResult> {
+/// Runs the agent, handing each live feed line to `on_feed` as it happens.
+pub fn run(
+    dir: &Path,
+    cfg: &AgentConfig,
+    req: &Request,
+    on_feed: &mut dyn FnMut(&str),
+) -> Result<AgentResult> {
     let start = Instant::now();
     let mut cmd = Command::new(&cfg.command);
     for var in inherited_session_vars(std::env::vars(), &cfg.keep_env) {
@@ -274,10 +279,8 @@ pub fn run(dir: &Path, cfg: &AgentConfig, req: &Request, live: bool) -> Result<A
             continue;
         };
         collector.push(&event);
-        if live {
-            for l in crate::feed::render(&event) {
-                eprintln!("{l}");
-            }
+        for l in crate::feed::render(&event) {
+            on_feed(&l);
         }
     }
     let status = child.wait()?;
