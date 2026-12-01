@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { PickRepo } from "./PickRepo";
 import { api, useAgents, type Column, type Project, type Settings } from "./api";
 
 export function Modal({
@@ -154,49 +155,30 @@ const count = (n: number, one: string, many = one + "s") => `${n.toLocaleString(
  * agents read.
  */
 export function AddProject({ onClose, onAdded }: { onClose: () => void; onAdded: (p: Project) => void }) {
-  const [path, setPath] = useState("");
   const [name, setName] = useState("");
   const [found, setFound] = useState<Found | null>(null);
   const [toml, setToml] = useState("");
   const { busy, error, run } = useSubmit();
 
   if (!found) {
+    const look = (p: string) =>
+      run(async () => {
+        const f = await api<Found>("POST", "/api/projects/inspect", { path: p });
+        setFound(f);
+        setToml(f.toml);
+      });
     return (
-      <Modal title="Add project" onClose={onClose}>
-        <form
-          className="form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            run(async () => {
-              const f = await api<Found>("POST", "/api/projects/inspect", { path });
-              setFound(f);
-              setToml(f.toml);
-            });
+      <Modal title="Add project" onClose={onClose} wide>
+        <PickRepo
+          busy={busy}
+          error={error}
+          onPick={look}
+          onOpen={(id) => {
+            onClose();
+            window.location.hash = `#/p/${encodeURIComponent(id)}`;
           }}
-        >
-          <label>
-            Repository path
-            <input
-              autoFocus
-              className="mono"
-              value={path}
-              onChange={(e) => setPath(e.target.value)}
-              placeholder="~/code/my-app"
-            />
-          </label>
-          <p className="muted small">
-            harn looks at the manifests to suggest the checks every card must pass. Nothing is written until you add it.
-          </p>
-          {error && <p className="form-err">{error}</p>}
-          <div className="actions">
-            <button type="button" className="ghost" onClick={onClose}>
-              Cancel
-            </button>
-            <button type="submit" className="primary" disabled={busy || !path.trim()}>
-              {busy ? "Looking…" : "Look inside"}
-            </button>
-          </div>
-        </form>
+          onCancel={onClose}
+        />
       </Modal>
     );
   }
