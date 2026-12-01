@@ -8,6 +8,7 @@ pub mod context;
 pub mod eval;
 pub mod feed;
 pub mod git;
+pub mod index;
 pub mod run;
 pub mod runlog;
 pub mod slug;

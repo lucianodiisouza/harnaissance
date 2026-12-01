@@ -41,6 +41,8 @@ enum Command {
         #[arg(long)]
         keep: bool,
     },
+    /// Build or update the repository's hash index.
+    Index,
 }
 
 fn main() -> Result<()> {
@@ -84,6 +86,19 @@ fn main() -> Result<()> {
             if !summary.all_passed() {
                 std::process::exit(1);
             }
+            Ok(())
+        }
+        Command::Index => {
+            let cwd = std::env::current_dir()?;
+            let root = harn::git::repo_root(&cwd)?;
+            let (_, stats) = harn::index::update(&root)?;
+            println!(
+                "{} files indexed, {} re-read, {} symbols -> {}",
+                stats.files,
+                stats.reread,
+                stats.symbols,
+                harn::index::index_path(&root).display()
+            );
             Ok(())
         }
     }
@@ -143,7 +158,7 @@ mod tests {
             parse(&["harn", "run", "do it", "--max-attempts", "1"])
                 .map(|cli| match cli.command {
                     Command::Run { max_attempts, .. } => max_attempts,
-                    Command::Eval { .. } => None,
+                    Command::Eval { .. } | Command::Index => None,
                 })
                 .unwrap(),
             Some(1)

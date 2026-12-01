@@ -88,6 +88,14 @@ task = "Add a --max-attempts ..." # the task text
 
 Each case writes one line to `.harn/evals/<unix-ms>.jsonl`; the command exits 1 if any case did not pass.
 
+## `harn index`
+
+```sh
+harn index
+```
+
+Builds or updates a hash index of the repository at `.harn/index.json`: for every tracked file plus untracked, non-ignored file (skipping binaries and files over 1 MiB), the git blob hash, size, line count and a list of symbols found by simple line-based patterns (Rust, TypeScript/JavaScript, Python, Go). Updating is incremental — a file whose hash hasn't changed since the last run keeps its stored entry instead of being re-read. Not yet wired into the context pack.
+
 ## Development
 
 ```sh

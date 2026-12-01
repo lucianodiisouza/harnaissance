@@ -1,7 +1,9 @@
 //! Thin wrappers over the `git` CLI. One worktree and one branch per task.
 
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{bail, Context, Result};
 
@@ -125,6 +127,79 @@ pub fn has_changes(dir: &Path) -> Result<bool> {
     Ok(!git(dir, &["status", "--porcelain"])?.is_empty())
 }
 
+/// Repo-relative paths of tracked files plus untracked files that are not
+/// ignored, for the index.
+pub fn list_files(root: &Path) -> Result<Vec<PathBuf>> {
+    let out = git(
+        root,
+        &["ls-files", "--cached", "--others", "--exclude-standard"],
+    )?;
+    Ok(out.lines().map(PathBuf::from).collect())
+}
+
+/// Blob ids recorded in git's index right now, keyed by repo-relative path.
+/// Valid for a file's current contents only when the file is not dirty (see
+/// [`dirty_files`]).
+pub fn index_hashes(root: &Path) -> Result<HashMap<PathBuf, String>> {
+    let out = git(root, &["ls-files", "-s"])?;
+    let mut map = HashMap::new();
+    for line in out.lines() {
+        let Some((meta, path)) = line.split_once('\t') else {
+            continue;
+        };
+        let Some(hash) = meta.split_whitespace().nth(1) else {
+            continue;
+        };
+        map.insert(PathBuf::from(path), hash.to_string());
+    }
+    Ok(map)
+}
+
+/// Repo-relative paths of tracked files whose working copy differs from
+/// git's index.
+pub fn dirty_files(root: &Path) -> Result<HashSet<PathBuf>> {
+    let out = git(root, &["diff", "--name-only"])?;
+    Ok(out.lines().map(PathBuf::from).collect())
+}
+
+/// Git blob ids for the given files' current working-tree contents,
+/// computed in one batched `git hash-object` call.
+pub fn hash_object_batch(root: &Path, paths: &[PathBuf]) -> Result<HashMap<PathBuf, String>> {
+    if paths.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut child = Command::new("git")
+        .args(["hash-object", "--stdin-paths"])
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to run git hash-object")?;
+    {
+        let stdin = child
+            .stdin
+            .as_mut()
+            .context("no stdin for git hash-object")?;
+        for p in paths {
+            writeln!(stdin, "{}", p.display())?;
+        }
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        bail!(
+            "git hash-object failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let hashes = String::from_utf8_lossy(&out.stdout);
+    Ok(paths
+        .iter()
+        .cloned()
+        .zip(hashes.lines().map(str::to_string))
+        .collect())
+}
+
 /// Stages everything and commits. Returns the new commit hash.
 pub fn commit_all(dir: &Path, message: &str) -> Result<String> {
     git(dir, &["add", "-A"])?;
@@ -209,5 +284,42 @@ pub(crate) mod tests {
         let root = repo_root(repo.path()).unwrap();
         assert!(resolve_rev(&root, "not-a-real-rev").is_err());
         assert!(resolve_rev(&root, "HEAD").is_ok());
+    }
+
+    #[test]
+    fn list_files_includes_tracked_and_untracked_not_ignored() {
+        let repo = temp_repo();
+        let root = repo_root(repo.path()).unwrap();
+        std::fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
+        std::fs::write(root.join("untracked.txt"), "x\n").unwrap();
+        std::fs::write(root.join("ignored.txt"), "x\n").unwrap();
+        let files = list_files(&root).unwrap();
+        assert!(files.contains(&PathBuf::from("README.md")));
+        assert!(files.contains(&PathBuf::from("untracked.txt")));
+        assert!(!files.contains(&PathBuf::from("ignored.txt")));
+    }
+
+    #[test]
+    fn index_hashes_and_dirty_files_reflect_working_tree_state() {
+        let repo = temp_repo();
+        let root = repo_root(repo.path()).unwrap();
+        let hashes = index_hashes(&root).unwrap();
+        assert!(hashes.contains_key(&PathBuf::from("README.md")));
+        assert!(dirty_files(&root).unwrap().is_empty());
+
+        std::fs::write(root.join("README.md"), "changed\n").unwrap();
+        assert!(dirty_files(&root)
+            .unwrap()
+            .contains(&PathBuf::from("README.md")));
+    }
+
+    #[test]
+    fn hash_object_batch_matches_index_hash_for_clean_file() {
+        let repo = temp_repo();
+        let root = repo_root(repo.path()).unwrap();
+        let hashes = index_hashes(&root).unwrap();
+        let expected = hashes.get(&PathBuf::from("README.md")).unwrap();
+        let computed = hash_object_batch(&root, &[PathBuf::from("README.md")]).unwrap();
+        assert_eq!(computed.get(&PathBuf::from("README.md")).unwrap(), expected);
     }
 }
