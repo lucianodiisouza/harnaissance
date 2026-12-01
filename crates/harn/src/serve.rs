@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, Server};
 
@@ -22,14 +22,28 @@ use crate::projects::{Project, Registry, Settings};
 use crate::run::{self, Status};
 use crate::runs;
 
+/// The latest steps of an agent at work: tool calls, its notes, failures.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Live {
+    /// The last few feed lines, oldest first; the last is what it is doing.
+    pub steps: Vec<String>,
+    /// Steps since it started.
+    pub count: usize,
+    /// Started, ms since the epoch.
+    pub since: u64,
+}
+
+const LIVE_STEPS: usize = 6;
+
 pub struct App {
     pub reg: Registry,
     /// Serializes every read-modify-write of task files.
     lock: Mutex<()>,
     /// Ids of tasks whose agent is running in this process.
     running: Mutex<HashSet<String>>,
-    /// The latest feed line of each project chat session that is answering.
-    live: Mutex<HashMap<String, String>>,
+    /// What each answering chat session or planning card is doing, by id.
+    live: Mutex<HashMap<String, Live>>,
     /// The reply each chat session is writing right now.
     drafts: Mutex<HashMap<String, String>>,
     /// Set when an agent hit the provider's usage limit: no card starts
@@ -434,6 +448,30 @@ impl App {
     }
 
     /// Runs the planner on a backlog card in the background.
+    /// Records what an agent event shows it doing, under `key`.
+    fn note(&self, key: &str, event: &Value) {
+        for line in crate::feed::render(event) {
+            self.note_line(key, &line);
+        }
+    }
+
+    fn note_line(&self, key: &str, line: &str) {
+        let mut live = self.live.lock().unwrap();
+        let l = live.entry(key.to_string()).or_insert_with(|| Live {
+            steps: Vec::new(),
+            count: 0,
+            since: crate::runlog::now_ms() as u64,
+        });
+        l.steps.push(line.trim_start().to_string());
+        l.count += 1;
+        let extra = l.steps.len().saturating_sub(LIVE_STEPS);
+        l.steps.drain(..extra);
+    }
+
+    fn live(&self, key: &str) -> Option<Live> {
+        self.live.lock().unwrap().get(key).cloned()
+    }
+
     fn plan_task(&self, p: &Project, task: &Task) {
         let board = Board::open(&p.path);
         // Everything the person said after creating the card steers the plan.
@@ -461,8 +499,12 @@ impl App {
                 .map(|(n, pr)| (n.clone(), pr.description.clone()))
                 .collect();
             let pcfg = cfg.for_agent("planner")?;
-            planner::plan(&p.path, &request, &pcfg, &profiles, &mut |_| {}).map(|o| (o, cfg))
+            planner::plan(&p.path, &request, &pcfg, &profiles, &mut |line| {
+                self.note_line(&task.id, line)
+            })
+            .map(|o| (o, cfg))
         });
+        self.live.lock().unwrap().remove(&task.id);
         if let Ok((o, _)) = &outcome {
             let _ = self.reg.spend(&p.id, "plan", o.agent.total_cost_usd);
         }
@@ -652,12 +694,7 @@ impl App {
         let system = assistant::system_prompt(&p.name, &cfg, max, &snapshot);
         let mut draft = agent::Draft::default();
         let mut on_event = |event: &Value| {
-            for line in crate::feed::render(event) {
-                self.live
-                    .lock()
-                    .unwrap()
-                    .insert(session.id.clone(), line.trim_start().to_string());
-            }
+            self.note(&session.id, event);
             if draft.push(event) {
                 let shown = assistant::visible_draft(&draft.text).to_string();
                 self.drafts
@@ -908,6 +945,7 @@ impl App {
                 Ok(json!(board.chat(id)?))
             }
             (Post, ["api", "tasks", id, "chat"]) => self.chat_message(id, body),
+            (Get, ["api", "tasks", id, "live"]) => Ok(json!(self.live(id))),
             (Get, ["api", "projects", id, "sessions"]) => {
                 Ok(json!(Sessions::open(&self.project(id)?.path).list()?))
             }
@@ -918,7 +956,7 @@ impl App {
                 // The draft before the entries: the reply is posted before
                 // its draft is dropped, so a read never misses both.
                 let draft = self.drafts.lock().unwrap().get(*sid).cloned();
-                let live = self.live.lock().unwrap().get(*sid).cloned();
+                let live = self.live(sid);
                 let entries = sessions.entries(sid)?;
                 Ok(json!({ "session": s, "entries": entries, "live": live, "draft": draft }))
             }
@@ -1489,9 +1527,11 @@ fn respond(app: &App, web: Option<&Path>, mut req: Request) {
 
 /// Runs the server until the process is stopped.
 pub fn serve(addr: &str, home: PathBuf, web: Option<PathBuf>) -> Result<()> {
+    // Listen first: a second server on a taken port must not "recover" the
+    // work the first one is doing.
+    let server = Server::http(addr).map_err(|e| anyhow!("cannot listen on {addr}: {e}"))?;
     let app = App::new(home);
     app.recover()?;
-    let server = Server::http(addr).map_err(|e| anyhow!("cannot listen on {addr}: {e}"))?;
     eprintln!("harn serve: http://{addr}");
     {
         let app = Arc::clone(&app);
