@@ -1,0 +1,12 @@
+# harn's own definition of done. Every field is optional; these match the defaults.
+checks = [
+  "cargo build",
+  "cargo clippy --all-targets -- -D warnings",
+  "cargo test",
+]
+max_attempts = 3
+
+[agent]
+command = "claude"
+permission_mode = "acceptEdits"
+allowed_tools = ["Bash(cargo *)", "Bash(git status *)", "Bash(git diff *)"]
