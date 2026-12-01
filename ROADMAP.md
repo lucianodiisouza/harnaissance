@@ -21,8 +21,8 @@ Goal: cut tokens per task, measured by the eval suite.
 - ✅ `harn eval` with a versioned suite (by harn)
 - ✅ Suite of 5 cases, each with a check that proves the task was done
 - ✅ Baseline: 5/5 passed, 4.57M tokens, $1.92 (Sonnet)
-- 🔄 Hash index (`.harn/index.json`, git blob ids, symbols per language) and `harn index`
-- ⬜ Generated `.harn/index.md` (repo map, never committed) in the context pack
+- ✅ Hash index (`.harn/index.json`, git blob ids, symbols per language) and `harn index` (by harn)
+- 🔄 Generated `.harn/index.md` (repo map, never committed) in the context pack
 - ⬜ Eval against the baseline; record the result
 - ⬜ Context pack v2: send relevant slices instead of whole files, using the index
 - ⬜ Eval again; record
@@ -48,4 +48,5 @@ Goal: cut tokens per task, measured by the eval suite.
 ## Small follow-ups
 
 - ⬜ Resolve `--suite` relative to the repo root, not the current directory
-- ⬜ Ignore `.harn/tasks/` as task input history, or version it
+- ⬜ Version the task texts given to harn (today in the untracked `.harn/tasks/`)
+- ⬜ Index: `const fn` is recorded as a `const` named `fn`; `pub(super)` is not stripped
