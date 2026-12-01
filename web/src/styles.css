@@ -722,3 +722,10 @@ button.primary:disabled { background: var(--surface-2); color: var(--muted); bor
 .pick .actions { margin-top: 0; }
 .pick-hint { margin-left: 4px; }
 @media (max-width: 760px) { .pick-hint, .pick-when { display: none; } }
+
+/* ---- streaming reply --------------------------------------------------- */
+.bubble.streaming .md > :last-child::after,
+.bubble.streaming .md > :is(ul, ol):last-child > li:last-child::after { content: ""; display: inline-block; width: 7px; height: 1.05em; margin-left: 3px; vertical-align: -0.15em; border-radius: 2px; background: var(--accent); animation: caret 1s steps(1) infinite; }
+.bubble.streaming .md > :is(ul, ol):last-child::after { content: none; }
+@keyframes caret { 50% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .bubble.streaming .md > *::after { animation: none; } }

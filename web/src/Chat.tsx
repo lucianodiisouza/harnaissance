@@ -16,7 +16,7 @@ export type Session = {
   costUsd: number;
 };
 
-type Detail = { session: Session; entries: ChatEntry[]; live: string | null };
+type Detail = { session: Session; entries: ChatEntry[]; live: string | null; draft: string | null };
 
 const SUGGESTIONS = [
   "What is running, and how is it going?",
@@ -134,15 +134,36 @@ function Thread({
 }) {
   const proj = encodeURIComponent(project);
   const url = `/api/projects/${proj}/sessions/${id}`;
-  const { data, error, reload } = usePoll<Detail>(url, 1200);
+  const [fast, setFast] = useState(false);
+  const { data, error, reload } = usePoll<Detail>(url, fast ? 350 : 1200);
   const [text, setText] = useState("");
   const box = useRef<HTMLDivElement>(null);
   const count = data?.entries.length ?? 0;
   const busy = data?.session.busy ?? false;
+  useEffect(() => setFast(busy), [busy]);
+
+  // Entries already there when the thread opened appear at once; a reply
+  // that arrives while it is open types itself out, from where its draft got.
+  const firstCount = useRef<number | null>(null);
+  if (data && firstCount.current === null) firstCount.current = count;
+  const draftSeen = useRef(0);
+  const last = data?.entries[count - 1];
+  const draft = data?.draft && !(last?.author === "harn" && last.kind === "message" && last.text.startsWith(data.draft)) ? data.draft : null;
+  if (draft) draftSeen.current = draft.length;
+
+  // Follow the bottom while it grows, unless the person scrolled up to read.
+  const atBottom = useRef(true);
   useEffect(() => {
     const el = box.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [count, busy]);
+    if (!el) return;
+    const toBottom = () => {
+      if (atBottom.current) el.scrollTop = el.scrollHeight;
+    };
+    toBottom();
+    const obs = new MutationObserver(toBottom);
+    obs.observe(el, { childList: true, subtree: true, characterData: true });
+    return () => obs.disconnect();
+  }, [data !== null]);
   const wasBusy = useRef(busy);
   useEffect(() => {
     if (wasBusy.current && !busy) onChange();
@@ -172,11 +193,38 @@ function Thread({
           />
         )}
       </header>
-      <div className="thread" ref={box}>
+      <div
+        className="thread"
+        ref={box}
+        onScroll={(ev) => {
+          const el = ev.currentTarget;
+          atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+        }}
+      >
         {data.entries.map((e, i) => (
-          <Entry key={i} e={e} proj={proj} prev={data.entries[i - 1]} />
+          <Entry
+            key={i}
+            e={e}
+            proj={proj}
+            prev={data.entries[i - 1]}
+            reveal={
+              i >= (firstCount.current ?? count) && e.author === "harn" && e.kind === "message"
+                ? Math.min(draftSeen.current, e.text.length)
+                : undefined
+            }
+          />
         ))}
-        {busy && <Working who="harn" line={(data.live ?? "Reading the board…").replace(/^[→✗│]\s?/, "")} />}
+        {busy && draft ? (
+          <Entry
+            e={{ author: "harn", kind: "message", text: draft, ts: Date.now() } as ChatEntry}
+            proj={proj}
+            prev={last}
+            reveal={0}
+            streaming
+          />
+        ) : busy ? (
+          <Working who="harn" line={(data.live ?? "Reading the board…").replace(/^[→✗│]\s?/, "")} />
+        ) : null}
       </div>
       <Composer
         text={text}

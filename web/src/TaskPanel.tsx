@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useReveal } from "./reveal";
 import { api, useAgents, usePoll, type RunDetail, type Task } from "./api";
 import { AgentPicker, ConfirmButton } from "./Dialogs";
 import { ago, clock, tokens, usd } from "./format";
@@ -310,7 +311,22 @@ const tone = (author: string) =>
           ? "harn"
           : "agent";
 
-export function Entry({ e, proj, prev }: { e: ChatEntry; proj: string; prev?: ChatEntry }) {
+export function Entry({
+  e,
+  proj,
+  prev,
+  reveal,
+  streaming,
+}: {
+  e: ChatEntry;
+  proj: string;
+  prev?: ChatEntry;
+  /** Type the text out from this many characters on (a reply that just arrived). */
+  reveal?: number;
+  /** A reply still being written: no time, a caret at the end. */
+  streaming?: boolean;
+}) {
+  const text = useReveal(e.text, reveal);
   if (e.kind === "status" && e.meta?.cards) {
     const cards = e.meta.cards;
     return (
@@ -358,7 +374,7 @@ export function Entry({ e, proj, prev }: { e: ChatEntry; proj: string; prev?: Ch
           {!mine && <i className={`av ${who}`} />}
           <b className={who}>{mine ? "You" : e.author}</b>
           {label && <span className="msg-kind">{label}</span>}
-          <time>{clock(e.ts)}</time>
+          {streaming ? <span className="msg-kind">writing</span> : <time>{clock(e.ts)}</time>}
           {e.meta?.run && (
             <a className="run-link" href={`#/p/${proj}/runs/${encodeURIComponent(e.meta.run)}`}>
               run →
@@ -366,7 +382,7 @@ export function Entry({ e, proj, prev }: { e: ChatEntry; proj: string; prev?: Ch
           )}
         </div>
       )}
-      <div className={`bubble ${who}`}>
+      <div className={`bubble ${who} ${streaming || text.length < e.text.length ? "streaming" : ""}`}>
         {e.kind === "review" && e.meta?.verdict && (
           <span className={`verdict ${e.meta.verdict}`}>
             {approved ? "Approved" : e.meta.verdict === "changes" ? "Changes requested" : "No verdict"}
@@ -382,7 +398,7 @@ export function Entry({ e, proj, prev }: { e: ChatEntry; proj: string; prev?: Ch
         ) : approved ? null : mine ? (
           e.text && <p>{e.text}</p>
         ) : (
-          e.text && <Markdown text={e.text} />
+          text && <Markdown text={text} />
         )}
         {e.meta?.subtasks && e.meta.subtasks.length > 0 && (
           <div className="subtasks">
