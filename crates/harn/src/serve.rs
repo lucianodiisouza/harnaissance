@@ -1372,8 +1372,16 @@ fn respond(app: &App, web: Option<&Path>, mut req: Request) {
     }
     match std::fs::read(&file) {
         Ok(bytes) => {
-            let res =
-                Response::from_data(bytes).with_header(header("Content-Type", content_type(&file)));
+            // Built assets carry a hash in their name; the page that names
+            // them must be fetched fresh, or a rebuild shows the old UI.
+            let cache = if file.starts_with(web.join("assets")) {
+                "public, max-age=31536000, immutable"
+            } else {
+                "no-cache"
+            };
+            let res = Response::from_data(bytes)
+                .with_header(header("Content-Type", content_type(&file)))
+                .with_header(header("Cache-Control", cache));
             let _ = req.respond(res);
         }
         Err(_) => {
