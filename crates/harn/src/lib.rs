@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod assistant;
 pub mod board;
+pub mod browse;
 pub mod checks;
 pub mod compress;
 pub mod config;

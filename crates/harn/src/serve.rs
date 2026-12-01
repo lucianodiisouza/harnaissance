@@ -810,6 +810,15 @@ impl App {
             (Get, ["api", "projects", id, "evals"]) => {
                 Ok(json!(runs::evals(&self.project(id)?.path)?))
             }
+            (Get, ["api", "fs", "repos"]) => self.fs_repos(),
+            (Get, ["api", "fs", "dirs"]) => {
+                let path = query_param(query, "path")
+                    .filter(|p| !p.trim().is_empty())
+                    .map(|p| expand_home(p.trim()))
+                    .unwrap_or_else(home_dir);
+                let l = crate::browse::list(&path).map_err(|e| bad(format!("{e:#}")))?;
+                Ok(json!(l))
+            }
             (Get, ["api", "settings"]) => Ok(json!(self.reg.settings()?)),
             (Get, ["api", "status"]) => {
                 let now = crate::runlog::now_ms() as u64;
@@ -958,6 +967,25 @@ impl App {
         v["wroteToml"] = json!(wrote_toml);
         v["indexed"] = json!({ "files": stats.files, "symbols": stats.symbols });
         Ok(v)
+    }
+
+    /// Repositories in the usual code folders, each with the project it is
+    /// already added as.
+    fn fs_repos(&self) -> Reply {
+        let added = self.reg.list()?;
+        let repos: Vec<Value> = crate::browse::find_repos(&home_dir())
+            .into_iter()
+            .map(|r| {
+                let id = added
+                    .iter()
+                    .find(|p| p.path == r.path)
+                    .map(|p| p.id.clone());
+                let mut v = json!(r);
+                v["addedAs"] = json!(id);
+                v
+            })
+            .collect();
+        Ok(json!({ "home": home_dir(), "repos": repos }))
     }
 
     fn inspect_project(&self, body: &str) -> Reply {
@@ -1329,6 +1357,12 @@ fn col_label(c: Column) -> &'static str {
 
 fn parse<T: for<'de> Deserialize<'de>>(body: &str) -> std::result::Result<T, Fail> {
     serde_json::from_str(body).map_err(|e| bad(format!("invalid JSON body: {e}")))
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"))
 }
 
 fn expand_home(p: &str) -> PathBuf {

@@ -81,4 +81,19 @@ fn inspect_then_add_writes_the_toml_and_the_map() {
     );
     assert_eq!(f["registeredAs"], "shop");
     assert_eq!(f["hasToml"], true);
+
+    let (code, l) = call(
+        &app,
+        Method::Get,
+        &format!("/api/fs/dirs?path={}", dir.path().display()),
+        json!(null),
+    );
+    assert_eq!(code, 200, "{l}");
+    let shop = l["dirs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "shop")
+        .unwrap();
+    assert_eq!(shop["isRepo"], true);
 }
