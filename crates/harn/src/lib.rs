@@ -1,0 +1,3 @@
+//! Harnaissance core. The `harn` binary is a thin CLI over this library.
+
+pub mod config;
