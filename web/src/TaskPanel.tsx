@@ -123,7 +123,11 @@ function Body({
         <h2 className="title">{t.title}</h2>
         <div className="actions left">
           {t.column === "backlog" && (
-            <button className="primary" disabled={busy || t.planning} onClick={() => act("PATCH", "", { column: "ready" })}>
+            <button
+              className="primary"
+              disabled={busy || t.planning}
+              onClick={() => act("PATCH", "", { column: "ready" })}
+            >
               Queue it
             </button>
           )}
@@ -208,7 +212,11 @@ const COMPOSER: Record<Task["column"], { placeholder: string; send: string; hint
     send: "Send to planner",
     hint: "The planner reads the repo and rewrites the card.",
   },
-  ready: { placeholder: "Add something before it runs…", send: "Add", hint: "Goes into the task details." },
+  ready: {
+    placeholder: "Add something before it runs…",
+    send: "Add",
+    hint: "Goes into the task details.",
+  },
   running: {
     placeholder: "Leave a note…",
     send: "Add note",
@@ -260,11 +268,16 @@ function Conversation({ t, entries, onSent }: { t: Task; entries: ChatEntry[] | 
       <div className="thread" ref={box}>
         {entries === null && <p className="muted small">Loading…</p>}
         {entries?.length === 0 && (
-          <p className="muted small thread-empty">No conversation yet. Cards made before conversations existed start empty.</p>
+          <p className="muted small thread-empty">
+            No conversation yet. Cards made before conversations existed start empty.
+          </p>
         )}
-        {entries?.map((e, i) => <Entry key={i} e={e} proj={proj} prev={entries[i - 1]} />)}
+        {entries?.map((e, i) => (
+          <Entry key={i} e={e} proj={proj} prev={entries[i - 1]} />
+        ))}
         {t.planning && <PlannerWorking id={t.id} />}
         {t.column === "running" && <LiveWorking t={t} />}
+        {t.runs.length > 0 && <Blocked t={t} />}
       </div>
       {composer ? (
         <form
@@ -433,7 +446,11 @@ const elapsed = (s: number) => (s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${Str
 function step(line: string): { kind: "tool" | "note" | "err"; text: string } {
   const m = line.match(/^([→✗│])\s?/);
   const kind = m?.[1] === "✗" ? "err" : m?.[1] === "│" ? "note" : "tool";
-  return { kind, text: m ? line.slice(m[0].length) : line };
+  const text = m ? line.slice(m[0].length) : line;
+  return {
+    kind,
+    text: text === "This command requires approval" ? "Blocked: not in this agent's allowed tools" : text,
+  };
 }
 
 /**
@@ -488,6 +505,95 @@ export function Working({ who, line, sub, live }: { who: string; line: string; s
   );
 }
 
+type Denial = {
+  tool: string;
+  what: string;
+  rule: string | null;
+  allowed: boolean;
+};
+
+/**
+ * Tool calls the agent's permissions refused in its latest run. Nobody is
+ * there to approve them, so each one offers the rule that lets it through
+ * next time, written into harn.toml.
+ */
+function Blocked({ t }: { t: Task }) {
+  const { data, reload } = usePoll<{ agent: string | null; denials: Denial[] }>(
+    `/api/tasks/${t.id}/denials`,
+    t.column === "running" ? 3000 : 15000,
+  );
+  const [done, setDone] = useState<Record<string, boolean>>({});
+  const [busy, setBusy] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(reload, [t.runs.length]); // eslint-disable-line react-hooks/exhaustive-deps
+  const list = data?.denials ?? [];
+  if (!list.length || t.column === "done") return null;
+  const who = data?.agent ?? "implementer";
+  const allow = async (rule: string) => {
+    setBusy(rule);
+    setErr(null);
+    try {
+      await api("POST", `/api/tasks/${t.id}/allow`, { rule });
+      setDone((d) => ({ ...d, [rule]: true }));
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
+  return (
+    <section className="blocked">
+      <div className="blocked-head">
+        <b>Blocked by permissions</b>
+        <span>
+          The {who} could not run {list.length === 1 ? "this" : `these ${list.length}`}. Agents run with no one to
+          approve, so anything outside its allowed tools is refused.
+        </span>
+      </div>
+      <ul>
+        {list.map((d) => (
+          <li key={d.what}>
+            <span className="blocked-what">
+              <span className="blocked-tool">{d.tool}</span>
+              <code>{d.what.startsWith(`${d.tool} `) ? d.what.slice(d.tool.length + 1) : d.what}</code>
+            </span>
+            {d.rule && (done[d.rule] || (d.allowed && !/[|;&]/.test(d.what))) ? (
+              <span className="blocked-note ok">✓ Allowed from the next attempt</span>
+            ) : d.rule && d.allowed ? (
+              <span className="blocked-note">
+                <code>{d.rule}</code> is already allowed: part of the chained command (<code>|</code>, <code>&&</code>,{" "}
+                <code>;</code>) is not.
+              </span>
+            ) : d.rule ? (
+              <button
+                type="button"
+                className="allow-btn"
+                aria-label={`Allow ${d.rule}`}
+                disabled={busy !== null}
+                onClick={() => allow(d.rule!)}
+              >
+                {busy === d.rule ? (
+                  "Allowing…"
+                ) : (
+                  <>
+                    Allow <code>{d.rule}</code>
+                  </>
+                )}
+              </button>
+            ) : (
+              <span className="blocked-note">
+                Runs any command, so it is not offered. Add a narrower rule in Config.
+              </span>
+            )}
+          </li>
+        ))}
+      </ul>
+      {err && <p className="form-err">{err}</p>}
+      <p className="blocked-foot">Allowing adds the rule to harn.toml, under the {who}'s allowed tools.</p>
+    </section>
+  );
+}
+
 function PlannerWorking({ id }: { id: string }) {
   const { data } = usePoll<Live | null>(`/api/tasks/${id}/live`, 1000);
   return <Working who="planner" line="Reading the repo…" live={data} />;
@@ -501,9 +607,13 @@ function LiveWorking({ t }: { t: Task }) {
   );
   const feed = (data?.events ?? []).filter((e) => e.event === "feed");
   const last = feed[feed.length - 1];
-  const who = last?.round ? "reviewer" : t.agent ?? "agent";
+  const who = last?.round ? "reviewer" : (t.agent ?? "agent");
   const line = "starting…";
-  const live: Live = { steps: feed.slice(-6).map((e) => String(e.line ?? "").trim()), count: feed.length, since: feed[0]?.ts_ms };
+  const live: Live = {
+    steps: feed.slice(-6).map((e) => String(e.line ?? "").trim()),
+    count: feed.length,
+    since: feed[0]?.ts_ms,
+  };
   const sub = last?.round ? `round ${last.round}` : data ? `attempt ${(data.summary.attempts ?? 0) + 1}` : undefined;
   return (
     <>
@@ -653,7 +763,9 @@ function Details({
               return (
                 <li key={r}>
                   <a href={`#/p/${proj}/runs/${encodeURIComponent(r)}`}>
-                    <span className={`run-kind ${planner ? "planner" : ""}`}>{planner ? "planner" : t.agent ?? "implementer"}</span>
+                    <span className={`run-kind ${planner ? "planner" : ""}`}>
+                      {planner ? "planner" : (t.agent ?? "implementer")}
+                    </span>
                     <span className="run-when">{ts ? `${clock(ts)} · ${ago(ts)}` : r}</span>
                     <span className="run-go">Open run →</span>
                   </a>
