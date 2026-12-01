@@ -1,7 +1,67 @@
-# harn's own eval suite: tasks with a known-good outcome, replayed to measure
-# changes to harn itself. See `harn eval --help`.
+# harn's own eval suite: small, real tasks on this repo, each from a fixed
+# commit, replayed to measure changes to harn itself. See `harn eval --help`.
+#
+# Every case repeats the repo's checks and adds one that proves the task was
+# actually done, so an agent that changes nothing cannot pass.
 
 [[case]]
 name = "max-attempts-flag"
 base = "05061bf"
 task = "Add a --max-attempts <N> flag to `harn run` that overrides max_attempts from harn.toml (must be at least 1). Edit crates/harn/src/main.rs and add a test."
+checks = [
+  "cargo fmt --check",
+  "cargo build",
+  "cargo clippy --all-targets -- -D warnings",
+  "cargo test",
+  'cargo run -q -- run --help | grep -q -- --max-attempts',
+]
+
+[[case]]
+name = "base-option"
+base = "668cc20"
+task = "Add a `--base <REV>` option to `harn run` so the task branch starts from that revision instead of HEAD (default stays HEAD). Resolve it with `git rev-parse --verify <REV>^{commit}`; an unknown revision must be a clear error before any worktree is created. Thread it through `create_worktree` in crates/harn/src/git.rs, `run` in crates/harn/src/run.rs and the CLI in crates/harn/src/main.rs; the run log keeps recording the resolved base commit. Add unit tests in git.rs: a worktree created from an older commit does not contain files added after it, and a bad revision fails. Mention the option in README.md next to --max-attempts."
+checks = [
+  "cargo fmt --check",
+  "cargo build",
+  "cargo clippy --all-targets -- -D warnings",
+  "cargo test",
+  'cargo run -q -- run --help | grep -q -- --base',
+]
+
+[[case]]
+name = "run-dry-run"
+base = "b505799"
+task = "Add a `--dry-run` flag to `harn run` that prints the branch name it would use, the context files and the checks, then exits 0 without creating a worktree or a run log and without calling the agent. Edit crates/harn/src/main.rs and crates/harn/src/run.rs, and add a test."
+checks = [
+  "cargo fmt --check",
+  "cargo build",
+  "cargo clippy --all-targets -- -D warnings",
+  "cargo test",
+  'cargo run -q -- run --dry-run "probe task" 2>&1 | grep -q harn/probe-task',
+  'test ! -e .harn/worktrees/probe-task',
+]
+
+[[case]]
+name = "eval-list"
+base = "b505799"
+task = "Add a `--list` flag to `harn eval` that prints the suite's case names, one per line, and exits 0 without running any case. Edit crates/harn/src/main.rs and crates/harn/src/eval.rs, and add a test."
+checks = [
+  "cargo fmt --check",
+  "cargo build",
+  "cargo clippy --all-targets -- -D warnings",
+  "cargo test",
+  'cargo run -q -- eval --list | grep -qx max-attempts-flag',
+]
+
+[[case]]
+name = "quiet-flag"
+base = "b505799"
+task = "Add a `--quiet` flag to `harn run` and `harn eval` that hides the live agent feed; progress lines and the final summary are still printed. The feed is printed from crates/harn/src/agent.rs; thread the flag from crates/harn/src/main.rs. Add a test."
+checks = [
+  "cargo fmt --check",
+  "cargo build",
+  "cargo clippy --all-targets -- -D warnings",
+  "cargo test",
+  'cargo run -q -- run --help | grep -q -- --quiet',
+  'cargo run -q -- eval --help | grep -q -- --quiet',
+]
