@@ -24,7 +24,8 @@ Goal: cut tokens per task, measured by the eval suite.
 - ✅ Hash index (`.harn/index.json`, git blob ids, symbols per language) and `harn index` (by harn)
 - ✅ Generated `.harn/index.md` (repo map, never committed) in the context pack (by harn)
 - ✅ Eval against the baseline: −13% turns, −11% tokens, −3% cost (see evals/BASELINE.md)
-- ⬜ Record the agent's tool calls in the run log, to see where turns go
+- ✅ Record the agent's tool calls and per-turn usage in the run log (by harn)
+- ✅ `fixes` (cargo fmt) before the checks; prompt: don't re-run the checks, batch edits. Seed → now: −27% turns, −29% tokens, −14% cost
 - ⬜ Context pack v2: send relevant slices instead of whole files, using the index
 - ⬜ Eval again; record
 

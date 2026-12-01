@@ -42,3 +42,18 @@ Where the 102 tool calls went: 33 edits, 27 `cargo` commands, 18 file reads (4 o
 - 4 of 5 cases spend 1–2 turns on `cargo fmt --check` failing and then `cargo fmt`.
 - The test files (`crates/harn/tests/*.rs`) and `git.rs`/`run.rs` are read in most cases without being in the pack.
 - Edits mostly go one per turn.
+
+## 2026-12-01 · + `cargo fmt` as an automatic fix, prompt says not to re-run the checks
+
+harn `844549f`. 5/5 passed, all on the first attempt.
+
+| case | turns (seed) | tokens | cost (USD) | cargo calls by the agent (previous run) |
+|---|---|---|---|---|
+| max-attempts-flag | 7 (14) | 258,207 | 0.1780 | 1 (4) |
+| base-option | 14 (20) | 757,637 | 0.4000 | 3 (7) |
+| run-dry-run | 14 (18) | 735,214 | 0.3500 | 3 (6) |
+| eval-list | 6 (13) | 264,990 | 0.1820 | 1 (4) |
+| quiet-flag | 25 (26) | 1,241,110 | 0.5480 | 6 (6) |
+| **total** | **66 (91)** | **3,257,158** | **1.6578** | **14 (27)** |
+
+Against the seed: −27% turns, −29% tokens, −14% cost, no extra attempts. Cost falls less than tokens because cache writes and output tokens, the pricier parts, barely change; `quiet-flag` (the case that touches the most files) ignored the instruction.
