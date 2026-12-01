@@ -38,14 +38,16 @@ export function Bubble({
   who: w,
   working,
   streaming,
+  className,
   children,
 }: {
   who: Who;
   working?: boolean;
   streaming?: boolean;
+  className?: string;
   children: ReactNode;
 }) {
-  return <div className={cx("bubble", w, working && "working", streaming && "streaming")}>{children}</div>;
+  return <div className={cx("bubble", w, working && "working", streaming && "streaming", className)}>{children}</div>;
 }
 
 /** Three dots while someone works. */

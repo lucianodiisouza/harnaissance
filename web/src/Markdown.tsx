@@ -3,7 +3,7 @@ import "./Markdown.css";
 
 /**
  * The little markdown agents write in chat: paragraphs, bullet and numbered
- * lists, fenced code, **bold**, *italic* and `code`. Builds React nodes, never
+ * lists, `- [ ]` checklists, headings, fenced code, **bold**, *italic* and `code`. Builds React nodes, never
  * HTML, so nothing in the text can inject markup.
  */
 export function Markdown({ text }: { text: string }) {
@@ -22,6 +22,16 @@ export function Markdown({ text }: { text: string }) {
     }
     const bullet = /^\s*[-*•]\s+/;
     const numbered = /^\s*\d+[.)]\s+/;
+    const heading = /^#{1,6}\s+(.*)$/.exec(line);
+    if (heading) {
+      blocks.push(
+        <h4 key={blocks.length} className="md-h">
+          {inline(heading[1])}
+        </h4>,
+      );
+      i++;
+      continue;
+    }
     if (bullet.test(line) || numbered.test(line)) {
       const ordered = numbered.test(line);
       const re = ordered ? numbered : bullet;
@@ -37,9 +47,19 @@ export function Markdown({ text }: { text: string }) {
       const List = ordered ? "ol" : "ul";
       blocks.push(
         <List key={blocks.length} className="md-list">
-          {items.map((it, k) => (
-            <li key={k}>{inline(it)}</li>
-          ))}
+          {items.map((it, k) => {
+            const box = /^\[( |x|X)\]\s+/.exec(it);
+            if (!box) return <li key={k}>{inline(it)}</li>;
+            const done = box[1] !== " ";
+            return (
+              <li key={k} className={`md-check ${done ? "done" : ""}`}>
+                <span className="md-box" aria-label={done ? "done" : "to do"}>
+                  {done ? "✓" : ""}
+                </span>
+                <span>{inline(it.slice(box[0].length))}</span>
+              </li>
+            );
+          })}
         </List>,
       );
       continue;
@@ -49,8 +69,15 @@ export function Markdown({ text }: { text: string }) {
       continue;
     }
     const para: string[] = [];
-    while (i < lines.length && lines[i].trim() && !/^```/.test(lines[i]) && !bullet.test(lines[i]) && !numbered.test(lines[i])) {
-      para.push(lines[i++].replace(/^#{1,6}\s+/, ""));
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^```/.test(lines[i]) &&
+      !/^#{1,6}\s/.test(lines[i]) &&
+      !bullet.test(lines[i]) &&
+      !numbered.test(lines[i])
+    ) {
+      para.push(lines[i++]);
     }
     blocks.push(
       <p key={blocks.length}>

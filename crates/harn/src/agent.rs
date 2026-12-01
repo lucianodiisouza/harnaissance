@@ -43,6 +43,18 @@ pub struct AgentResult {
     /// One entry per assistant message (model turn), in order.
     #[serde(default, skip_deserializing)]
     pub turns: Vec<Turn>,
+    /// Tool calls the permission settings refused (the CLI cannot ask anyone).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permission_denials: Vec<Denial>,
+}
+
+/// One refused tool call, as the CLI's `result` event lists it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Denial {
+    #[serde(default)]
+    pub tool_name: String,
+    #[serde(default)]
+    pub tool_input: Value,
 }
 
 /// One `tool_use` block from the agent's stream, matched with its result.
@@ -337,12 +349,14 @@ pub fn run_streaming(
     )
 }
 
-/// The text of the message being written, from the partial-message events
-/// `--include-partial-messages` adds. A new message (after a tool call)
-/// starts over, so it ends as the text of the last one: the reply.
+/// The text written so far, from the partial-message events
+/// `--include-partial-messages` adds. Every message of the turn adds to it
+/// (a blank line between them), so what was shown never disappears when a
+/// tool call starts a new message.
 #[derive(Debug, Default)]
 pub struct Draft {
     pub text: String,
+    new_message: bool,
 }
 
 impl Draft {
@@ -354,12 +368,17 @@ impl Draft {
         let e = &event["event"];
         match e["type"].as_str() {
             Some("message_start") => {
-                let had = !self.text.is_empty();
-                self.text.clear();
-                had
+                self.new_message = true;
+                false
             }
             Some("content_block_delta") if e["delta"]["type"] == "text_delta" => {
                 let t = e["delta"]["text"].as_str().unwrap_or("");
+                if t.is_empty() {
+                    return false;
+                }
+                if std::mem::take(&mut self.new_message) && !self.text.is_empty() {
+                    self.text.push_str("\n\n");
+                }
                 self.text.push_str(t);
                 !t.is_empty()
             }
@@ -464,7 +483,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn draft_keeps_the_text_of_the_last_message() {
+    fn draft_keeps_the_text_of_every_message() {
         let ev = |e: Value| json!({ "type": "stream_event", "event": e });
         let delta = |t: &str| {
             ev(
@@ -475,11 +494,12 @@ mod tests {
         assert!(!d.push(&ev(json!({ "type": "message_start" }))));
         assert!(d.push(&delta("Let me look")));
         assert!(!d.push(&json!({ "type": "assistant", "message": {} })));
-        assert!(d.push(&ev(json!({ "type": "message_start" }))));
+        assert!(!d.push(&ev(json!({ "type": "message_start" }))));
+        assert!(!d.push(&delta("")));
         assert!(d.push(&delta("It has ")));
         assert!(d.push(&delta("two cards.")));
         assert!(!d.push(&ev(json!({ "type": "content_block_delta", "delta": { "type": "input_json_delta", "partial_json": "{" } }))));
-        assert_eq!(d.text, "It has two cards.");
+        assert_eq!(d.text, "Let me look\n\nIt has two cards.");
     }
 
     const SAMPLE: &str = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":4,"result":"Done.","session_id":"abc","total_cost_usd":0.0123,"usage":{"input_tokens":10,"output_tokens":200,"cache_creation_input_tokens":1000,"cache_read_input_tokens":5000,"service_tier":"standard"},"extra":1}"#;

@@ -73,13 +73,14 @@ pub fn system_prompt(cfg: &Config, profiles: &[(String, String)], ctx: &str) -> 
          Agent profiles it can be given:\n{agents}\n\
          Write the task for it:\n\
          - title: one imperative line, under 70 characters.\n\
-         - body: what to change and where (name files by repo-relative path so they are \
-         put in its context), what done looks like, and what not to touch. Short.\n\
+         - body: the spec, written as described below.\n\
          - Split into subtasks only when one agent run cannot reasonably do it all; each \
          subtask must pass the checks on its own. The main task is the first step.\n\
          End your answer with one line: {PLAN_MARKER} followed by JSON \
          {{\"title\": \"...\", \"body\": \"...\", \"agent\": null, \"subtasks\": []}}.\n\n\
-         Repository context:\n{ctx}"
+         {spec}\n\n\
+         Repository context:\n{ctx}",
+        spec = crate::board::SPEC_FORMAT,
     )
 }
 

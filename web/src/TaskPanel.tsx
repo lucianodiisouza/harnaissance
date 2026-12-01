@@ -225,7 +225,11 @@ const COMPOSER: Record<Task["column"], { placeholder: string; send: string; hint
     send: "Send to planner",
     hint: "The planner reads the repo and rewrites the card.",
   },
-  ready: { placeholder: "Add something before it runs…", send: "Add", hint: "Goes into the task details." },
+  ready: {
+    placeholder: "Add something before it runs…",
+    send: "Add",
+    hint: "Goes into the task details.",
+  },
   running: {
     placeholder: "Leave a note…",
     send: "Add note",
@@ -277,11 +281,16 @@ function Conversation({ t, entries, onSent }: { t: Task; entries: ChatEntry[] | 
       <Thread ref={box}>
         {entries === null && <p className="muted small">Loading…</p>}
         {entries?.length === 0 && (
-          <p className="muted small thread-empty">No conversation yet. Cards made before conversations existed start empty.</p>
+          <p className="muted small thread-empty">
+            No conversation yet. Cards made before conversations existed start empty.
+          </p>
         )}
-        {entries?.map((e, i) => <Entry key={i} e={e} proj={proj} prev={entries[i - 1]} />)}
-        {t.planning && <Working who="planner" line="Reading the repo and rewriting the card…" />}
+        {entries?.map((e, i) => (
+          <Entry key={i} e={e} proj={proj} prev={entries[i - 1]} />
+        ))}
+        {t.planning && <PlannerWorking id={t.id} />}
         {t.column === "running" && <LiveWorking t={t} />}
+        {t.runs.length > 0 && <Blocked t={t} />}
       </Thread>
       {composer ? (
         <Composer
@@ -356,9 +365,7 @@ export function Entry({
         {e.kind === "review" && e.meta?.verdict && <Verdict verdict={e.meta.verdict} round={e.meta.round} />}
         {e.kind === "review" && e.meta?.comments?.length ? (
           <Comments items={e.meta.comments} />
-        ) : approved ? null : mine ? (
-          e.text && <p>{e.text}</p>
-        ) : (
+        ) : approved ? null : (
           text && <Markdown text={text} />
         )}
         {e.meta?.subtasks && e.meta.subtasks.length > 0 && (
@@ -376,19 +383,170 @@ export function Entry({
   );
 }
 
-export function Working({ who, line, sub }: { who: string; line: string; sub?: string }) {
+export type Live = { steps: string[]; count: number; since?: number };
+
+/** Seconds since `since`, ticking while shown. */
+function useElapsed(since?: number) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (!since) return;
+    const i = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(i);
+  }, [since]);
+  return since ? Math.max(0, Math.round((now - since) / 1000)) : null;
+}
+
+const elapsed = (s: number) => (s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`);
+
+/** A feed line's kind from its mark: a tool call, the agent's own note, or a failure. */
+function step(line: string): { kind: "tool" | "note" | "err"; text: string } {
+  const m = line.match(/^([→✗│])\s?/);
+  const kind = m?.[1] === "✗" ? "err" : m?.[1] === "│" ? "note" : "tool";
+  const text = m ? line.slice(m[0].length) : line;
+  return {
+    kind,
+    text: text === "This command requires approval" ? "Blocked: not in this agent's allowed tools" : text,
+  };
+}
+
+/**
+ * An agent at work: what it is doing now, the few steps before it, how many
+ * so far and for how long. Without steps yet, `line` says what it is about to do.
+ */
+export function Working({ who, line, sub, live }: { who: string; line: string; sub?: string; live?: Live | null }) {
   const w = tone(who);
+  const secs = useElapsed(live?.since);
+  const steps = live?.steps ?? [];
+  const meta = [
+    sub,
+    live && live.count > 0 ? `${live.count} step${live.count === 1 ? "" : "s"}` : null,
+    secs !== null ? elapsed(secs) : null,
+  ].filter(Boolean);
+  const now = steps.length ? step(steps[steps.length - 1]) : { kind: "tool" as const, text: line };
+  const hidden = (live?.count ?? 0) - steps.length;
   return (
     <Message>
       <MessageHead who={w} name={who}>
-        <Kind>working{sub ? ` · ${sub}` : ""}</Kind>
+        <Kind>working{meta.length ? ` · ${meta.join(" · ")}` : ""}</Kind>
       </MessageHead>
-      <Bubble who={w} working>
-        <Typing />
-        <code>{line}</code>
+      <Bubble who={w} working className={steps.length > 1 ? "has-steps" : undefined}>
+        {steps.length > 1 && (
+          <ol className="steps">
+            {hidden > 0 && <li className="step more">{hidden} earlier</li>}
+            {steps.slice(0, -1).map((l, i) => {
+              const s = step(l);
+              return (
+                <li key={`${live!.count}-${i}`} className={`step ${s.kind}`}>
+                  <span className="step-mark" aria-hidden>
+                    {s.kind === "err" ? "✗" : s.kind === "note" ? "“" : "✓"}
+                  </span>
+                  {s.kind === "note" ? <span>{s.text}</span> : <code>{s.text}</code>}
+                </li>
+              );
+            })}
+          </ol>
+        )}
+        <div className="step-now">
+          <Typing />
+          {now.kind === "note" ? <span className="step-note">{now.text}</span> : <code>{now.text}</code>}
+        </div>
       </Bubble>
     </Message>
   );
+}
+
+type Denial = {
+  tool: string;
+  what: string;
+  rule: string | null;
+  allowed: boolean;
+};
+
+/**
+ * Tool calls the agent's permissions refused in its latest run. Nobody is
+ * there to approve them, so each one offers the rule that lets it through
+ * next time, written into harn.toml.
+ */
+function Blocked({ t }: { t: Task }) {
+  const { data, reload } = usePoll<{ agent: string | null; denials: Denial[] }>(
+    `/api/tasks/${t.id}/denials`,
+    t.column === "running" ? 3000 : 15000,
+  );
+  const [done, setDone] = useState<Record<string, boolean>>({});
+  const [busy, setBusy] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(reload, [t.runs.length]); // eslint-disable-line react-hooks/exhaustive-deps
+  const list = data?.denials ?? [];
+  if (!list.length || t.column === "done") return null;
+  const who = data?.agent ?? "implementer";
+  const allow = async (rule: string) => {
+    setBusy(rule);
+    setErr(null);
+    try {
+      await api("POST", `/api/tasks/${t.id}/allow`, { rule });
+      setDone((d) => ({ ...d, [rule]: true }));
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
+  return (
+    <section className="blocked">
+      <div className="blocked-head">
+        <b>Blocked by permissions</b>
+        <span>
+          The {who} could not run {list.length === 1 ? "this" : `these ${list.length}`}. Agents run with no one to
+          approve, so anything outside its allowed tools is refused.
+        </span>
+      </div>
+      <ul>
+        {list.map((d) => (
+          <li key={d.what}>
+            <span className="blocked-what">
+              <span className="blocked-tool">{d.tool}</span>
+              <code>{d.what.startsWith(`${d.tool} `) ? d.what.slice(d.tool.length + 1) : d.what}</code>
+            </span>
+            {d.rule && (done[d.rule] || (d.allowed && !/[|;&]/.test(d.what))) ? (
+              <span className="blocked-note ok">✓ Allowed from the next attempt</span>
+            ) : d.rule && d.allowed ? (
+              <span className="blocked-note">
+                <code>{d.rule}</code> is already allowed: part of the chained command (<code>|</code>, <code>&&</code>,{" "}
+                <code>;</code>) is not.
+              </span>
+            ) : d.rule ? (
+              <button
+                type="button"
+                className="allow-btn"
+                aria-label={`Allow ${d.rule}`}
+                disabled={busy !== null}
+                onClick={() => allow(d.rule!)}
+              >
+                {busy === d.rule ? (
+                  "Allowing…"
+                ) : (
+                  <>
+                    Allow <code>{d.rule}</code>
+                  </>
+                )}
+              </button>
+            ) : (
+              <span className="blocked-note">
+                Runs any command, so it is not offered. Add a narrower rule in Config.
+              </span>
+            )}
+          </li>
+        ))}
+      </ul>
+      {err && <FieldError>{err}</FieldError>}
+      <p className="blocked-foot">Allowing adds the rule to harn.toml, under the {who}'s allowed tools.</p>
+    </section>
+  );
+}
+
+function PlannerWorking({ id }: { id: string }) {
+  const { data } = usePoll<Live | null>(`/api/tasks/${id}/live`, 1000);
+  return <Working who="planner" line="Reading the repo…" live={data} />;
 }
 
 function LiveWorking({ t }: { t: Task }) {
@@ -397,13 +555,19 @@ function LiveWorking({ t }: { t: Task }) {
     log ? `/api/projects/${encodeURIComponent(t.project)}/runs/${encodeURIComponent(log)}` : null,
     1500,
   );
-  const last = [...(data?.events ?? [])].reverse().find((e) => e.event === "feed");
-  const who = last?.round ? "reviewer" : t.agent ?? "agent";
-  const line = String(last?.line ?? "starting…").replace(/^[→✗│]\s?/, "");
+  const feed = (data?.events ?? []).filter((e) => e.event === "feed");
+  const last = feed[feed.length - 1];
+  const who = last?.round ? "reviewer" : (t.agent ?? "agent");
+  const line = "starting…";
+  const live: Live = {
+    steps: feed.slice(-6).map((e) => String(e.line ?? "").trim()),
+    count: feed.length,
+    since: feed[0]?.ts_ms,
+  };
   const sub = last?.round ? `round ${last.round}` : data ? `attempt ${(data.summary.attempts ?? 0) + 1}` : undefined;
   return (
     <>
-      <Working who={who} line={line} sub={sub} />
+      <Working who={who} line={line} sub={sub} live={live} />
       {log && (
         <a className="run-link live-link" href={`#/p/${encodeURIComponent(t.project)}/runs/${encodeURIComponent(log)}`}>
           Watch the full feed →
@@ -433,10 +597,25 @@ function Details({
   }, [t.title, t.body]);
   const dirty = title !== t.title || body !== t.body;
   const proj = encodeURIComponent(t.project);
+  // A written spec reads better rendered; an empty card opens for writing.
+  const [editing, setEditing] = useState(!t.body.trim());
+  useEffect(() => setEditing(!t.body.trim()), [t.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <div className="drawer-body">
-      {editable ? (
+      {editable && !editing ? (
+        <section className="spec">
+          <div className="spec-head">
+            <span className="field-label">Spec</span>
+            <span className="spacer" />
+            <Button variant="ghost" size="sm" onClick={() => setEditing(true)}>
+              Edit
+            </Button>
+          </div>
+          <Markdown text={t.body} />
+          <AgentPicker agents={agents} value={t.agent ?? ""} onChange={(v) => act("PATCH", "", { agent: v })} />
+        </section>
+      ) : editable ? (
         <Form as="section">
           <Field label="Title">
             <Input value={title} onChange={(e) => setTitle(e.target.value)} />
@@ -445,13 +624,17 @@ function Details({
             <Textarea
               rows={Math.min(14, Math.max(4, body.split("\n").length + 1))}
               value={body}
-              placeholder="What done looks like, files, constraints."
+              placeholder={"## Goal\n\n## Context\n\n## Acceptance criteria\n- [ ] \n\n## Out of scope"}
               onChange={(e) => setBody(e.target.value)}
             />
           </Field>
           {dirty && (
             <Actions start>
-              <Button variant="primary" disabled={busy || !title.trim()} onClick={() => act("PATCH", "", { title, body })}>
+              <Button
+                variant="primary"
+                disabled={busy || !title.trim()}
+                onClick={() => act("PATCH", "", { title, body }).then(() => body.trim() && setEditing(false))}
+              >
                 Save
               </Button>
               <Button
@@ -459,16 +642,26 @@ function Details({
                 onClick={() => {
                   setTitle(t.title);
                   setBody(t.body);
+                  if (t.body.trim()) setEditing(false);
                 }}
               >
                 Revert
               </Button>
             </Actions>
           )}
+          {!dirty && t.body.trim() && (
+            <Actions start>
+              <Button variant="ghost" onClick={() => setEditing(false)}>
+                Done
+              </Button>
+            </Actions>
+          )}
           <AgentPicker agents={agents} value={t.agent ?? ""} onChange={(v) => act("PATCH", "", { agent: v })} />
         </Form>
       ) : t.body ? (
-        <p className="body-text">{t.body}</p>
+        <section className="spec">
+          <Markdown text={t.body} />
+        </section>
       ) : (
         <p className="muted small">No details.</p>
       )}
@@ -518,7 +711,9 @@ function Details({
               return (
                 <li key={r}>
                   <a href={`#/p/${proj}/runs/${encodeURIComponent(r)}`}>
-                    <span className={`run-kind ${planner ? "planner" : ""}`}>{planner ? "planner" : t.agent ?? "implementer"}</span>
+                    <span className={`run-kind ${planner ? "planner" : ""}`}>
+                      {planner ? "planner" : (t.agent ?? "implementer")}
+                    </span>
                     <span className="run-when">{ts ? `${clock(ts)} · ${ago(ts)}` : r}</span>
                     <span className="run-go">Open run →</span>
                   </a>

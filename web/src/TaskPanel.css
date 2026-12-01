@@ -46,3 +46,49 @@
   .drawer-body { padding: var(--sp-16) var(--sp-16) var(--sp-28); }
   .facts { grid-template-columns: repeat(2, 1fr); }
 }
+
+/* The card spec, read-only until Edit. */
+.spec { display: flex; flex-direction: column; gap: 12px; }
+.spec-head { display: flex; align-items: center; }
+
+/* An agent at work: the steps before the current one, faded, oldest first. */
+.bubble.working.has-steps { flex-direction: column; align-items: stretch; gap: 8px; }
+.steps { list-style: none; margin: 0; padding: 0 0 8px; display: flex; flex-direction: column; gap: 4px; border-bottom: 1px dashed var(--info-border); }
+.bubble.planner .steps, .bubble.harn .steps { border-bottom-color: var(--accent-border); }
+.step { display: flex; align-items: baseline; gap: 8px; min-width: 0; font-size: 12px; color: var(--muted); animation: step-in 0.18s ease-out; }
+.step code, .step span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.step code { font-size: 11.5px; color: var(--muted); }
+.step.note span:last-child { font-style: italic; }
+.step.err, .step.err code { color: var(--bad); }
+.step.more { color: var(--faint); font-size: 11px; padding-left: 20px; }
+.step-mark { flex: none; width: 12px; text-align: center; font-size: 11px; color: var(--ok); }
+.step.note .step-mark { color: var(--faint); }
+.step.err .step-mark { color: var(--bad); }
+.step-now { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.step-now code, .step-note { font-size: 12px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bubble.working .step-now code { color: var(--info-soft); }
+.bubble.planner.working .step-now code, .bubble.harn.working .step-now code { color: var(--accent-soft); }
+.step-note { font-style: italic; color: var(--text-soft); }
+@keyframes step-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .step { animation: none; } }
+
+/* Tool calls the permissions refused, each with the rule that lets it through. */
+.blocked { margin: 4px 0 0; border: 1px solid var(--warn-border, var(--border)); background: var(--warn-bg, var(--bg)); border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+.blocked-head { display: flex; flex-direction: column; gap: 3px; }
+.blocked-head b { font-size: 13px; color: var(--warn, var(--text)); }
+.blocked-head span { font-size: 12.5px; color: var(--text-soft); line-height: 1.45; }
+.blocked ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.blocked li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; padding-top: 8px; border-top: 1px solid var(--divider); }
+.blocked li:first-child { border-top: 0; padding-top: 0; }
+.blocked-what { display: flex; align-items: baseline; gap: 8px; min-width: 0; flex: 1 1 220px; }
+.blocked-what code { font-size: 12px; overflow-wrap: anywhere; color: var(--text); }
+.blocked-tool { flex: none; font-size: 10.5px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); border: 1px solid var(--border); border-radius: 999px; padding: 1px 7px; }
+.allow-btn { flex: none; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font: inherit; font-size: 12px; font-weight: 500; color: var(--text); background: var(--surface); border: 1px solid var(--border-strong); border-radius: 8px; padding: 5px 10px; cursor: pointer; transition: border-color 0.1s, background 0.1s; }
+.allow-btn:hover:not(:disabled) { border-color: var(--warn); }
+.allow-btn:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--ring); }
+.allow-btn:disabled { opacity: 0.6; cursor: default; }
+.allow-btn code { font-size: 11.5px; color: var(--warn); }
+.blocked-note { font-size: 12px; color: var(--muted); flex: 1 1 220px; line-height: 1.45; }
+.blocked-note.ok { color: var(--ok); flex: none; }
+.blocked-note code { font-size: 11.5px; }
+.blocked-foot { margin: 0; font-size: 11.5px; color: var(--faint); }

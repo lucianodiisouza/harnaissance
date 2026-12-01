@@ -197,13 +197,28 @@ pub fn agent_config(cfg: &Config) -> Config {
     let mut c = cfg.clone();
     c.agent.permission_mode = "default".into();
     c.agent.allowed_tools = READ_ONLY_TOOLS.iter().map(|s| s.to_string()).collect();
+    // Only the tools it reads with: no subagents, no to-do lists, no
+    // scheduling. `--allowedTools` only skips the prompts; this removes the rest.
     // Text deltas, so the chat shows the reply while it is written.
-    let partial = "--include-partial-messages".to_string();
-    if !c.agent.extra_args.contains(&partial) {
-        c.agent.extra_args.push(partial);
+    let has = |c: &Config, f: &str| c.agent.extra_args.iter().any(|a| a == f);
+    if !has(&c, "--tools") {
+        c.agent
+            .extra_args
+            .extend(["--tools".into(), CHAT_TOOLS.into()]);
+    }
+    // Nor the person's MCP servers.
+    if !has(&c, "--strict-mcp-config") {
+        c.agent.extra_args.push("--strict-mcp-config".into());
+    }
+    if !has(&c, PARTIAL) {
+        c.agent.extra_args.push(PARTIAL.into());
     }
     c
 }
+
+/// The built-in tools the chat may use at all.
+const CHAT_TOOLS: &str = "Read,Grep,Glob,Bash";
+const PARTIAL: &str = "--include-partial-messages";
 
 /// What the chat shows of a reply still being written: the text before the
 /// actions line, which the person never sees.
@@ -328,17 +343,39 @@ pub fn system_prompt(project: &str, cfg: &Config, max_parallel: u32, snapshot: &
          {{\"do\": \"move\", \"id\": \"...\", \"column\": \"ready\"}}  (backlog or ready only)\n\
          {{\"do\": \"plan\", \"id\": \"...\"}}  (backlog cards)\n\
          Only act when the person asks for it or agrees. Put new cards in Ready only when they \
-         ask for the work to start. A card's title is one imperative line; its body says what \
-         to change and where (repo-relative paths), and what done looks like. You cannot merge, \
+         ask for the work to start. A card's title is one imperative line under 70 characters. \
+         Its body is a full spec, because an agent works from it alone. {spec}\n\
+         Write at most 8 cards per answer, each sized for one agent run (split bigger work \
+         into cards that pass the checks on their own); when more are needed, say which are \
+         left and offer to continue. Give a card an agent role when one fits. To improve \
+         existing cards, edit them with the same format. You cannot merge, \
          discard or delete: tell the person to do it on the card. Answer briefly and plainly; \
          refer to cards by title.\n\n\
-         The board now:{snapshot}"
+         The board now:{snapshot}",
+        spec = crate::board::SPEC_FORMAT,
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_chat_reads_without_subagents_and_streams() {
+        let c = agent_config(&Config::default());
+        let args = c.agent.extra_args.join(" ");
+        assert!(args.contains("--tools Read,Grep,Glob,Bash"), "{args}");
+        assert!(args.contains("--include-partial-messages"), "{args}");
+        assert!(args.contains("--strict-mcp-config"), "{args}");
+        assert_eq!(agent_config(&c).agent.extra_args, c.agent.extra_args);
+    }
+
+    #[test]
+    fn the_prompt_asks_for_full_specs() {
+        let p = system_prompt("p", &Config::default(), 2, "");
+        assert!(p.contains("## Acceptance criteria"));
+        assert!(p.contains("at most 8 cards"));
+    }
 
     #[test]
     fn the_draft_hides_the_actions_line() {
