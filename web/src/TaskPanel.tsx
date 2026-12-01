@@ -263,7 +263,7 @@ function Conversation({ t, entries, onSent }: { t: Task; entries: ChatEntry[] | 
           <p className="muted small thread-empty">No conversation yet. Cards made before conversations existed start empty.</p>
         )}
         {entries?.map((e, i) => <Entry key={i} e={e} proj={proj} prev={entries[i - 1]} />)}
-        {t.planning && <Working who="planner" line="Reading the repo and rewriting the card…" />}
+        {t.planning && <PlannerWorking id={t.id} />}
         {t.column === "running" && <LiveWorking t={t} />}
       </div>
       {composer ? (
@@ -414,25 +414,83 @@ export function Entry({
   );
 }
 
-export function Working({ who, line, sub }: { who: string; line: string; sub?: string }) {
+export type Live = { steps: string[]; count: number; since?: number };
+
+/** Seconds since `since`, ticking while shown. */
+function useElapsed(since?: number) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (!since) return;
+    const i = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(i);
+  }, [since]);
+  return since ? Math.max(0, Math.round((now - since) / 1000)) : null;
+}
+
+const elapsed = (s: number) => (s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`);
+
+/** A feed line's kind from its mark: a tool call, the agent's own note, or a failure. */
+function step(line: string): { kind: "tool" | "note" | "err"; text: string } {
+  const m = line.match(/^([→✗│])\s?/);
+  const kind = m?.[1] === "✗" ? "err" : m?.[1] === "│" ? "note" : "tool";
+  return { kind, text: m ? line.slice(m[0].length) : line };
+}
+
+/**
+ * An agent at work: what it is doing now, the few steps before it, how many
+ * so far and for how long. Without steps yet, `line` says what it is about to do.
+ */
+export function Working({ who, line, sub, live }: { who: string; line: string; sub?: string; live?: Live | null }) {
   const w = tone(who);
+  const secs = useElapsed(live?.since);
+  const steps = live?.steps ?? [];
+  const meta = [
+    sub,
+    live && live.count > 0 ? `${live.count} step${live.count === 1 ? "" : "s"}` : null,
+    secs !== null ? elapsed(secs) : null,
+  ].filter(Boolean);
+  const now = steps.length ? step(steps[steps.length - 1]) : { kind: "tool" as const, text: line };
+  const hidden = (live?.count ?? 0) - steps.length;
   return (
     <div className="msg">
       <div className="msg-head">
         <i className={`av ${w}`} />
         <b className={w}>{who}</b>
-        <span className="msg-kind">working{sub ? ` · ${sub}` : ""}</span>
+        <span className="msg-kind">working{meta.length ? ` · ${meta.join(" · ")}` : ""}</span>
       </div>
-      <div className={`bubble ${w} working`}>
-        <span className="typing" aria-hidden>
-          <i />
-          <i />
-          <i />
-        </span>
-        <code>{line}</code>
+      <div className={`bubble ${w} working ${steps.length > 1 ? "has-steps" : ""}`}>
+        {steps.length > 1 && (
+          <ol className="steps">
+            {hidden > 0 && <li className="step more">{hidden} earlier</li>}
+            {steps.slice(0, -1).map((l, i) => {
+              const s = step(l);
+              return (
+                <li key={`${live!.count}-${i}`} className={`step ${s.kind}`}>
+                  <span className="step-mark" aria-hidden>
+                    {s.kind === "err" ? "✗" : s.kind === "note" ? "“" : "✓"}
+                  </span>
+                  {s.kind === "note" ? <span>{s.text}</span> : <code>{s.text}</code>}
+                </li>
+              );
+            })}
+          </ol>
+        )}
+        <div className="step-now">
+          <span className="typing" aria-hidden>
+            <i />
+            <i />
+            <i />
+          </span>
+          {now.kind === "note" ? <span className="step-note">{now.text}</span> : <code>{now.text}</code>}
+        </div>
       </div>
     </div>
   );
+}
+
+function PlannerWorking({ id }: { id: string }) {
+  const { data } = usePoll<Live | null>(`/api/tasks/${id}/live`, 1000);
+  return <Working who="planner" line="Reading the repo…" live={data} />;
 }
 
 function LiveWorking({ t }: { t: Task }) {
@@ -441,13 +499,15 @@ function LiveWorking({ t }: { t: Task }) {
     log ? `/api/projects/${encodeURIComponent(t.project)}/runs/${encodeURIComponent(log)}` : null,
     1500,
   );
-  const last = [...(data?.events ?? [])].reverse().find((e) => e.event === "feed");
+  const feed = (data?.events ?? []).filter((e) => e.event === "feed");
+  const last = feed[feed.length - 1];
   const who = last?.round ? "reviewer" : t.agent ?? "agent";
-  const line = String(last?.line ?? "starting…").replace(/^[→✗│]\s?/, "");
+  const line = "starting…";
+  const live: Live = { steps: feed.slice(-6).map((e) => String(e.line ?? "").trim()), count: feed.length, since: feed[0]?.ts_ms };
   const sub = last?.round ? `round ${last.round}` : data ? `attempt ${(data.summary.attempts ?? 0) + 1}` : undefined;
   return (
     <>
-      <Working who={who} line={line} sub={sub} />
+      <Working who={who} line={line} sub={sub} live={live} />
       {log && (
         <a className="run-link live-link" href={`#/p/${encodeURIComponent(t.project)}/runs/${encodeURIComponent(log)}`}>
           Watch the full feed →

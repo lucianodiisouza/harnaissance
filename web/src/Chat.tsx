@@ -3,7 +3,7 @@ import { api, usePoll } from "./api";
 import { ago, tokens, usd } from "./format";
 import { go } from "./App";
 import { ConfirmButton } from "./Dialogs";
-import { Entry, Working, type ChatEntry } from "./TaskPanel";
+import { Entry, Working, type ChatEntry, type Live } from "./TaskPanel";
 
 export type Session = {
   id: string;
@@ -16,7 +16,7 @@ export type Session = {
   costUsd: number;
 };
 
-type Detail = { session: Session; entries: ChatEntry[]; live: string | null; draft: string | null };
+type Detail = { session: Session; entries: ChatEntry[]; live: Live | null; draft: string | null };
 
 const SUGGESTIONS = [
   "What is running, and how is it going?",
@@ -223,7 +223,7 @@ function Thread({
             streaming
           />
         ) : busy ? (
-          <Working who="harn" line={(data.live ?? "Reading the board…").replace(/^[→✗│]\s?/, "")} />
+          <Working who="harn" line="Reading the board…" live={data.live} />
         ) : null}
       </div>
       <Composer

@@ -739,3 +739,24 @@ button.primary:disabled { background: var(--surface-2); color: var(--muted); bor
 .md-box { flex: none; width: 15px; height: 15px; border: 1.5px solid var(--border-strong); border-radius: 4px; display: inline-flex; align-items: center; justify-content: center; font-size: 10px; line-height: 1; transform: translateY(2px); }
 .md-check.done .md-box { background: var(--ok-bg); border-color: var(--ok); color: var(--ok); }
 .md-check.done > span:last-child { color: var(--muted); text-decoration: line-through; }
+
+/* An agent at work: the steps before the current one, faded, oldest first. */
+.bubble.working.has-steps { flex-direction: column; align-items: stretch; gap: 8px; }
+.steps { list-style: none; margin: 0; padding: 0 0 8px; display: flex; flex-direction: column; gap: 4px; border-bottom: 1px dashed var(--info-border); }
+.bubble.planner .steps, .bubble.harn .steps { border-bottom-color: var(--accent-border); }
+.step { display: flex; align-items: baseline; gap: 8px; min-width: 0; font-size: 12px; color: var(--muted); animation: step-in 0.18s ease-out; }
+.step code, .step span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.step code { font-size: 11.5px; color: var(--muted); }
+.step.note span:last-child { font-style: italic; }
+.step.err, .step.err code { color: var(--bad); }
+.step.more { color: var(--faint); font-size: 11px; padding-left: 20px; }
+.step-mark { flex: none; width: 12px; text-align: center; font-size: 11px; color: var(--ok); }
+.step.note .step-mark { color: var(--faint); }
+.step.err .step-mark { color: var(--bad); }
+.step-now { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.step-now code, .step-note { font-size: 12px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bubble.working .step-now code { color: var(--info-soft); }
+.bubble.planner.working .step-now code, .bubble.harn.working .step-now code { color: var(--accent-soft); }
+.step-note { font-style: italic; color: var(--text-soft); }
+@keyframes step-in { from { opacity: 0; transform: translateY(3px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .step { animation: none; } }
