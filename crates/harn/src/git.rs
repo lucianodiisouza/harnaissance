@@ -35,6 +35,15 @@ pub fn head(dir: &Path) -> Result<String> {
     git(dir, &["rev-parse", "HEAD"])
 }
 
+/// Resolves `rev` to a commit hash, failing clearly if it does not name a commit.
+pub fn resolve_rev(dir: &Path, rev: &str) -> Result<String> {
+    git(
+        dir,
+        &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
+    )
+    .with_context(|| format!("unknown revision: {rev}"))
+}
+
 fn branch_exists(root: &Path, branch: &str) -> bool {
     git(
         root,
@@ -56,11 +65,11 @@ pub struct Worktree {
     pub base: String,
 }
 
-/// Creates branch `harn/<slug>` (or `harn/<slug>-2`, `-3`… if taken) from HEAD,
-/// checked out in `<root>/.harn/worktrees/<name>`.
-pub fn create_worktree(root: &Path, slug: &str) -> Result<Worktree> {
+/// Creates branch `harn/<slug>` (or `harn/<slug>-2`, `-3`… if taken) from `base`
+/// (a resolved commit hash), checked out in `<root>/.harn/worktrees/<name>`.
+pub fn create_worktree(root: &Path, slug: &str, base: &str) -> Result<Worktree> {
     exclude_harn_dir(root)?;
-    let base = head(root)?;
+    let base = base.to_string();
     let mut name = slug.to_string();
     let mut n = 1;
     loop {
@@ -135,10 +144,11 @@ pub(crate) mod tests {
     fn creates_worktree_on_new_branch_and_avoids_collisions() {
         let repo = temp_repo();
         let root = repo_root(repo.path()).unwrap();
-        let a = create_worktree(&root, "do-thing").unwrap();
+        let base = head(&root).unwrap();
+        let a = create_worktree(&root, "do-thing", &base).unwrap();
         assert_eq!(a.branch, "harn/do-thing");
         assert!(a.path.join("README.md").exists());
-        let b = create_worktree(&root, "do-thing").unwrap();
+        let b = create_worktree(&root, "do-thing", &base).unwrap();
         assert_eq!(b.branch, "harn/do-thing-2");
         assert_eq!(a.base, b.base);
         // The worktrees do not show up as changes in the main checkout.
@@ -149,12 +159,35 @@ pub(crate) mod tests {
     fn commits_changes_in_worktree_only() {
         let repo = temp_repo();
         let root = repo_root(repo.path()).unwrap();
-        let wt = create_worktree(&root, "x").unwrap();
+        let base = head(&root).unwrap();
+        let wt = create_worktree(&root, "x", &base).unwrap();
         assert!(!has_changes(&wt.path).unwrap());
         std::fs::write(wt.path.join("new.txt"), "x\n").unwrap();
         assert!(has_changes(&wt.path).unwrap());
         let sha = commit_all(&wt.path, "add new").unwrap();
         assert_ne!(sha, wt.base);
         assert_eq!(head(&root).unwrap(), wt.base);
+    }
+
+    #[test]
+    fn worktree_from_older_base_excludes_later_files() {
+        let repo = temp_repo();
+        let root = repo_root(repo.path()).unwrap();
+        let old_base = head(&root).unwrap();
+        std::fs::write(root.join("later.txt"), "later\n").unwrap();
+        commit_all(&root, "add later").unwrap();
+
+        let wt = create_worktree(&root, "from-old", &old_base).unwrap();
+        assert_eq!(wt.base, old_base);
+        assert!(!wt.path.join("later.txt").exists());
+        assert!(wt.path.join("README.md").exists());
+    }
+
+    #[test]
+    fn resolve_rev_fails_on_unknown_revision() {
+        let repo = temp_repo();
+        let root = repo_root(repo.path()).unwrap();
+        assert!(resolve_rev(&root, "not-a-real-rev").is_err());
+        assert!(resolve_rev(&root, "HEAD").is_ok());
     }
 }

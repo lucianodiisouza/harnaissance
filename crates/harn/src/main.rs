@@ -21,20 +21,27 @@ enum Command {
         /// Override `max_attempts` from harn.toml.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
         max_attempts: Option<u32>,
+        /// Start the task branch from this revision instead of HEAD.
+        #[arg(long, value_name = "REV")]
+        base: Option<String>,
     },
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Run { task, max_attempts } => {
+        Command::Run {
+            task,
+            max_attempts,
+            base,
+        } => {
             let cwd = std::env::current_dir()?;
             let root = harn::git::repo_root(&cwd)?;
             let mut config = Config::load(&root)?;
             if let Some(n) = max_attempts {
                 config.max_attempts = n;
             }
-            let summary = run::run(&cwd, &task, &config)?;
+            let summary = run::run(&cwd, &task, &config, base.as_deref())?;
             print!("{}", run::render(&summary));
             if summary.status != Status::Passed {
                 std::process::exit(1);
@@ -55,9 +62,22 @@ mod tests {
     #[test]
     fn max_attempts_is_optional() {
         let cli = parse(&["harn", "run", "do it"]).unwrap();
-        let Command::Run { task, max_attempts } = cli.command;
+        let Command::Run {
+            task, max_attempts, ..
+        } = cli.command;
         assert_eq!(task, "do it");
         assert_eq!(max_attempts, None);
+    }
+
+    #[test]
+    fn base_is_optional_and_parsed() {
+        let cli = parse(&["harn", "run", "do it"]).unwrap();
+        let Command::Run { base, .. } = cli.command;
+        assert_eq!(base, None);
+
+        let cli = parse(&["harn", "run", "do it", "--base", "main"]).unwrap();
+        let Command::Run { base, .. } = cli.command;
+        assert_eq!(base, Some("main".to_string()));
     }
 
     #[test]

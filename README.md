@@ -41,6 +41,8 @@ Or from a checkout: `cargo run -- run "task"`.
 
 `--max-attempts <N>` (at least 1) overrides `max_attempts` from `harn.toml` for a single run.
 
+`--base <REV>` starts the task branch from `<REV>` instead of `HEAD`. `REV` is resolved with `git rev-parse`, so any commit, branch or tag works; an unknown revision fails before a worktree is created.
+
 ## `harn.toml`
 
 Optional, at the repo root. Defaults shown:

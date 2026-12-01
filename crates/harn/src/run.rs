@@ -72,11 +72,13 @@ fn commit_message(task: &str, attempt: u32, log: &Path) -> String {
     format!("harn: {title}\n\nTask: {task}\n\nHarn-Attempt: {attempt}\nHarn-Run: {log_name}\n")
 }
 
-/// Runs `task` in the repo containing `cwd`. Progress goes to stderr.
-pub fn run(cwd: &Path, task: &str, cfg: &Config) -> Result<Summary> {
+/// Runs `task` in the repo containing `cwd`. `base` is the revision the task
+/// branch starts from (defaults to HEAD when `None`). Progress goes to stderr.
+pub fn run(cwd: &Path, task: &str, cfg: &Config, base: Option<&str>) -> Result<Summary> {
     let root = git::repo_root(cwd)?;
+    let base = git::resolve_rev(&root, base.unwrap_or("HEAD"))?;
     let slug = slugify(task);
-    let wt = git::create_worktree(&root, &slug)?;
+    let wt = git::create_worktree(&root, &slug, &base)?;
     let mut log = RunLog::create(&root, &slug)?;
     let ctx = context::build(&wt.path, task);
     eprintln!("harn: branch {} in {}", wt.branch, wt.path.display());
