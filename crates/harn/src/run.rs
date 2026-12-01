@@ -50,9 +50,10 @@ pub fn system_prompt(branch: &str, cfg: &Config, ctx: &str) -> String {
          Do not commit, push or switch branches: harn runs the checks and commits when they pass.\n\
          The task is done when all of these commands succeed:\n{checks}\
          Keep changes minimal and focused on the task.\n\
-         The context already contains the repository map and the current contents of the \
-         files listed in it; do not read those files again or explore the repo to find \
-         things the map already shows. Open other files only when needed.\n\n\
+         The context below has a map of the repository (`.harn/index.md`: every file with \
+         its symbols) and the full current contents of each `<file>` entry. Do not read \
+         those entries again, and use the map instead of exploring with ls, find or grep. \
+         Open other files only when you need their contents.\n\n\
          Repository context:\n{ctx}"
     )
 }

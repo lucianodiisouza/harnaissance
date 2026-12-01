@@ -52,8 +52,7 @@ pub fn md_path(root: &Path) -> PathBuf {
     root.join(git::HARN_DIR).join("index.md")
 }
 
-/// Symbols at or after a `mod tests` symbol are test helpers, not the
-/// module's public surface, so the map drops them.
+/// Symbols shown per file in the map; the rest are counted as `+N more`.
 const MAX_SYMBOLS_SHOWN: usize = 40;
 
 /// A compact, one-line-per-file map of the repo for the agent's context,
@@ -66,6 +65,8 @@ pub fn render_markdown(index: &Index) -> String {
     files.sort_by(|a, b| a.path.cmp(&b.path));
 
     for f in &files {
+        // In Rust, symbols at or after `mod tests` are test helpers, not the
+        // module's surface, so the map drops them.
         let symbols: &[Symbol] = if f.path.extension().and_then(|e| e.to_str()) == Some("rs") {
             match f
                 .symbols
