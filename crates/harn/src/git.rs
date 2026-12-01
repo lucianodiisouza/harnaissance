@@ -88,6 +88,15 @@ pub fn create_worktree(root: &Path, slug: &str, base: &str) -> Result<Worktree> 
     }
 }
 
+/// Removes a worktree and deletes its branch. Used by `harn eval` to clean up
+/// after each case.
+pub fn remove_worktree(root: &Path, wt: &Worktree) -> Result<()> {
+    let path_str = wt.path.to_str().context("worktree path is not UTF-8")?;
+    git(root, &["worktree", "remove", "--force", path_str])?;
+    git(root, &["branch", "-D", &wt.branch])?;
+    Ok(())
+}
+
 fn exclude_harn_dir(root: &Path) -> Result<()> {
     let git_dir = PathBuf::from(git(root, &["rev-parse", "--git-common-dir"])?);
     let git_dir = if git_dir.is_absolute() {
@@ -181,6 +190,17 @@ pub(crate) mod tests {
         assert_eq!(wt.base, old_base);
         assert!(!wt.path.join("later.txt").exists());
         assert!(wt.path.join("README.md").exists());
+    }
+
+    #[test]
+    fn remove_worktree_deletes_path_and_branch() {
+        let repo = temp_repo();
+        let root = repo_root(repo.path()).unwrap();
+        let base = head(&root).unwrap();
+        let wt = create_worktree(&root, "scratch", &base).unwrap();
+        remove_worktree(&root, &wt).unwrap();
+        assert!(!wt.path.exists());
+        assert!(!branch_exists(&root, &wt.branch));
     }
 
     #[test]

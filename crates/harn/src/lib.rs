@@ -5,6 +5,7 @@ pub mod checks;
 pub mod compress;
 pub mod config;
 pub mod context;
+pub mod eval;
 pub mod feed;
 pub mod git;
 pub mod run;

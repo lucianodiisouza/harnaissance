@@ -2,6 +2,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use harn::config::Config;
+use harn::eval;
 use harn::run::{self, Status};
 
 /// Harnaissance: plans, dispatches and verifies work done by coding agents.
@@ -24,6 +25,21 @@ enum Command {
         /// Start the task branch from this revision instead of HEAD.
         #[arg(long, value_name = "REV")]
         base: Option<String>,
+    },
+    /// Replay a versioned suite of tasks and report attempts, tokens and cost.
+    Eval {
+        /// Suite file. Defaults to `evals/suite.toml`.
+        #[arg(long, value_name = "PATH")]
+        suite: Option<String>,
+        /// Run only this case (repeatable). Defaults to every case.
+        #[arg(long = "case", value_name = "NAME")]
+        case: Vec<String>,
+        /// Override `max_attempts` from harn.toml.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+        max_attempts: Option<u32>,
+        /// Keep each case's worktree and branch after it finishes.
+        #[arg(long)]
+        keep: bool,
     },
 }
 
@@ -48,6 +64,28 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Command::Eval {
+            suite,
+            case,
+            max_attempts,
+            keep,
+        } => {
+            let cwd = std::env::current_dir()?;
+            let root = harn::git::repo_root(&cwd)?;
+            let mut config = Config::load(&root)?;
+            if let Some(n) = max_attempts {
+                config.max_attempts = n;
+            }
+            let suite_path = suite.unwrap_or_else(|| eval::DEFAULT_SUITE.to_string());
+            let cases = eval::load(std::path::Path::new(&suite_path))?;
+            let selected = eval::filter(&cases, &case)?;
+            let summary = eval::run_suite(&cwd, &selected, &config, keep)?;
+            print!("{}", eval::render(&summary));
+            if !summary.all_passed() {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -64,7 +102,10 @@ mod tests {
         let cli = parse(&["harn", "run", "do it"]).unwrap();
         let Command::Run {
             task, max_attempts, ..
-        } = cli.command;
+        } = cli.command
+        else {
+            panic!("expected Run");
+        };
         assert_eq!(task, "do it");
         assert_eq!(max_attempts, None);
     }
@@ -72,18 +113,24 @@ mod tests {
     #[test]
     fn base_is_optional_and_parsed() {
         let cli = parse(&["harn", "run", "do it"]).unwrap();
-        let Command::Run { base, .. } = cli.command;
+        let Command::Run { base, .. } = cli.command else {
+            panic!("expected Run");
+        };
         assert_eq!(base, None);
 
         let cli = parse(&["harn", "run", "do it", "--base", "main"]).unwrap();
-        let Command::Run { base, .. } = cli.command;
+        let Command::Run { base, .. } = cli.command else {
+            panic!("expected Run");
+        };
         assert_eq!(base, Some("main".to_string()));
     }
 
     #[test]
     fn max_attempts_flag_is_parsed() {
         let cli = parse(&["harn", "run", "do it", "--max-attempts", "5"]).unwrap();
-        let Command::Run { max_attempts, .. } = cli.command;
+        let Command::Run { max_attempts, .. } = cli.command else {
+            panic!("expected Run");
+        };
         assert_eq!(max_attempts, Some(5));
     }
 
@@ -96,9 +143,59 @@ mod tests {
             parse(&["harn", "run", "do it", "--max-attempts", "1"])
                 .map(|cli| match cli.command {
                     Command::Run { max_attempts, .. } => max_attempts,
+                    Command::Eval { .. } => None,
                 })
                 .unwrap(),
             Some(1)
         );
+    }
+
+    #[test]
+    fn eval_defaults_to_no_suite_override_and_all_cases() {
+        let cli = parse(&["harn", "eval"]).unwrap();
+        let Command::Eval {
+            suite,
+            case,
+            max_attempts,
+            keep,
+        } = cli.command
+        else {
+            panic!("expected Eval");
+        };
+        assert_eq!(suite, None);
+        assert!(case.is_empty());
+        assert_eq!(max_attempts, None);
+        assert!(!keep);
+    }
+
+    #[test]
+    fn eval_flags_are_parsed() {
+        let cli = parse(&[
+            "harn",
+            "eval",
+            "--suite",
+            "evals/other.toml",
+            "--case",
+            "a",
+            "--case",
+            "b",
+            "--max-attempts",
+            "2",
+            "--keep",
+        ])
+        .unwrap();
+        let Command::Eval {
+            suite,
+            case,
+            max_attempts,
+            keep,
+        } = cli.command
+        else {
+            panic!("expected Eval");
+        };
+        assert_eq!(suite, Some("evals/other.toml".to_string()));
+        assert_eq!(case, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(max_attempts, Some(2));
+        assert!(keep);
     }
 }

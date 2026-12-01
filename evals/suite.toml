@@ -1,0 +1,7 @@
+# harn's own eval suite: tasks with a known-good outcome, replayed to measure
+# changes to harn itself. See `harn eval --help`.
+
+[[case]]
+name = "max-attempts-flag"
+base = "05061bf"
+task = "Add a --max-attempts <N> flag to `harn run` that overrides max_attempts from harn.toml (must be at least 1). Edit crates/harn/src/main.rs and add a test."

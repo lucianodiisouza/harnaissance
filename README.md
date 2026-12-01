@@ -68,6 +68,26 @@ When `harn` itself runs inside a Claude Code session (`CLAUDECODE` is set), it r
 
 Each run writes `.harn/runs/<unix-ms>-<slug>.jsonl` with `run_start`, one `attempt` per try (agent usage and cost, each check's result and compressed errors, commit) and `run_end` (the summary). `.harn/` is added to `.git/info/exclude`, so it never shows up in `git status`.
 
+## `harn eval`
+
+```sh
+harn eval
+```
+
+Replays a versioned suite of tasks through `harn run` and reports attempts, tokens and cost per case, so changes to harn can be measured against a fixed baseline. The suite defaults to `evals/suite.toml` (override with `--suite <PATH>`):
+
+```toml
+[[case]]
+name = "max-attempts-flag"        # unique, used in output
+base = "05061bf"                  # revision the case starts from
+task = "Add a --max-attempts ..." # the task text
+# checks = ["cargo test"]         # optional; overrides harn.toml's checks for this case
+```
+
+`--case <NAME>` (repeatable) runs only the named cases. `--max-attempts <N>` works as in `harn run`. `--keep` leaves each case's worktree and branch in place instead of removing them when the case finishes.
+
+Each case writes one line to `.harn/evals/<unix-ms>.jsonl`; the command exits 1 if any case did not pass.
+
 ## Development
 
 ```sh

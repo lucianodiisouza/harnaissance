@@ -26,8 +26,18 @@ impl RunLog {
     /// Creates `<root>/.harn/runs/<unix-ms>-<slug>.jsonl`.
     pub fn create(root: &Path, slug: &str) -> Result<Self> {
         let dir = root.join(crate::git::HARN_DIR).join("runs");
-        std::fs::create_dir_all(&dir).with_context(|| dir.display().to_string())?;
-        let path = dir.join(format!("{}-{slug}.jsonl", now_ms()));
+        Self::open(&dir, &format!("{}-{slug}.jsonl", now_ms()))
+    }
+
+    /// Creates `<root>/.harn/evals/<unix-ms>.jsonl`.
+    pub fn create_eval(root: &Path) -> Result<Self> {
+        let dir = root.join(crate::git::HARN_DIR).join("evals");
+        Self::open(&dir, &format!("{}.jsonl", now_ms()))
+    }
+
+    fn open(dir: &Path, file_name: &str) -> Result<Self> {
+        std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
+        let path = dir.join(file_name);
         let file = OpenOptions::new()
             .create_new(true)
             .append(true)
