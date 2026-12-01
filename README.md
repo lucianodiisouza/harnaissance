@@ -125,6 +125,30 @@ Or build the web app once and let harn serve it: `cd web && npm run build`, then
 
 Projects live in `~/.harn/projects.json` (`HARN_HOME` overrides). Each project's cards are JSON files in its own `.harn/board/`, never committed.
 
+## Agents
+
+A card can be given a role. Roles are profiles in `harn.toml`; each one changes what the agent gets and may do, not how it talks:
+
+```toml
+[agents.web]
+description = "Frontend: React, the design tokens"
+prompt = "Use the tokens in web/src/styles.css; no new colors."
+skills = ["docs/web.md"]          # files added to its context
+checks = ["cd web && npx tsc --noEmit"]
+model = "sonnet"
+
+[review]
+enabled = true                    # a reviewer reads the diff after the checks pass
+max_rounds = 1
+```
+
+Two roles are built in:
+
+- **planner**: "Plan with planner" on a Backlog card. It reads the repo (read-only), rewrites the card as a spec with a done criterion, picks a role, and splits big requests into subtasks.
+- **reviewer**: with `[review] enabled`, after the checks pass it reads the diff and approves or sends comments back to the implementer, up to `max_rounds`. Its verdict shows on the card in Review.
+
+From Review you can also send the card back with a comment; the agent continues on the same branch. On the command line: `harn run --agent web "task"`.
+
 ## Development
 
 ```sh
