@@ -126,46 +126,173 @@ export function NewTask({
   );
 }
 
+type Found = {
+  root: string;
+  name: string;
+  stacks: { name: string; dir: string; hint: string; checks: string[]; fixes: string[] }[];
+  rules: string[];
+  files: number;
+  hasToml: boolean;
+  toml: string;
+  registeredAs: string | null;
+};
+
+/** The last folders of a long path, so the repository's own name stays visible. */
+function shortPath(p: string, max = 64) {
+  if (p.length <= max) return p;
+  const parts = p.split("/");
+  let out = parts.pop() ?? "";
+  while (parts.length && out.length + parts[parts.length - 1].length + 1 <= max - 2) out = `${parts.pop()}/${out}`;
+  return `…/${out}`;
+}
+
+const count = (n: number, one: string, many = one + "s") => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+
+/**
+ * Two steps: look inside the repository (stacks, rules files, a harn.toml to
+ * start from), then add it, which writes that harn.toml and builds the map
+ * agents read.
+ */
 export function AddProject({ onClose, onAdded }: { onClose: () => void; onAdded: (p: Project) => void }) {
   const [path, setPath] = useState("");
   const [name, setName] = useState("");
+  const [found, setFound] = useState<Found | null>(null);
+  const [toml, setToml] = useState("");
   const { busy, error, run } = useSubmit();
+
+  if (!found) {
+    return (
+      <Modal title="Add project" onClose={onClose}>
+        <form
+          className="form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            run(async () => {
+              const f = await api<Found>("POST", "/api/projects/inspect", { path });
+              setFound(f);
+              setToml(f.toml);
+            });
+          }}
+        >
+          <label>
+            Repository path
+            <input
+              autoFocus
+              className="mono"
+              value={path}
+              onChange={(e) => setPath(e.target.value)}
+              placeholder="~/code/my-app"
+            />
+          </label>
+          <p className="muted small">
+            harn looks at the manifests to suggest the checks every card must pass. Nothing is written until you add it.
+          </p>
+          {error && <p className="form-err">{error}</p>}
+          <div className="actions">
+            <button type="button" className="ghost" onClick={onClose}>
+              Cancel
+            </button>
+            <button type="submit" className="primary" disabled={busy || !path.trim()}>
+              {busy ? "Looking…" : "Look inside"}
+            </button>
+          </div>
+        </form>
+      </Modal>
+    );
+  }
+
+  const taken = found.registeredAs;
   return (
-    <Modal title="Add project" onClose={onClose}>
+    <Modal title="Add project" onClose={onClose} wide>
       <form
         className="form"
         onSubmit={(e) => {
           e.preventDefault();
-          run(async () => onAdded(await api<Project>("POST", "/api/projects", { path, name: name || null })));
+          run(async () =>
+            onAdded(
+              await api<Project>("POST", "/api/projects", {
+                path: found.root,
+                name: name.trim() || null,
+                toml: found.hasToml ? null : toml,
+              }),
+            ),
+          );
         }}
       >
-        <label>
-          Repository path
-          <input
-            autoFocus
-            className="mono"
-            value={path}
-            onChange={(e) => setPath(e.target.value)}
-            placeholder="~/code/my-app"
-          />
-        </label>
+        <div className="found-head">
+          <code className="found-root" title={found.root}>{shortPath(found.root)}</code>
+          <span className="muted small num">{count(found.files, "file")}</span>
+        </div>
+        <ul className="found">
+          {found.stacks.map((s) => (
+            <li key={s.name + s.dir}>
+              <span className="found-kind">{s.name}</span>
+              <span className="muted">
+                <code>{s.dir ? `${s.dir}/` : "root"}</code> · {s.hint}
+              </span>
+            </li>
+          ))}
+          {found.stacks.length === 0 && (
+            <li className="found-none">No Rust, Node, Python or Go project found. Write the checks yourself below.</li>
+          )}
+          <li>
+            <span className="found-kind">Rules</span>
+            {found.rules.length > 0 ? (
+              <span className="muted">
+                Agents read {found.rules.map((r, i) => (
+                  <span key={r}>
+                    {i > 0 && ", "}
+                    <code>{r}</code>
+                  </span>
+                ))}{" "}
+                first
+              </span>
+            ) : (
+              <span className="muted">
+                No <code>AGENTS.md</code> or <code>CLAUDE.md</code>. Agents get the repository map only.
+              </span>
+            )}
+          </li>
+        </ul>
         <label>
           <span>
-            Name <span className="opt">· optional, defaults to the folder name</span>
+            Name <span className="opt">· optional</span>
           </span>
-          <input value={name} onChange={(e) => setName(e.target.value)} />
+          <input value={name} onChange={(e) => setName(e.target.value)} placeholder={found.name} />
         </label>
+        {found.hasToml ? (
+          <div className="field">
+            <span className="field-label">
+              harn.toml <span className="opt">· the repository's own, kept as it is</span>
+            </span>
+            <pre className="snippet found-toml">{found.toml}</pre>
+          </div>
+        ) : (
+          <label>
+            <span>
+              harn.toml <span className="opt">· written to the repository root; commit it when you like</span>
+            </span>
+            <textarea
+              className="code-input"
+              spellCheck={false}
+              rows={Math.min(16, toml.split("\n").length + 1)}
+              value={toml}
+              onChange={(e) => setToml(e.target.value)}
+            />
+          </label>
+        )}
         <p className="muted small">
-          harn keeps its board, worktrees and logs in the repo's <code>.harn/</code> folder, excluded from git. Nothing is committed
-          until you merge a task.
+          Adding it also builds the map of the repository agents read (<code>.harn/index.md</code>, excluded from git). No
+          model is called.
         </p>
+        {taken && <p className="form-err">Already added as {taken}.</p>}
         {error && <p className="form-err">{error}</p>}
         <div className="actions">
-          <button type="button" className="ghost" onClick={onClose}>
-            Cancel
+          <button type="button" className="ghost" onClick={() => setFound(null)} disabled={busy}>
+            Back
           </button>
-          <button type="submit" className="primary" disabled={busy || !path.trim()}>
-            Add project
+          <button type="submit" className="primary" disabled={busy || !!taken}>
+            {busy ? `Indexing ${count(found.files, "file")}…` : "Add project"}
           </button>
         </div>
       </form>

@@ -105,6 +105,9 @@ export type Project = {
   name: string;
   path: string;
   counts: Record<Column, number>;
+  /** Only in the answer to adding a project. */
+  wroteToml?: boolean;
+  indexed?: { files: number; symbols: number };
 };
 
 export type Settings = { maxParallel: number; dailyBudgetUsd: number };

@@ -680,3 +680,19 @@ button.primary:disabled { background: var(--surface-2); color: var(--muted); bor
 .money.unit input { padding-left: 12px; }
 @media (max-width: 760px) { .knob-row { grid-template-columns: 1fr; } }
 .form-sep { height: 1px; background: var(--divider); margin: 4px 0; }
+
+/* ---- add project ------------------------------------------------------- */
+.found-head { display: flex; align-items: baseline; gap: 12px; min-width: 0; }
+.found-root { flex: 1; min-width: 0; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.found { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+.found li { display: grid; grid-template-columns: 64px minmax(0, 1fr); align-items: baseline; gap: 10px; padding: 9px 12px; font-size: 13px; border-top: 1px solid var(--divider); }
+.found li.found-none { display: block; }
+.found li:first-child { border-top: 0; }
+.found li code { font-size: 12px; }
+.found-kind { font-weight: 600; color: var(--text); }
+.found-none { color: var(--warn); }
+.found-toml { max-height: 260px; overflow: auto; }
+.modal.wide { width: min(720px, 100%); }
+.toast.ok { background: var(--surface); color: var(--text); border-color: var(--border); box-shadow: 0 12px 40px var(--shadow); cursor: pointer; max-width: calc(100vw - 32px); }
+.scrim { overflow-y: auto; }
+.modal { margin-bottom: 16px; }

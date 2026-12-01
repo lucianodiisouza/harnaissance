@@ -105,6 +105,8 @@ It also renders a compact markdown map from that index to `.harn/index.md`, one 
 
 The web app is where you organize and run the work. `harn serve` manages several projects (git repositories); each has its own kanban board, and an "All projects" board shows every card together.
 
+**Adding a project** takes the repository's path and looks inside before anything is written: the stacks it can check (Rust, Node, Python and Go, at the root or one folder down, with the package manager from the lockfile), the rules files agents will read (`AGENTS.md`, `CLAUDE.md`, `INDEX.md`), and the number of files. Without a `harn.toml` it proposes one with those checks, which you edit before adding; a repository's own `harn.toml` is kept as it is. Adding writes it and builds the repository map (`.harn/index.md`), so the first card doesn't wait for it. No model is called.
+
 | Column | What happens |
 |---|---|
 | Backlog | Drafts. Edit, reorder, nothing runs. |

@@ -30,6 +30,12 @@ export function App() {
   const route = parse(useHash());
   const projects = usePoll<Project[]>("/api/projects", 3000);
   const [dialog, setDialog] = useState<"project" | "settings" | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  useEffect(() => {
+    if (!notice) return;
+    const t = setTimeout(() => setNotice(null), 6000);
+    return () => clearTimeout(t);
+  }, [notice]);
   const list = projects.data ?? [];
   const current = list.find((p) => p.id === route.project);
   const base = `#/p/${encodeURIComponent(route.project)}`;
@@ -120,8 +126,17 @@ export function App() {
             setDialog(null);
             projects.reload();
             go(`#/p/${encodeURIComponent(p.id)}`);
+            const done = [p.wroteToml && "wrote harn.toml", p.indexed && `mapped ${p.indexed.files.toLocaleString()} files`]
+              .filter(Boolean)
+              .join(" and ");
+            setNotice(`Added ${p.name}${done ? `: ${done}` : ""}. Create a card, or ask in Chat.`);
           }}
         />
+      )}
+      {notice && (
+        <div className="toast ok" role="status" onClick={() => setNotice(null)}>
+          {notice}
+        </div>
       )}
       {dialog === "settings" && <SettingsDialog onClose={() => setDialog(null)} />}
     </div>
