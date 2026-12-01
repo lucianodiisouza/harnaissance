@@ -130,3 +130,30 @@ fn agent_error_stops_without_retrying() {
     assert!(stdout.contains("error:    Not logged in"));
     assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
 }
+
+#[test]
+fn agent_does_not_inherit_parent_claude_code_session() {
+    let d = setup(&format!(
+        "#!/bin/sh\nenv | grep -E '^(CLAUDE|ANTHROPIC)' | sort > \"$FAKE_LOG\"\n\
+         echo fixed > done.txt\necho '{RESULT}'\n"
+    ));
+    let repo = d.path().join("repo");
+    let log = d.path().join("agent.env");
+    let out = Command::new(env!("CARGO_BIN_EXE_harn"))
+        .args(["run", "fix it"])
+        .current_dir(&repo)
+        .env("FAKE_LOG", &log)
+        .env("CLAUDECODE", "1")
+        .env("CLAUDE_CODE_SIMPLE", "1")
+        .env("ANTHROPIC_BASE_URL", "http://proxy.test")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let seen = std::fs::read_to_string(&log).unwrap();
+    assert!(!seen.contains("CLAUDE"), "{seen}");
+    assert!(seen.contains("ANTHROPIC_BASE_URL=http://proxy.test"));
+}

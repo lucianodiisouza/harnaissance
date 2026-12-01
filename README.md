@@ -55,9 +55,12 @@ command = "claude"
 permission_mode = "acceptEdits"
 allowed_tools = ["Bash(cargo *)", "Bash(git status *)", "Bash(git diff *)"]
 extra_args = []
+keep_env = []   # see below
 ```
 
 Checks run with `sh -c` inside the worktree and stop at the first failure. Any command works, so non-Rust repos just list their own (`npm test`, `make check`…).
+
+When `harn` itself runs inside a Claude Code session (`CLAUDECODE` is set), it removes `CLAUDECODE` and every `CLAUDE_*` variable from the agent's environment, so `claude` starts the way it does in your terminal instead of inheriting the parent session's ids, messaging socket or bare mode. `ANTHROPIC_*` is left alone. List any `CLAUDE_*` you need to keep in `keep_env`.
 
 ## Run log
 

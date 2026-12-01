@@ -30,6 +30,10 @@ pub struct AgentConfig {
     pub allowed_tools: Vec<String>,
     /// Extra arguments appended as-is.
     pub extra_args: Vec<String>,
+    /// When harn itself runs inside a Claude Code session, the parent's
+    /// `CLAUDECODE` and `CLAUDE*` variables are removed from the agent's
+    /// environment. Names listed here are kept anyway.
+    pub keep_env: Vec<String>,
 }
 
 impl Default for Config {
@@ -58,6 +62,7 @@ impl Default for AgentConfig {
                 "Bash(git diff *)".into(),
             ],
             extra_args: Vec::new(),
+            keep_env: Vec::new(),
         }
     }
 }
