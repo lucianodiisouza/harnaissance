@@ -1,0 +1,219 @@
+//! Autopilot and limits against a fake agent: planned cards queue and merge
+//! on their own, a usage limit pauses the worker and requeues the card, and
+//! the cost cap and the daily budget stop spending.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use harn::serve::App;
+use serde_json::{json, Value};
+use tiny_http::Method;
+
+/// State lives next to the script, so tests can run in parallel.
+/// `limit` (holding a reset time in seconds) makes the next call hit the
+/// usage limit; `broken` makes the implementer write nothing.
+const AGENT: &str = r#"#!/bin/sh
+D=$(dirname "$0")
+emit() { printf '{"type":"result","is_error":%s,"result":"%s","session_id":"s1","num_turns":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5}}\n' "$1" "$2"; }
+if [ -f "$D/limit" ]; then r=$(cat "$D/limit"); rm "$D/limit"; emit true "Claude AI usage limit reached|$r"; exit 0; fi
+case "$*" in
+  *"Plan this request"*)
+    emit false 'PLAN: {\"title\": \"Make done.txt say fixed\", \"body\": \"Write done.txt.\", \"subtasks\": [{\"title\": \"Check done.txt again\"}]}' ;;
+  *"You are the reviewer"*)
+    emit false 'VERDICT: {\"verdict\": \"approve\"}' ;;
+  *)
+    [ -f "$D/broken" ] || echo fixed > done.txt; emit false ok ;;
+esac
+"#;
+
+struct Env {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    repo: PathBuf,
+    app: Arc<App>,
+}
+
+fn setup(toml: &str) -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let agent = root.join("fake-agent");
+    std::fs::write(&agent, AGENT).unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = [\"grep -q fixed done.txt\"]\nfixes = []\n{toml}\n[agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    git(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+         && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    let app = App::new(root.join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "p" }),
+    );
+    Env {
+        _dir: dir,
+        root,
+        repo,
+        app,
+    }
+}
+
+fn git(dir: &Path, cmd: &str) -> String {
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{cmd}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn call(app: &App, method: Method, url: &str, body: Value) -> Value {
+    let (code, v) = app.handle(&method, url, &body.to_string());
+    assert_eq!(code, 200, "{method} {url}: {v}");
+    v
+}
+
+/// Runs the worker until `done` holds for `url`.
+fn drive(app: &Arc<App>, url: &str, done: impl Fn(&Value) -> bool) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        app.tick().unwrap();
+        let v = call(app, Method::Get, url, json!(null));
+        if done(&v) {
+            return v;
+        }
+        assert!(Instant::now() < deadline, "timed out: {v}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn idle(app: &Arc<App>) {
+    drive(app, "/api/status", |s| s["running"] == 0);
+}
+
+fn new_card(app: &App, column: &str) -> String {
+    let t = call(
+        app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "p", "title": "the file thing", "column": column }),
+    );
+    t["id"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn autopilot_plans_queues_runs_and_merges() {
+    let e = setup("[review]\nenabled = true\n[autopilot]\nqueue = true\nland = \"merge\"");
+    let id = new_card(&e.app, "backlog");
+    let url = format!("/api/tasks/{id}");
+    call(&e.app, Method::Post, &format!("{url}/plan"), json!(null));
+
+    let t = drive(&e.app, &url, |t| t["column"] == "done");
+    assert_eq!(t["title"], "Make done.txt say fixed");
+    assert_eq!(git(&e.repo, "cat done.txt"), "fixed");
+    let chat = call(&e.app, Method::Get, &format!("{url}/chat"), json!(null));
+    let texts: Vec<&str> = chat
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["text"].as_str().unwrap())
+        .collect();
+    assert!(
+        texts.iter().any(|t| t.starts_with("Autopilot queued it")),
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.starts_with("Autopilot merged it")),
+        "{texts:?}"
+    );
+
+    // The split-off card went to Ready too, and lands the same way.
+    let all = call(&e.app, Method::Get, "/api/tasks?project=p", json!(null));
+    let sub = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] != id.as_str())
+        .unwrap();
+    let sub_url = format!("/api/tasks/{}", sub["id"].as_str().unwrap());
+    drive(&e.app, &sub_url, |t| t["column"] == "done");
+}
+
+#[test]
+fn usage_limit_pauses_the_worker_and_requeues_the_card() {
+    let e = setup("");
+    let reset = 4_102_444_800u64; // 2100-01-01, seconds
+    std::fs::write(e.root.join("limit"), reset.to_string()).unwrap();
+    let id = new_card(&e.app, "ready");
+    let url = format!("/api/tasks/{id}");
+    assert_eq!(e.app.tick().unwrap(), 1);
+    idle(&e.app);
+
+    let t = call(&e.app, Method::Get, &url, json!(null));
+    assert_eq!(t["column"], "ready", "{t}");
+    assert!(t["branch"].is_null(), "a fresh start next time: {t}");
+    let s = call(&e.app, Method::Get, "/api/status", json!(null));
+    assert_eq!(s["hold"]["kind"], "usage_limit", "{s}");
+    assert_eq!(s["hold"]["until"], reset * 1000 + 60_000);
+    assert_eq!(e.app.tick().unwrap(), 0, "paused");
+
+    call(&e.app, Method::Post, "/api/status/resume", json!(null));
+    let t = drive(&e.app, &url, |t| t["column"] == "review");
+    assert_eq!(t["attempts"], 2);
+}
+
+#[test]
+fn cost_cap_stops_a_card_and_the_daily_budget_stops_the_worker() {
+    let e = setup("max_attempts = 5\nmax_cost_usd = 0.015");
+    std::fs::write(e.root.join("broken"), "").unwrap();
+    call(
+        &e.app,
+        Method::Put,
+        "/api/settings",
+        json!({ "maxParallel": 2, "dailyBudgetUsd": 0.015 }),
+    );
+    let id = new_card(&e.app, "ready");
+    let url = format!("/api/tasks/{id}");
+    let t = drive(&e.app, &url, |t| t["column"] == "failed");
+    assert_eq!(t["attempts"], 2, "{t}");
+    assert!(
+        t["error"].as_str().unwrap().contains("cost cap reached"),
+        "{t}"
+    );
+
+    let s = call(&e.app, Method::Get, "/api/status", json!(null));
+    assert_eq!(s["hold"]["kind"], "budget", "{s}");
+    assert!((s["spent24h"].as_f64().unwrap() - 0.02).abs() < 1e-9);
+    call(&e.app, Method::Patch, &url, json!({ "column": "ready" }));
+    assert_eq!(e.app.tick().unwrap(), 0, "over the daily budget");
+
+    // Without the daily budget, the card's own cap still stops it before it runs.
+    call(
+        &e.app,
+        Method::Put,
+        "/api/settings",
+        json!({ "maxParallel": 2, "dailyBudgetUsd": 0 }),
+    );
+    let t = drive(&e.app, &url, |t| t["column"] == "failed");
+    assert!(t["error"].as_str().unwrap().contains("already cost"), "{t}");
+}

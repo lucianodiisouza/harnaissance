@@ -114,7 +114,7 @@ impl Sessions {
                 }
             }
         }
-        out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        out.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
         Ok(out)
     }
 
@@ -214,7 +214,7 @@ pub fn board_snapshot(tasks: &[Task], live: &dyn Fn(&Task) -> Option<String>) ->
     for col in order {
         let mut cards: Vec<&Task> = tasks.iter().filter(|t| t.column == col).collect();
         if col == Column::Done {
-            cards.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            cards.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
             cards.truncate(10);
         }
         out.push_str(&format!("\n## {} ({})\n", col_name(col), cards.len()));

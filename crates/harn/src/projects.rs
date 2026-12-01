@@ -21,13 +21,31 @@ pub struct Project {
 pub struct Settings {
     /// Agents running at the same time, across all projects.
     pub max_parallel: u32,
+    /// The worker starts no new card once agents spent this much (USD) in
+    /// the last 24 hours, across all projects. 0 means no limit.
+    pub daily_budget_usd: f64,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { max_parallel: 2 }
+        Self {
+            max_parallel: 2,
+            daily_budget_usd: 0.0,
+        }
     }
 }
+
+/// One charge in `~/.harn/spend.jsonl`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Spend {
+    pub ts: u64,
+    pub project: String,
+    /// `run`, `plan` or `chat`.
+    pub what: String,
+    pub usd: f64,
+}
+
+const DAY_MS: u64 = 24 * 3600 * 1000;
 
 pub fn home() -> PathBuf {
     if let Some(h) = std::env::var_os("HARN_HOME") {
@@ -115,7 +133,46 @@ impl Registry {
         if s.max_parallel == 0 || s.max_parallel > 16 {
             bail!("maxParallel must be between 1 and 16");
         }
+        if s.daily_budget_usd.is_nan() || s.daily_budget_usd < 0.0 {
+            bail!("dailyBudgetUsd cannot be negative");
+        }
         write_json(&self.home.join("settings.json"), s)
+    }
+
+    /// Records what an agent call cost.
+    pub fn spend(&self, project: &str, what: &str, usd: f64) -> Result<()> {
+        use std::io::Write;
+        if usd <= 0.0 {
+            return Ok(());
+        }
+        std::fs::create_dir_all(&self.home)?;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.home.join("spend.jsonl"))?;
+        let s = Spend {
+            ts: crate::runlog::now_ms() as u64,
+            project: project.into(),
+            what: what.into(),
+            usd,
+        };
+        writeln!(f, "{}", serde_json::to_string(&s)?)?;
+        Ok(())
+    }
+
+    /// What agents cost in the 24 hours before `now` (epoch ms).
+    pub fn spent_since_day_before(&self, now: u64) -> Result<f64> {
+        let text = match std::fs::read_to_string(self.home.join("spend.jsonl")) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0.0),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Spend>(l).ok())
+            .filter(|s| s.ts + DAY_MS > now)
+            .map(|s| s.usd)
+            .sum())
     }
 }
 
@@ -162,8 +219,33 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let reg = Registry::new(home.path().to_path_buf());
         assert_eq!(reg.settings().unwrap().max_parallel, 2);
-        reg.save_settings(&Settings { max_parallel: 4 }).unwrap();
+        let s = |n| Settings {
+            max_parallel: n,
+            ..Settings::default()
+        };
+        reg.save_settings(&s(4)).unwrap();
         assert_eq!(reg.settings().unwrap().max_parallel, 4);
-        assert!(reg.save_settings(&Settings { max_parallel: 0 }).is_err());
+        assert!(reg.save_settings(&s(0)).is_err());
+        assert!(reg
+            .save_settings(&Settings {
+                daily_budget_usd: -1.0,
+                ..s(2)
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn sums_the_last_day_of_spend() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Registry::new(home.path().to_path_buf());
+        reg.spend("a", "run", 1.5).unwrap();
+        reg.spend("b", "chat", 0.25).unwrap();
+        reg.spend("b", "chat", 0.0).unwrap();
+        let now = crate::runlog::now_ms() as u64;
+        assert!((reg.spent_since_day_before(now).unwrap() - 1.75).abs() < 1e-9);
+        assert_eq!(
+            reg.spent_since_day_before(now + DAY_MS + 1000).unwrap(),
+            0.0
+        );
     }
 }

@@ -45,6 +45,15 @@ pub struct Summary {
     pub error: Option<String>,
     /// The reviewer's last verdict, when `[review]` is enabled.
     pub review: Option<ReviewOutcome>,
+    /// The agent hit the provider's usage or rate limit: when it resets
+    /// (epoch ms), or 0 when the message did not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_limit: Option<u64>,
+}
+
+/// The cost cap for this run is spent (`max_cost_usd`, 0 meaning none).
+fn over_budget(cfg: &Config, spent: f64) -> bool {
+    cfg.max_cost_usd > 0.0 && spent >= cfg.max_cost_usd
 }
 
 pub fn system_prompt(branch: &str, cfg: &Config, ctx: &str) -> String {
@@ -191,6 +200,7 @@ pub fn run_observed(
         log: log.path.clone(),
         error: None,
         review: None,
+        usage_limit: None,
     };
     let role_name = cfg
         .role
@@ -202,6 +212,14 @@ pub fn run_observed(
     let mut review_rounds = 0;
 
     for attempt in 1..=cfg.max_attempts {
+        if attempt > 1 && over_budget(cfg, summary.cost_usd) {
+            summary.status = Status::Failed;
+            summary.error = Some(format!(
+                "cost cap reached: ${:.2} of ${:.2} (max_cost_usd)",
+                summary.cost_usd, cfg.max_cost_usd
+            ));
+            break;
+        }
         summary.attempts = attempt;
         eprintln!(
             "harn: attempt {attempt}/{}: running {}",
@@ -231,6 +249,7 @@ pub fn run_observed(
         if res.is_error {
             summary.status = Status::AgentError;
             summary.error = Some(res.result.clone());
+            summary.usage_limit = agent::usage_limit(&res.result).map(|r| r.unwrap_or(0));
             log.event(
                 "attempt",
                 &json!({ "n": attempt, "agent": res, "checks": [] }),
@@ -260,6 +279,13 @@ pub fn run_observed(
             summary.status = Status::Passed;
             let Some(rcfg) = &review_cfg else { break };
             if review_rounds >= cfg.review.max_rounds {
+                break;
+            }
+            if over_budget(cfg, summary.cost_usd) {
+                summary.error = Some(format!(
+                    "not reviewed: cost cap reached (${:.2} of ${:.2})",
+                    summary.cost_usd, cfg.max_cost_usd
+                ));
                 break;
             }
             review_rounds += 1;
@@ -537,6 +563,7 @@ mod tests {
             log: PathBuf::from("/log.jsonl"),
             error: None,
             review: None,
+            usage_limit: None,
         };
         assert!(render(&s).contains("tools:    Bash 2, Edit 1 (1 failed)\n"));
         assert!(!render(&Summary {

@@ -30,9 +30,31 @@ pub struct App {
     running: Mutex<HashSet<String>>,
     /// The latest feed line of each project chat session that is answering.
     live: Mutex<HashMap<String, String>>,
+    /// Set when an agent hit the provider's usage limit: no card starts
+    /// until then.
+    pause: Mutex<Pause>,
     /// A handle to the `Arc` this app lives in, for background work started
     /// from a request.
     this: std::sync::OnceLock<std::sync::Weak<App>>,
+}
+
+#[derive(Debug, Default)]
+struct Pause {
+    /// Epoch ms; 0 when not paused.
+    until: u64,
+    reason: String,
+    /// Limits hit in a row, for the backoff when the reset time is unknown.
+    strikes: u32,
+}
+
+/// Why the worker is holding new cards back, if it is.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Hold {
+    pub kind: &'static str,
+    pub reason: String,
+    /// Epoch ms when it lifts on its own, if known.
+    pub until: Option<u64>,
 }
 
 /// An HTTP error: status code and message.
@@ -63,6 +85,7 @@ impl App {
             lock: Mutex::new(()),
             running: Mutex::new(HashSet::new()),
             live: Mutex::new(HashMap::new()),
+            pause: Mutex::new(Pause::default()),
             this: std::sync::OnceLock::new(),
         });
         let _ = app.this.set(Arc::downgrade(&app));
@@ -81,9 +104,28 @@ impl App {
                     board.save(&mut t)?;
                 }
                 if t.column == Column::Running {
-                    t.column = Column::Failed;
-                    t.error = Some("interrupted: the server stopped while this task ran".into());
-                    board.save(&mut t)?;
+                    let auto = Config::load(&p.path)
+                        .map(|c| c.autopilot.queue || c.autopilot.land == config::Land::Merge)
+                        .unwrap_or(false);
+                    if auto && t.feedback.is_none() {
+                        // On autopilot nobody may be around to press Retry.
+                        clear_branch(&p, &mut t)?;
+                        t.column = Column::Ready;
+                        board.save(&mut t)?;
+                        board.post(
+                            &t.id,
+                            &ChatEntry::new(
+                                "harn",
+                                "status",
+                                "The server stopped while this ran. Back in Ready to start over.",
+                            ),
+                        )?;
+                    } else {
+                        t.column = Column::Failed;
+                        t.error =
+                            Some("interrupted: the server stopped while this task ran".into());
+                        board.save(&mut t)?;
+                    }
                 }
             }
             let sessions = Sessions::open(&p.path);
@@ -128,7 +170,40 @@ impl App {
     }
 
     /// Starts Ready tasks while there are free slots. Returns how many started.
+    /// What keeps the worker from starting cards right now, if anything.
+    pub fn hold(&self) -> Result<Option<Hold>> {
+        let now = crate::runlog::now_ms() as u64;
+        {
+            let p = self.pause.lock().unwrap();
+            if p.until > now {
+                return Ok(Some(Hold {
+                    kind: "usage_limit",
+                    reason: p.reason.clone(),
+                    until: Some(p.until),
+                }));
+            }
+        }
+        let settings = self.reg.settings()?;
+        if settings.daily_budget_usd > 0.0 {
+            let spent = self.reg.spent_since_day_before(now)?;
+            if spent >= settings.daily_budget_usd {
+                return Ok(Some(Hold {
+                    kind: "budget",
+                    reason: format!(
+                        "${spent:.2} spent in the last 24 hours, budget ${:.2}",
+                        settings.daily_budget_usd
+                    ),
+                    until: None,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn tick(self: &Arc<Self>) -> Result<usize> {
+        if self.hold()?.is_some() {
+            return Ok(0);
+        }
         let max = self.reg.settings()?.max_parallel as usize;
         let free = max.saturating_sub(self.running.lock().unwrap().len());
         if free == 0 {
@@ -187,10 +262,29 @@ impl App {
             ),
             _ => task.prompt(),
         };
-        let outcome = Config::load(&p.path)
-            .and_then(|cfg| match &task.agent {
-                Some(a) => cfg.for_agent(a),
-                None => Ok(cfg),
+        let cfg = Config::load(&p.path).and_then(|cfg| match &task.agent {
+            Some(a) => cfg.for_agent(a),
+            None => Ok(cfg),
+        });
+        let autopilot = cfg
+            .as_ref()
+            .map(|c| c.autopilot.clone())
+            .unwrap_or_default();
+        let outcome = cfg
+            .and_then(|mut cfg| {
+                // The cap is per card: what earlier runs spent counts.
+                if cfg.max_cost_usd > 0.0 {
+                    let left = cfg.max_cost_usd - task.cost_usd;
+                    if left <= 0.0 {
+                        anyhow::bail!(
+                            "cost cap reached: this card already cost ${:.2} of ${:.2} (max_cost_usd)",
+                            task.cost_usd,
+                            cfg.max_cost_usd
+                        );
+                    }
+                    cfg.max_cost_usd = left;
+                }
+                Ok(cfg)
             })
             .and_then(|cfg| {
                 run::run_observed(&p.path, &prompt, &cfg, None, existing.as_ref(), &mut |s| {
@@ -206,6 +300,46 @@ impl App {
             });
         let author = task.agent.clone().unwrap_or_else(|| "agent".into());
         let board = Board::open(&p.path);
+        if let Ok(s) = &outcome {
+            let _ = self.reg.spend(&p.id, "run", s.cost_usd);
+        }
+        // The provider's usage limit is not the card's fault: back to the
+        // queue, and the worker waits for the reset.
+        if let Ok(s) = &outcome {
+            if let Some(reset) = s.usage_limit {
+                let log = s.log.file_name().map(|n| n.to_string_lossy().into_owned());
+                post_run(&board, &task.id, &author, &s.log, log.as_deref());
+                let until = self.pause_for(reset, s.error.clone().unwrap_or_default());
+                let _ = board.post(
+                    &task.id,
+                    &ChatEntry::new(
+                        "harn",
+                        "status",
+                        "Hit the usage limit. Back in Ready; harn starts it again after the reset.",
+                    )
+                    .with_meta(json!({ "resumeAt": until })),
+                );
+                let (cost, usage, attempts) = (s.cost_usd, s.usage.total(), s.attempts);
+                let feedback = task.feedback.clone();
+                let _ = self.update(p, &task.id, |t| {
+                    t.tokens += usage;
+                    t.cost_usd += cost;
+                    t.attempts += attempts;
+                    if feedback.is_some() {
+                        // A change request keeps its branch and is asked again.
+                        t.feedback = feedback;
+                    } else {
+                        let _ = clear_branch(p, t);
+                    }
+                    t.column = Column::Ready;
+                });
+                self.running.lock().unwrap().remove(&task.id);
+                return;
+            }
+            self.pause.lock().unwrap().strikes = 0;
+        }
+        let approved = matches!(&outcome, Ok(s) if s.status == Status::Passed
+            && s.review.as_ref().is_some_and(|r| r.verdict == run::Verdict::Approve));
         match &outcome {
             Ok(s) => {
                 let log = s.log.file_name().map(|n| n.to_string_lossy().into_owned());
@@ -252,7 +386,48 @@ impl App {
                 t.error = Some(format!("{e:#}"));
             }
         });
+        if approved && autopilot.land == config::Land::Merge {
+            match self.merge_task(&task.id) {
+                Ok(_) => {
+                    let _ = board.post(
+                        &task.id,
+                        &ChatEntry::new(
+                            "harn",
+                            "status",
+                            "Autopilot merged it: checks passed and the reviewer approved.",
+                        ),
+                    );
+                }
+                Err(Fail(_, msg)) => {
+                    let _ = board.post(
+                        &task.id,
+                        &ChatEntry::new(
+                            "harn",
+                            "error",
+                            format!("Autopilot could not merge it, so it waits in Review: {msg}"),
+                        ),
+                    );
+                }
+            }
+        }
         self.running.lock().unwrap().remove(&task.id);
+    }
+
+    /// Holds the worker back until `reset` (epoch ms), or for a backoff of
+    /// 15, 30, then 60 minutes when the reset time is unknown. Returns when.
+    fn pause_for(&self, reset: u64, reason: String) -> u64 {
+        let now = crate::runlog::now_ms() as u64;
+        let mut p = self.pause.lock().unwrap();
+        p.strikes += 1;
+        let backoff = 15 * 60_000 * (1u64 << (p.strikes - 1).min(2));
+        let until = if reset > now {
+            reset + 60_000
+        } else {
+            now + backoff
+        };
+        p.until = p.until.max(until);
+        p.reason = reason;
+        p.until
     }
 
     /// Runs the planner on a backlog card in the background.
@@ -285,6 +460,9 @@ impl App {
             let pcfg = cfg.for_agent("planner")?;
             planner::plan(&p.path, &request, &pcfg, &profiles, &mut |_| {}).map(|o| (o, cfg))
         });
+        if let Ok((o, _)) = &outcome {
+            let _ = self.reg.spend(&p.id, "plan", o.agent.total_cost_usd);
+        }
         let _g = self.lock.lock().unwrap();
         let Ok(Some(mut t)) = board.get(&task.id) else {
             return;
@@ -301,11 +479,21 @@ impl App {
                 t.runs
                     .extend(o.log.file_name().map(|n| n.to_string_lossy().into_owned()));
                 t.error = None;
+                let queue = cfg.autopilot.queue;
+                let col = if queue {
+                    Column::Ready
+                } else {
+                    Column::Backlog
+                };
+                if queue {
+                    t.column = Column::Ready;
+                    t.order = board.next_order(Column::Ready).unwrap_or(t.order);
+                }
                 let mut order = t.order;
                 let mut subs = Vec::new();
                 for sub in &o.plan.subtasks {
                     order += 0.001;
-                    let mut st = Task::new(&p.id, &sub.title, &sub.body, Column::Backlog, order);
+                    let mut st = Task::new(&p.id, &sub.title, &sub.body, col, order);
                     st.agent = valid(&sub.agent);
                     st.parent = Some(t.id.clone());
                     if board.save(&mut st).is_ok() {
@@ -326,6 +514,16 @@ impl App {
                     &ChatEntry::new("planner", "spec", t.prompt())
                         .with_meta(json!({ "run": log, "agent": t.agent, "subtasks": subs })),
                 );
+                if queue {
+                    let _ = board.post(
+                        &t.id,
+                        &ChatEntry::new(
+                            "harn",
+                            "status",
+                            "Autopilot queued it, with any split-off cards after it.",
+                        ),
+                    );
+                }
             }
             Err(e) => {
                 t.error = Some(format!("planner: {e:#}"));
@@ -382,6 +580,7 @@ impl App {
             Ok(res) => {
                 tokens = res.usage.total();
                 cost = res.total_cost_usd;
+                let _ = self.reg.spend(&p.id, "chat", cost);
                 claude = res.session_id.clone().or(claude);
                 let (reply, actions) = assistant::split_reply(&res.result);
                 if res.is_error {
@@ -597,6 +796,23 @@ impl App {
                 Ok(json!(runs::evals(&self.project(id)?.path)?))
             }
             (Get, ["api", "settings"]) => Ok(json!(self.reg.settings()?)),
+            (Get, ["api", "status"]) => {
+                let now = crate::runlog::now_ms() as u64;
+                let settings = self.reg.settings()?;
+                Ok(json!({
+                    "hold": self.hold()?,
+                    "spent24h": self.reg.spent_since_day_before(now)?,
+                    "dailyBudgetUsd": settings.daily_budget_usd,
+                    "running": self.running.lock().unwrap().len(),
+                    "maxParallel": settings.max_parallel,
+                }))
+            }
+            (Post, ["api", "status", "resume"]) => {
+                let mut p = self.pause.lock().unwrap();
+                p.until = 0;
+                p.strikes = 0;
+                Ok(json!({ "ok": true }))
+            }
             (Put, ["api", "settings"]) => {
                 let s: Settings = parse(body)?;
                 self.reg
