@@ -278,6 +278,120 @@ impl Config {
     }
 }
 
+/// The settings the board edits as a form instead of raw toml.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Knobs {
+    pub queue: bool,
+    pub land: Land,
+    pub review: bool,
+    pub max_cost_usd: f64,
+    pub timeout_minutes: u64,
+    pub idle_minutes: u64,
+}
+
+impl Config {
+    pub fn knobs(&self) -> Knobs {
+        Knobs {
+            queue: self.autopilot.queue,
+            land: self.autopilot.land,
+            review: self.review.enabled,
+            max_cost_usd: self.max_cost_usd,
+            timeout_minutes: self.agent.timeout_minutes,
+            idle_minutes: self.agent.idle_minutes,
+        }
+    }
+}
+
+/// Writes `k` into the text of a `harn.toml`, keeping everything else,
+/// comments included. A value equal to its default is removed rather than
+/// written, unless the file already had it. The result is validated.
+pub fn set_knobs(text: &str, k: &Knobs) -> Result<String> {
+    use toml_edit::{value, DocumentMut, Item};
+    let mut doc: DocumentMut = text.parse().context("invalid harn.toml")?;
+    let d = Config::default();
+    let num = |n: f64| {
+        if n.fract() == 0.0 && n.abs() < 1e15 {
+            value(n as i64)
+        } else {
+            value(n)
+        }
+    };
+    // Sets `key` in table `table` (None: the root), or removes it when it
+    // equals the default and was not there.
+    fn put(doc: &mut DocumentMut, table: Option<&str>, key: &str, v: Item, is_default: bool) {
+        let t = match table {
+            None => doc.as_table_mut(),
+            Some(name) => {
+                if !doc.contains_key(name) {
+                    if is_default {
+                        return;
+                    }
+                    doc[name] = toml_edit::table();
+                }
+                match doc[name].as_table_mut() {
+                    Some(t) => t,
+                    None => return,
+                }
+            }
+        };
+        if is_default && (table.is_none() || !t.contains_key(key)) {
+            t.remove(key);
+        } else {
+            t[key] = v;
+        }
+    }
+    put(
+        &mut doc,
+        None,
+        "max_cost_usd",
+        num(k.max_cost_usd),
+        k.max_cost_usd == 0.0,
+    );
+    put(
+        &mut doc,
+        Some("autopilot"),
+        "queue",
+        value(k.queue),
+        !k.queue,
+    );
+    let land = match k.land {
+        Land::Review => "review",
+        Land::Merge => "merge",
+    };
+    put(
+        &mut doc,
+        Some("autopilot"),
+        "land",
+        value(land),
+        k.land == Land::Review,
+    );
+    put(
+        &mut doc,
+        Some("review"),
+        "enabled",
+        value(k.review),
+        !k.review,
+    );
+    put(
+        &mut doc,
+        Some("agent"),
+        "timeout_minutes",
+        value(k.timeout_minutes as i64),
+        k.timeout_minutes == d.agent.timeout_minutes,
+    );
+    put(
+        &mut doc,
+        Some("agent"),
+        "idle_minutes",
+        value(k.idle_minutes as i64),
+        k.idle_minutes == d.agent.idle_minutes,
+    );
+    let out = doc.to_string();
+    Config::parse(&out)?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,6 +423,34 @@ mod tests {
     fn rejects_unknown_keys_and_zero_attempts() {
         assert!(Config::parse("chekcs = []").is_err());
         assert!(Config::parse("max_attempts = 0").is_err());
+    }
+
+    #[test]
+    fn writes_knobs_and_keeps_comments() {
+        let text = "# done means\nchecks = [\"make\"]\n\n[agent]\nmodel = \"sonnet\" # cheap\n";
+        let c = Config::parse(text).unwrap();
+        let mut k = c.knobs();
+        assert_eq!(
+            set_knobs(text, &k).unwrap(),
+            text,
+            "defaults change nothing"
+        );
+        k.max_cost_usd = 3.0;
+        k.queue = true;
+        k.review = true;
+        k.land = Land::Merge;
+        k.idle_minutes = 5;
+        let out = set_knobs(text, &k).unwrap();
+        assert!(out.starts_with("# done means\n"));
+        assert!(out.contains("model = \"sonnet\" # cheap"));
+        assert!(out.contains("max_cost_usd = 3\n"));
+        let c = Config::parse(&out).unwrap();
+        assert_eq!(c.knobs(), k);
+        // Back to no cap removes the line; merge without review is refused.
+        k.max_cost_usd = 0.0;
+        assert!(!set_knobs(&out, &k).unwrap().contains("max_cost_usd"));
+        k.review = false;
+        assert!(set_knobs(&out, &k).is_err());
     }
 
     #[test]

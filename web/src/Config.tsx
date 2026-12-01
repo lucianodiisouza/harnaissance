@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, useAgents } from "./api";
-import { ConfirmButton } from "./Dialogs";
+import { Choice, ConfirmButton } from "./Dialogs";
 
 export function ConfigPage({ project, onRemoved }: { project: string; onRemoved: () => void }) {
   const url = `/api/projects/${encodeURIComponent(project)}/config`;
@@ -8,12 +8,13 @@ export function ConfigPage({ project, onRemoved }: { project: string; onRemoved:
   const [saved, setSaved] = useState("");
   const [status, setStatus] = useState<{ ok: boolean; msg: string } | null>(null);
   const agents = useAgents(project);
+  const [version, setVersion] = useState(0);
   useEffect(() => {
     api<{ text: string }>("GET", url).then((r) => {
       setText(r.text);
       setSaved(r.text);
     });
-  }, [url]);
+  }, [url, version]);
   if (text === null) return <p className="muted">Loading…</p>;
   const dirty = text !== saved;
 
@@ -22,6 +23,7 @@ export function ConfigPage({ project, onRemoved }: { project: string; onRemoved:
       await api("PUT", url, { text });
       setSaved(text);
       setStatus({ ok: true, msg: "Saved. The next run uses it." });
+      setVersion((v) => v + 1);
     } catch (e) {
       setStatus({ ok: false, msg: (e as Error).message });
     }
@@ -29,6 +31,7 @@ export function ConfigPage({ project, onRemoved }: { project: string; onRemoved:
 
   return (
     <div className="config">
+      <KnobsForm key={version} project={project} tomlDirty={dirty} onSaved={() => setVersion((v) => v + 1)} />
       <section className="card">
         <h2>
           harn.toml <span className="muted">in the repository root, versioned with the project</span>
@@ -103,5 +106,137 @@ max_rounds = 1`}</pre>
         </div>
       </section>
     </div>
+  );
+}
+
+type Knobs = {
+  queue: boolean;
+  land: "review" | "merge";
+  review: boolean;
+  maxCostUsd: number;
+  timeoutMinutes: number;
+  idleMinutes: number;
+};
+
+/** Autopilot and limits as a form; it writes the same keys into harn.toml. */
+function KnobsForm({ project, tomlDirty, onSaved }: { project: string; tomlDirty: boolean; onSaved: () => void }) {
+  const url = `/api/projects/${encodeURIComponent(project)}/knobs`;
+  const [k, setK] = useState<Knobs | null>(null);
+  const [saved, setSaved] = useState<Knobs | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    api<Knobs>("GET", url).then(
+      (r) => {
+        setK(r);
+        setSaved(r);
+      },
+      (e) => setError(e.message),
+    );
+  }, [url]);
+  if (!k || !saved) return error ? <p className="form-err">{error}</p> : null;
+  const dirty = JSON.stringify(k) !== JSON.stringify(saved);
+  const set = (patch: Partial<Knobs>) => {
+    setError(null);
+    setK({ ...k, ...patch });
+  };
+  const save = async () => {
+    setBusy(true);
+    try {
+      const r = await api<Knobs>("PUT", url, k);
+      setSaved(r);
+      onSaved();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const num = (v: string) => Math.max(0, Math.floor(Number(v) || 0));
+
+  return (
+    <section className="card knobs">
+      <h2>
+        Autopilot and limits <span className="muted">saved into harn.toml</span>
+      </h2>
+      <div className="knob-grid">
+        <Choice
+          label="New cards from the planner"
+          value={k.queue ? "on" : "off"}
+          onChange={(v) => set({ queue: v === "on" })}
+          options={[
+            { value: "off", label: "Stay in Backlog", hint: "You read the spec and queue it." },
+            { value: "on", label: "Go to Ready", hint: "Planned cards, and the ones split off, start on their own." },
+          ]}
+        />
+        <Choice
+          label="When a card passes"
+          value={k.land}
+          onChange={(v) => set({ land: v, review: v === "merge" ? true : k.review })}
+          options={[
+            { value: "review", label: "Wait in Review", hint: "A person merges or sends it back." },
+            {
+              value: "merge",
+              label: "Merge when approved",
+              hint: "Merges into the branch checked out in the repo once the reviewer approves. Needs the reviewer.",
+            },
+          ]}
+        />
+        <Choice
+          label="Reviewer"
+          value={k.review ? "on" : "off"}
+          onChange={(v) => set({ review: v === "on", land: v === "off" ? "review" : k.land })}
+          options={[
+            { value: "on", label: "On", hint: "Reads the diff after the checks pass and approves or sends it back." },
+            { value: "off", label: "Off", hint: "Cards go to Review as soon as the checks pass." },
+          ]}
+        />
+      </div>
+      <div className="knob-row">
+        <label>
+          <span>
+            Cost cap per card <span className="opt">· 0 for none</span>
+          </span>
+          <div className="money">
+            <span>$</span>
+            <input type="number" min={0} step={0.5} value={k.maxCostUsd} onChange={(e) => set({ maxCostUsd: Math.max(0, Number(e.target.value) || 0) })} />
+          </div>
+        </label>
+        <label>
+          <span>
+            Stop a call after <span className="opt">· 0 for never</span>
+          </span>
+          <div className="money unit">
+            <input type="number" min={0} value={k.timeoutMinutes} onChange={(e) => set({ timeoutMinutes: num(e.target.value) })} />
+            <span>min</span>
+          </div>
+        </label>
+        <label>
+          <span>
+            Stuck after silence <span className="opt">· 0 for never</span>
+          </span>
+          <div className="money unit">
+            <input type="number" min={0} value={k.idleMinutes} onChange={(e) => set({ idleMinutes: num(e.target.value) })} />
+            <span>min</span>
+          </div>
+        </label>
+      </div>
+      <p className="muted small">
+        The cap counts every attempt and review of a card, earlier runs included. The budget for all projects together is in
+        Settings.
+      </p>
+      {error && <p className="form-err">{error}</p>}
+      <div className="actions left">
+        <button className="primary" disabled={!dirty || busy || tomlDirty} onClick={save}>
+          Save
+        </button>
+        {dirty && (
+          <button className="ghost" onClick={() => setK(saved)}>
+            Revert
+          </button>
+        )}
+        {tomlDirty && <span className="muted small">Save or revert the harn.toml edits below first.</span>}
+      </div>
+    </section>
   );
 }

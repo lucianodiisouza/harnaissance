@@ -774,6 +774,20 @@ impl App {
                     .map_err(anyhow::Error::from)?;
                 Ok(json!({ "ok": true }))
             }
+            (Get, ["api", "projects", id, "knobs"]) => {
+                let p = self.project(id)?;
+                let cfg = Config::load(&p.path).map_err(|e| bad(format!("{e:#}")))?;
+                Ok(json!(cfg.knobs()))
+            }
+            (Put, ["api", "projects", id, "knobs"]) => {
+                let p = self.project(id)?;
+                let k: config::Knobs = parse(body)?;
+                let path = p.path.join(config::FILE_NAME);
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                let out = config::set_knobs(&text, &k).map_err(|e| bad(format!("{e:#}")))?;
+                std::fs::write(&path, out).map_err(anyhow::Error::from)?;
+                Ok(json!(k))
+            }
             (Get, ["api", "projects", id, "runs"]) => {
                 let p = self.project(id)?;
                 let dir = runs::runs_dir(&p.path);

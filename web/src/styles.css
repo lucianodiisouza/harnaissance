@@ -546,3 +546,14 @@ button.primary:disabled { background: var(--surface-2); color: var(--muted); bor
 .money span { color: var(--muted); font-family: var(--mono); }
 .money input { border: 0; background: transparent; box-shadow: none; padding-left: 6px; font-family: var(--mono); }
 .money input:focus { box-shadow: none; }
+
+/* ---- config form ------------------------------------------------------- */
+.knobs { display: flex; flex-direction: column; gap: 16px; }
+.knobs h2 { margin: 0; }
+.knob-grid { display: flex; flex-direction: column; gap: 16px; }
+.knob-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.knob-row label { display: flex; flex-direction: column; gap: 7px; font-size: 12.5px; font-weight: 500; color: var(--muted); }
+.knobs > p, .knobs .actions { margin: 0; }
+.money.unit { padding-left: 0; padding-right: 12px; }
+.money.unit input { padding-left: 12px; }
+@media (max-width: 760px) { .knob-row { grid-template-columns: 1fr; } }

@@ -172,6 +172,7 @@ dependencies = [
  "tempfile",
  "tiny_http",
  "toml",
+ "toml_edit",
 ]
 
 [[package]]
