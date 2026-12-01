@@ -2,8 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import { api, usePoll } from "./api";
 import { ago, tokens, usd } from "./format";
 import { go } from "./App";
-import { ConfirmButton } from "./Dialogs";
 import { Entry, Working, type ChatEntry } from "./TaskPanel";
+import { BackLink, ChoicePill, Composer as ComposerBox, ConfirmButton, Pulse, Thread as ThreadBox } from "./ui";
+import "./Chat.css";
 
 export type Session = {
   id: string;
@@ -47,7 +48,7 @@ export function Chat({ project, session: arg }: { project: string; session?: str
               <span className="session-meta">
                 {s.busy ? (
                   <>
-                    <i className="pulse" />
+                    <Pulse />
                     answering
                   </>
                 ) : (
@@ -83,9 +84,7 @@ function Start({ project, onStarted }: { project: string; onStarted: (s: Session
   const input = useRef<HTMLTextAreaElement>(null);
   return (
     <div className="chat-start">
-      <a className="back start-back" href={`#/p/${encodeURIComponent(project)}/chat`} aria-label="All conversations">
-        ‹
-      </a>
+      <BackLink className="start-back" href={`#/p/${encodeURIComponent(project)}/chat`} label="All conversations" />
       <div className="chat-hello">
         <h2>Ask harn</h2>
         <p className="muted">
@@ -94,17 +93,15 @@ function Start({ project, onStarted }: { project: string; onStarted: (s: Session
         </p>
         <div className="suggest">
           {SUGGESTIONS.map((q) => (
-            <button
+            <ChoicePill
               key={q}
-              type="button"
-              className="choice-item"
               onClick={() => {
                 setText(q);
                 input.current?.focus();
               }}
             >
               {q.replace(/: $/, "…")}
-            </button>
+            </ChoicePill>
           ))}
         </div>
       </div>
@@ -176,9 +173,7 @@ function Thread({
   return (
     <>
       <header className="thread-head">
-        <a className="back" href={`#/p/${proj}/chat`} aria-label="All conversations">
-          ‹
-        </a>
+        <BackLink href={`#/p/${proj}/chat`} label="All conversations" />
         <div className="thread-title">
           <h2>{s.title}</h2>
           <span className="muted small">
@@ -193,8 +188,7 @@ function Thread({
           />
         )}
       </header>
-      <div
-        className="thread"
+      <ThreadBox
         ref={box}
         onScroll={(ev) => {
           const el = ev.currentTarget;
@@ -225,7 +219,7 @@ function Thread({
         ) : busy ? (
           <Working who="harn" line={(data.live ?? "Reading the board…").replace(/^[→✗│]\s?/, "")} />
         ) : null}
-      </div>
+      </ThreadBox>
       <Composer
         text={text}
         setText={setText}
@@ -278,32 +272,16 @@ function Composer({
     }
   };
   return (
-    <form
-      className="composer"
-      onSubmit={(e) => {
-        e.preventDefault();
-        go();
-      }}
-    >
-      <div className="composer-box">
-        <textarea
-          ref={inputRef}
-          rows={Math.min(6, Math.max(1, text.split("\n").length))}
-          value={text}
-          placeholder={placeholder}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-              e.preventDefault();
-              go();
-            }
-          }}
-        />
-        <button type="submit" className="primary" disabled={busy || disabled || !text.trim()}>
-          {send}
-        </button>
-      </div>
-      <p className="composer-hint">{error ? <span className="form-err">{error}</span> : hint}</p>
-    </form>
+    <ComposerBox
+      inputRef={inputRef}
+      text={text}
+      setText={setText}
+      onSend={go}
+      placeholder={placeholder}
+      hint={hint}
+      error={error}
+      send={send}
+      canSend={!busy && !disabled && !!text.trim()}
+    />
   );
 }

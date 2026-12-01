@@ -1,0 +1,48 @@
+/* The card drawer: head, title and actions, tabs, then the conversation, the details or the diff. */
+.drawer-head { display: flex; align-items: center; gap: var(--sp-10); padding: var(--sp-14) var(--sp-16) var(--sp-12) var(--sp-20); border-bottom: 1px solid var(--divider); }
+.drawer-head .ellip { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.col-pill { gap: 7px; font-size: var(--text-sm); padding: 3px var(--sp-10); }
+.role-chip { font-size: var(--text-2xs); }
+.meta-chip { font-size: var(--text-2xs); padding: 1px var(--sp-8); cursor: default; }
+
+.drawer-top { padding: var(--sp-16) var(--sp-20) 0; display: flex; flex-direction: column; gap: var(--sp-12); border-bottom: 1px solid var(--divider); flex: none; }
+.drawer .title { margin: 0; font-size: var(--text-3xl); }
+.drawer-top .title { line-height: 1.35; }
+.drawer-top .actions { margin: 0; flex-wrap: wrap; }
+.drawer-top .tabs-line { margin: var(--sp-2) -4px -1px; }
+
+.drawer-body { padding: var(--sp-18) var(--sp-20) var(--sp-32); overflow-y: auto; display: flex; flex-direction: column; gap: var(--sp-14); flex: 1; min-height: 0; }
+.drawer-body > p { margin: 0; }
+.drawer section h3 { margin-top: var(--sp-4); }
+.body-text { margin: 0; white-space: pre-wrap; color: var(--text-soft); }
+.facts { display: grid; grid-template-columns: repeat(4, 1fr); gap: var(--sp-8); margin: 0; }
+.facts div { background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-input); padding: 9px var(--sp-12); }
+.facts dt { font-size: var(--text-2xs); color: var(--muted); }
+.facts dd { margin: 0; font: var(--weight-medium) var(--text-xl) var(--mono); }
+.run-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--sp-4); }
+.run-list a { display: flex; justify-content: space-between; align-items: center; gap: var(--sp-12); padding: 7px var(--sp-10); border-radius: var(--radius-sm); background: var(--surface-2); border: 1px solid var(--border); color: var(--muted); }
+.run-list a:hover { color: var(--text); border-color: var(--border-strong); }
+.run-kind { font: var(--weight-medium) var(--text-xs) var(--mono); color: var(--text); min-width: 96px; }
+.run-kind.planner { color: var(--accent-fg); }
+.run-when { flex: 1; font: var(--text-xs) var(--mono); }
+.run-go { font-size: var(--text-sm); }
+
+/* Changes: the diff stat on a metric-style card, then the patch. */
+.diff-stat { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-card); padding: var(--sp-14) var(--sp-18); display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0; margin: 0 0 var(--sp-8); font-size: var(--text-xs); color: var(--muted); white-space: pre-wrap; }
+.diff { font: var(--text-xs)/1.55 var(--mono); background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-button); padding: var(--sp-8) 0; overflow: auto; max-height: 520px; }
+.diff > div { white-space: pre; padding: 0 var(--sp-12); min-width: max-content; }
+.diff .add { color: var(--ok); background: var(--ok-tint); }
+.diff .del { color: var(--bad); background: var(--bad-tint); }
+.diff .hunk { color: var(--info); }
+.diff .meta { color: var(--subtle); }
+
+.live-link { margin: -6px 0 0 var(--sp-2); }
+
+@media (max-width: 760px) {
+  .drawer-head { padding: var(--sp-12) var(--sp-12) var(--sp-10) var(--sp-16); }
+  .drawer-top { padding: var(--sp-14) var(--sp-16) 0; gap: var(--sp-10); }
+  .drawer .title { font-size: var(--text-2xl); }
+  .drawer-top .actions .btn { min-height: 40px; }
+  .drawer-body { padding: var(--sp-16) var(--sp-16) var(--sp-28); }
+  .facts { grid-template-columns: repeat(2, 1fr); }
+}

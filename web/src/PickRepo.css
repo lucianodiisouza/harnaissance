@@ -1,0 +1,12 @@
+/* Add project, step one: pick a repository. */
+.pick { position: relative; display: flex; flex-direction: column; gap: var(--sp-12); }
+.pick-list { height: min(400px, 52vh); }
+.pick-when { flex: none; font: var(--text-2xs) var(--mono); color: var(--faint); }
+.pick-tag { flex: none; }
+.pick-go { flex: none; font-size: var(--text-xs); color: var(--faint); }
+.pick-crumbs { display: flex; align-items: center; gap: var(--sp-10); min-width: 0; }
+.pick-crumbs code { flex: 1; min-width: 0; font-size: var(--text-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pick-drop { position: absolute; inset: -6px; display: flex; align-items: center; justify-content: center; border: 2px dashed var(--accent); border-radius: var(--radius-lg); background: color-mix(in srgb, var(--surface) 88%, transparent); font-weight: var(--weight-semibold); pointer-events: none; }
+.pick .actions { margin-top: 0; }
+.pick-hint { margin-left: var(--sp-4); }
+@media (max-width: 760px) { .pick-hint, .pick-when { display: none; } }

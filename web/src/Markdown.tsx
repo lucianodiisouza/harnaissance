@@ -1,4 +1,5 @@
 import { Fragment, type ReactNode } from "react";
+import "./Markdown.css";
 
 /**
  * The little markdown agents write in chat: paragraphs, bullet and numbered

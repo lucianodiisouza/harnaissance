@@ -1,0 +1,10 @@
+/* Evals: cost per eval run as bars, then each run's cases. */
+.bars { display: flex; align-items: flex-end; gap: var(--sp-14); height: 180px; padding-top: var(--sp-8); }
+.bar-col { flex: 1; max-width: 90px; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: var(--sp-6); }
+.bar-col i { width: 100%; background: var(--fill); border-radius: var(--radius-sm) var(--radius-sm) 4px 4px; min-height: 4px; }
+.bar-col:last-child i { background: var(--accent); }
+.bar-col i.base { background: var(--fill-strong); }
+.bar-col .val { font: var(--text-xs) var(--mono); color: var(--muted); }
+.bar-col .lbl { font: var(--text-2xs) var(--mono); color: var(--muted); }
+.sum { font: var(--weight-regular) var(--text-sm) var(--mono); color: var(--muted); }
+.sum em { font-style: normal; color: var(--text); }

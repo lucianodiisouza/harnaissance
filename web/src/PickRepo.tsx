@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent } from "react";
 import { api } from "./api";
 import { ago } from "./format";
+import { Actions, Button, FieldError, Input, List, ListEmpty, Row, Tag } from "./ui";
+import "./PickRepo.css";
 
 type Repo = { name: string; path: string; modified: number; addedAs: string | null };
 type Listing = { path: string; parent: string | null; isRepo: boolean; dirs: { name: string; path: string; isRepo: boolean }[] };
@@ -60,7 +62,7 @@ export function PickRepo({
   const rows = (pathRow ? 1 : 0) + shown.length;
   useEffect(() => setSel(0), [q]);
   useEffect(() => {
-    listRef.current?.querySelector(".pick-row.sel")?.scrollIntoView({ block: "nearest" });
+    listRef.current?.querySelector(".row.sel")?.scrollIntoView({ block: "nearest" });
   }, [sel]);
 
   const choose = (i: number) => {
@@ -131,40 +133,41 @@ export function PickRepo({
       {browse ? (
         <>
           <div className="pick-crumbs">
-            <button type="button" className="ghost small-btn" disabled={!browse.parent} onClick={() => open(browse.parent!)}>
+            <Button variant="ghost" size="sm" disabled={!browse.parent} onClick={() => open(browse.parent!)}>
               ↑ Up
-            </button>
+            </Button>
             <code title={browse.path}>{tilde(browse.path, home)}</code>
             {browse.isRepo && (
-              <button type="button" className="primary small-btn" disabled={busy} onClick={() => onPick(browse.path)}>
+              <Button variant="primary" size="sm" disabled={busy} onClick={() => onPick(browse.path)}>
                 Use this one
-              </button>
+              </Button>
             )}
           </div>
-          <div className="pick-list" ref={listRef}>
+          <List variant="menu" className="pick-list" ref={listRef}>
             {browse.dirs.map((d) => (
-              <button
-                type="button"
+              <Row
                 key={d.path}
-                className="pick-row"
+                icon={d.isRepo ? "◆" : "▸"}
+                title={d.name}
                 onClick={() => (d.isRepo ? onPick(d.path) : open(d.path))}
                 disabled={busy}
               >
-                <span className="pick-icon" aria-hidden>
-                  {d.isRepo ? "◆" : "▸"}
-                </span>
-                <span className="pick-name">{d.name}</span>
-                {d.isRepo ? <span className="pick-tag">git</span> : <span className="pick-go">Open</span>}
-              </button>
+                {d.isRepo ? (
+                  <Tag size="sm" className="pick-tag">
+                    git
+                  </Tag>
+                ) : (
+                  <span className="pick-go">Open</span>
+                )}
+              </Row>
             ))}
-            {browse.dirs.length === 0 && <p className="pick-empty">No folders here.</p>}
-          </div>
+            {browse.dirs.length === 0 && <ListEmpty>No folders here.</ListEmpty>}
+          </List>
         </>
       ) : (
         <>
-          <input
+          <Input
             autoFocus
-            className="pick-search"
             value={q}
             onChange={(e) => {
               setQ(e.target.value);
@@ -174,76 +177,71 @@ export function PickRepo({
             placeholder="Search your repositories, or paste a path"
             spellCheck={false}
           />
-          <div className="pick-list" ref={listRef} role="listbox">
+          <List variant="menu" className="pick-list" ref={listRef} role="listbox">
             {pathRow && (
-              <button
-                type="button"
-                className={`pick-row ${sel === 0 ? "sel" : ""}`}
+              <Row
+                icon="→"
+                title={
+                  <>
+                    Use <code>{q.trim()}</code>
+                  </>
+                }
+                selected={sel === 0}
                 onMouseEnter={() => setSel(0)}
                 onClick={() => choose(0)}
-              >
-                <span className="pick-icon" aria-hidden>
-                  →
-                </span>
-                <span className="pick-name">
-                  Use <code>{q.trim()}</code>
-                </span>
-              </button>
+              />
             )}
             {shown.map((r, i) => {
               const k = i + (pathRow ? 1 : 0);
               return (
-                <button
-                  type="button"
+                <Row
                   key={r.path}
-                  className={`pick-row ${sel === k ? "sel" : ""}`}
+                  icon="◆"
+                  title={r.name}
+                  sub={tilde(r.path, home)}
+                  selected={sel === k}
                   onMouseEnter={() => setSel(k)}
                   onClick={() => choose(k)}
                   disabled={busy}
                 >
-                  <span className="pick-icon" aria-hidden>
-                    ◆
-                  </span>
-                  <span className="pick-main">
-                    <span className="pick-name">{r.name}</span>
-                    <code className="pick-path">{tilde(r.path, home)}</code>
-                  </span>
                   {r.addedAs ? (
-                    <span className="pick-tag added">Added · open</span>
+                    <Tag tone="neutral" size="sm" sans className="pick-tag">
+                      Added · open
+                    </Tag>
                   ) : (
                     <span className="pick-when">{r.modified ? ago(r.modified) : ""}</span>
                   )}
-                </button>
+                </Row>
               );
             })}
-            {repos === null && <p className="pick-empty">Looking in your code folders…</p>}
+            {repos === null && <ListEmpty>Looking in your code folders…</ListEmpty>}
             {repos !== null && rows === 0 && (
-              <p className="pick-empty">
+              <ListEmpty>
                 {q.trim() ? `No repository matches "${q.trim()}".` : "No repositories in the usual code folders."} Browse
                 folders, or paste a path.
-              </p>
+              </ListEmpty>
             )}
-          </div>
+          </List>
         </>
       )}
       {dragging && <div className="pick-drop">Drop the repository's folder</div>}
-      {(dropNote || browseErr || error) && <p className="form-err">{dropNote || browseErr || error}</p>}
-      <div className="actions">
+      {(dropNote || browseErr || error) && <FieldError>{dropNote || browseErr || error}</FieldError>}
+      <Actions>
         {browse ? (
-          <button type="button" className="ghost" onClick={() => setBrowse(null)}>
+          <Button variant="ghost" onClick={() => setBrowse(null)}>
             Back to the list
-          </button>
+          </Button>
         ) : (
-          <button type="button" className="ghost" onClick={() => open()}>
+          <Button variant="ghost" onClick={() => open()}>
             Browse folders
-          </button>
+          </Button>
         )}
         <span className="muted small pick-hint">{busy ? "Looking inside…" : "Or drop a folder from the Finder"}</span>
         <span className="spacer" />
-        <button type="button" className="ghost" onClick={onCancel}>
+        <Button variant="ghost" onClick={onCancel}>
           Cancel
-        </button>
-      </div>
+        </Button>
+      </Actions>
     </div>
   );
 }

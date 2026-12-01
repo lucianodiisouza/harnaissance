@@ -1,37 +1,8 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState } from "react";
 import { PickRepo } from "./PickRepo";
 import { api, useAgents, type Column, type Project, type Settings } from "./api";
-
-export function Modal({
-  title,
-  onClose,
-  children,
-  wide,
-}: {
-  title: ReactNode;
-  onClose: () => void;
-  children: ReactNode;
-  wide?: boolean;
-}) {
-  useEffect(() => {
-    const on = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    window.addEventListener("keydown", on);
-    return () => window.removeEventListener("keydown", on);
-  }, [onClose]);
-  return (
-    <div className="scrim" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className={`modal ${wide ? "wide" : ""}`} role="dialog" aria-modal="true">
-        <header>
-          <h2>{title}</h2>
-          <button className="icon" onClick={onClose} aria-label="Close">
-            ×
-          </button>
-        </header>
-        {children}
-      </div>
-    </div>
-  );
-}
+import { Actions, Button, Choice, CodeBlock, Field, FieldError, Form, FormSep, Input, List, Modal, MoneyInput, Textarea } from "./ui";
+import "./Dialogs.css";
 
 function useSubmit() {
   const [busy, setBusy] = useState(false);
@@ -74,8 +45,7 @@ export function NewTask({
     });
   return (
     <Modal title="New task" onClose={onClose}>
-      <form
-        className="form"
+      <Form
         onSubmit={(e) => {
           e.preventDefault();
           create("backlog");
@@ -89,40 +59,31 @@ export function NewTask({
             options={projects.map((p) => ({ value: p.id, label: p.name }))}
           />
         )}
-        <label>
-          Title
-          <input
-            autoFocus
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-            placeholder="Add a --json flag to harn eval"
-          />
-        </label>
-        <label>
-          <span>
-            Details <span className="opt">· optional</span>
-          </span>
-          <textarea
+        <Field label="Title">
+          <Input autoFocus value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Add a --json flag to harn eval" />
+        </Field>
+        <Field label="Details" optional="optional">
+          <Textarea
             rows={7}
             value={body}
             onChange={(e) => setBody(e.target.value)}
             placeholder="What done looks like, files to look at, constraints. Paths named here go into the agent's context."
           />
-        </label>
+        </Field>
         <AgentPicker agents={agents} value={agent} onChange={setAgent} />
-        {error && <p className="form-err">{error}</p>}
-        <div className="actions">
-          <button type="button" className="ghost" onClick={onClose}>
+        {error && <FieldError>{error}</FieldError>}
+        <Actions>
+          <Button variant="ghost" onClick={onClose}>
             Cancel
-          </button>
-          <button type="submit" disabled={busy || !title.trim() || !pid}>
+          </Button>
+          <Button type="submit" disabled={busy || !title.trim() || !pid}>
             Add to backlog
-          </button>
-          <button type="button" className="primary" disabled={busy || !title.trim() || !pid} onClick={() => create("ready")}>
+          </Button>
+          <Button variant="primary" disabled={busy || !title.trim() || !pid} onClick={() => create("ready")}>
             Add and queue
-          </button>
-        </div>
-      </form>
+          </Button>
+        </Actions>
+      </Form>
     </Modal>
   );
 }
@@ -186,8 +147,7 @@ export function AddProject({ onClose, onAdded }: { onClose: () => void; onAdded:
   const taken = found.registeredAs;
   return (
     <Modal title="Add project" onClose={onClose} wide>
-      <form
-        className="form"
+      <Form
         onSubmit={(e) => {
           e.preventDefault();
           run(async () =>
@@ -205,7 +165,7 @@ export function AddProject({ onClose, onAdded }: { onClose: () => void; onAdded:
           <code className="found-root" title={found.root}>{shortPath(found.root)}</code>
           <span className="muted small num">{count(found.files, "file")}</span>
         </div>
-        <ul className="found">
+        <List variant="divided" className="found">
           {found.stacks.map((s) => (
             <li key={s.name + s.dir}>
               <span className="found-kind">{s.name}</span>
@@ -235,49 +195,40 @@ export function AddProject({ onClose, onAdded }: { onClose: () => void; onAdded:
               </span>
             )}
           </li>
-        </ul>
-        <label>
-          <span>
-            Name <span className="opt">· optional</span>
-          </span>
-          <input value={name} onChange={(e) => setName(e.target.value)} placeholder={found.name} />
-        </label>
+        </List>
+        <Field label="Name" optional="optional">
+          <Input value={name} onChange={(e) => setName(e.target.value)} placeholder={found.name} />
+        </Field>
         {found.hasToml ? (
-          <div className="field">
-            <span className="field-label">
-              harn.toml <span className="opt">· the repository's own, kept as it is</span>
-            </span>
-            <pre className="snippet found-toml">{found.toml}</pre>
-          </div>
+          <Field as="div" label="harn.toml" optional="the repository's own, kept as it is">
+            <CodeBlock className="found-toml">{found.toml}</CodeBlock>
+          </Field>
         ) : (
-          <label>
-            <span>
-              harn.toml <span className="opt">· written to the repository root; commit it when you like</span>
-            </span>
-            <textarea
-              className="code-input"
+          <Field label="harn.toml" optional="written to the repository root; commit it when you like">
+            <Textarea
+              code
               spellCheck={false}
               rows={Math.min(16, toml.split("\n").length + 1)}
               value={toml}
               onChange={(e) => setToml(e.target.value)}
             />
-          </label>
+          </Field>
         )}
         <p className="muted small">
           Adding it also builds the map of the repository agents read (<code>.harn/index.md</code>, excluded from git). No
           model is called.
         </p>
-        {taken && <p className="form-err">Already added as {taken}.</p>}
-        {error && <p className="form-err">{error}</p>}
-        <div className="actions">
-          <button type="button" className="ghost" onClick={() => setFound(null)} disabled={busy}>
+        {taken && <FieldError>Already added as {taken}.</FieldError>}
+        {error && <FieldError>{error}</FieldError>}
+        <Actions>
+          <Button variant="ghost" onClick={() => setFound(null)} disabled={busy}>
             Back
-          </button>
-          <button type="submit" className="primary" disabled={busy || !!taken}>
+          </Button>
+          <Button type="submit" variant="primary" disabled={busy || !!taken}>
             {busy ? `Indexing ${count(found.files, "file")}…` : "Add project"}
-          </button>
-        </div>
-      </form>
+          </Button>
+        </Actions>
+      </Form>
     </Modal>
   );
 }
@@ -291,8 +242,7 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
   return (
     <Modal title="Settings" onClose={onClose}>
       {s && (
-        <form
-          className="form"
+        <Form
           onSubmit={(e) => {
             e.preventDefault();
             run(async () => {
@@ -301,85 +251,43 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
             });
           }}
         >
-          <label>
-            Agents at the same time
-            <input
+          <Field label="Agents at the same time">
+            <Input
               type="number"
               min={1}
               max={16}
               value={s.maxParallel}
               onChange={(e) => setS({ ...s, maxParallel: Number(e.target.value) })}
             />
-          </label>
+          </Field>
           <p className="muted small">Across all projects. Each agent works in its own worktree and spends its own tokens.</p>
-          <label>
-            <span>
-              Budget for 24 hours <span className="opt">· USD, 0 for none</span>
-            </span>
-            <div className="money">
-              <span>$</span>
-              <input
-                type="number"
-                min={0}
-                step={1}
-                value={s.dailyBudgetUsd}
-                onChange={(e) => setS({ ...s, dailyBudgetUsd: Math.max(0, Number(e.target.value) || 0) })}
-              />
-            </div>
-          </label>
+          <Field label="Budget for 24 hours" optional="USD, 0 for none">
+            <MoneyInput
+              prefix="$"
+              min={0}
+              step={1}
+              value={s.dailyBudgetUsd}
+              onChange={(e) => setS({ ...s, dailyBudgetUsd: Math.max(0, Number(e.target.value) || 0) })}
+            />
+          </Field>
           <p className="muted small">
             Once agents spent this much in the last 24 hours, no new card starts until older spending rolls off. Running cards
             finish. Each card can also have its own cap: <code>max_cost_usd</code> in harn.toml.
           </p>
-          <div className="form-sep" />
+          <FormSep />
           <ThemeChoice />
-          {error && <p className="form-err">{error}</p>}
-          <div className="actions">
-            <button type="button" className="ghost" onClick={onClose}>
+          {error && <FieldError>{error}</FieldError>}
+          <Actions>
+            <Button variant="ghost" onClick={onClose}>
               Cancel
-            </button>
-            <button type="submit" className="primary" disabled={busy}>
+            </Button>
+            <Button type="submit" variant="primary" disabled={busy}>
               Save
-            </button>
-          </div>
-        </form>
+            </Button>
+          </Actions>
+        </Form>
       )}
     </Modal>
-  );
-}
-
-/** A row of selectable pills; the selected one's hint shows underneath. */
-export function Choice<T extends string>({
-  label,
-  options,
-  value,
-  onChange,
-}: {
-  label: string;
-  options: { value: T; label: string; hint?: string }[];
-  value: T;
-  onChange: (v: T) => void;
-}) {
-  const hint = options.find((o) => o.value === value)?.hint;
-  return (
-    <div className="field">
-      <span className="field-label">{label}</span>
-      <div className="choice" role="radiogroup" aria-label={label}>
-        {options.map((o) => (
-          <button
-            key={o.value}
-            type="button"
-            role="radio"
-            aria-checked={o.value === value}
-            className={`choice-item ${o.value === value ? "on" : ""}`}
-            onClick={() => onChange(o.value)}
-          >
-            {o.label}
-          </button>
-        ))}
-      </div>
-      {hint && <span className="field-hint">{hint}</span>}
-    </div>
   );
 }
 
@@ -405,47 +313,6 @@ export function AgentPicker({
         ...roles.map((a) => ({ value: a.name, label: a.name, hint: a.description || undefined })),
       ]}
     />
-  );
-}
-
-/** A destructive button that asks inline instead of a browser dialog. */
-export function ConfirmButton({
-  label,
-  question,
-  onConfirm,
-  disabled,
-}: {
-  label: string;
-  question: string;
-  onConfirm: () => void;
-  disabled?: boolean;
-}) {
-  const [asking, setAsking] = useState(false);
-  if (!asking) {
-    return (
-      <button type="button" className="ghost danger" disabled={disabled} onClick={() => setAsking(true)}>
-        {label}
-      </button>
-    );
-  }
-  return (
-    <span className="confirm">
-      <span className="confirm-q">{question}</span>
-      <button type="button" className="ghost" onClick={() => setAsking(false)}>
-        Cancel
-      </button>
-      <button
-        type="button"
-        className="danger-solid"
-        disabled={disabled}
-        onClick={() => {
-          setAsking(false);
-          onConfirm();
-        }}
-      >
-        {label}
-      </button>
-    </span>
   );
 }
 

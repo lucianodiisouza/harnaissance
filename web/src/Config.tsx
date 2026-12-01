@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, useAgents } from "./api";
-import { Choice, ConfirmButton } from "./Dialogs";
+import { Actions, Button, Card, Choice, CodeBlock, ConfirmButton, Field, FieldError, MoneyInput, Textarea } from "./ui";
+import "./Config.css";
 
 export function ConfigPage({ project, onRemoved }: { project: string; onRemoved: () => void }) {
   const url = `/api/projects/${encodeURIComponent(project)}/config`;
@@ -32,7 +33,7 @@ export function ConfigPage({ project, onRemoved }: { project: string; onRemoved:
   return (
     <div className="config">
       <KnobsForm key={version} project={project} tomlDirty={dirty} onSaved={() => setVersion((v) => v + 1)} />
-      <section className="card">
+      <Card>
         <h2>
           harn.toml <span className="muted">in the repository root, versioned with the project</span>
         </h2>
@@ -41,8 +42,8 @@ export function ConfigPage({ project, onRemoved }: { project: string; onRemoved:
           <code>max_attempts</code> is how many times the agent gets the errors back. <code>[agent]</code> sets the command,
           model and allowed tools.
         </p>
-        <textarea
-          className="code-input"
+        <Textarea
+          code
           spellCheck={false}
           rows={Math.max(14, text.split("\n").length + 2)}
           value={text}
@@ -52,19 +53,19 @@ export function ConfigPage({ project, onRemoved }: { project: string; onRemoved:
             setStatus(null);
           }}
         />
-        <div className="actions left">
-          <button className="primary" disabled={!dirty} onClick={save}>
+        <Actions start>
+          <Button variant="primary" disabled={!dirty} onClick={save}>
             Save
-          </button>
+          </Button>
           {dirty && (
-            <button className="ghost" onClick={() => setText(saved)}>
+            <Button variant="ghost" onClick={() => setText(saved)}>
               Revert
-            </button>
+            </Button>
           )}
-          {status && <span className={status.ok ? "ok small" : "form-err"}>{status.msg}</span>}
-        </div>
-      </section>
-      <section className="card">
+          {status && (status.ok ? <span className="ok small">{status.msg}</span> : <FieldError as="span">{status.msg}</FieldError>)}
+        </Actions>
+      </Card>
+      <Card>
         <h2>
           Agents <span className="muted">roles a card can be given</span>
         </h2>
@@ -80,7 +81,7 @@ export function ConfigPage({ project, onRemoved }: { project: string; onRemoved:
         <p className="muted small">
           Review is {agents?.review.enabled ? <b className="ok">on</b> : "off"}. Add a role or turn review on in harn.toml:
         </p>
-        <pre className="snippet">{`[agents.web]
+        <CodeBlock>{`[agents.web]
 description = "Frontend: React, the design tokens"
 prompt = "Use the tokens in web/src/styles.css; no new colors."
 skills = ["docs/web.md"]          # files added to its context
@@ -89,12 +90,12 @@ model = "sonnet"
 
 [review]
 enabled = true                    # the reviewer reads the diff after the checks
-max_rounds = 1`}</pre>
-      </section>
-      <section className="card">
+max_rounds = 1`}</CodeBlock>
+      </Card>
+      <Card>
         <h2>Remove project</h2>
         <p className="muted small">harn forgets this project. The repository and its .harn/ folder stay where they are.</p>
-        <div className="actions left">
+        <Actions start>
           <ConfirmButton
             label="Remove project"
             question="harn forgets it; the repo stays."
@@ -103,8 +104,8 @@ max_rounds = 1`}</pre>
               onRemoved();
             }}
           />
-        </div>
-      </section>
+        </Actions>
+      </Card>
     </div>
   );
 }
@@ -134,7 +135,7 @@ function KnobsForm({ project, tomlDirty, onSaved }: { project: string; tomlDirty
       (e) => setError(e.message),
     );
   }, [url]);
-  if (!k || !saved) return error ? <p className="form-err">{error}</p> : null;
+  if (!k || !saved) return error ? <FieldError>{error}</FieldError> : null;
   const dirty = JSON.stringify(k) !== JSON.stringify(saved);
   const set = (patch: Partial<Knobs>) => {
     setError(null);
@@ -155,7 +156,7 @@ function KnobsForm({ project, tomlDirty, onSaved }: { project: string; tomlDirty
   const num = (v: string) => Math.max(0, Math.floor(Number(v) || 0));
 
   return (
-    <section className="card knobs">
+    <Card className="knobs">
       <h2>
         Autopilot and limits <span className="muted">saved into harn.toml</span>
       </h2>
@@ -193,50 +194,32 @@ function KnobsForm({ project, tomlDirty, onSaved }: { project: string; tomlDirty
         />
       </div>
       <div className="knob-row">
-        <label>
-          <span>
-            Cost cap per card <span className="opt">· 0 for none</span>
-          </span>
-          <div className="money">
-            <span>$</span>
-            <input type="number" min={0} step={0.5} value={k.maxCostUsd} onChange={(e) => set({ maxCostUsd: Math.max(0, Number(e.target.value) || 0) })} />
-          </div>
-        </label>
-        <label>
-          <span>
-            Stop a call after <span className="opt">· 0 for never</span>
-          </span>
-          <div className="money unit">
-            <input type="number" min={0} value={k.timeoutMinutes} onChange={(e) => set({ timeoutMinutes: num(e.target.value) })} />
-            <span>min</span>
-          </div>
-        </label>
-        <label>
-          <span>
-            Stuck after silence <span className="opt">· 0 for never</span>
-          </span>
-          <div className="money unit">
-            <input type="number" min={0} value={k.idleMinutes} onChange={(e) => set({ idleMinutes: num(e.target.value) })} />
-            <span>min</span>
-          </div>
-        </label>
+        <Field label="Cost cap per card" optional="0 for none">
+          <MoneyInput prefix="$" min={0} step={0.5} value={k.maxCostUsd} onChange={(e) => set({ maxCostUsd: Math.max(0, Number(e.target.value) || 0) })} />
+        </Field>
+        <Field label="Stop a call after" optional="0 for never">
+          <MoneyInput unit="min" min={0} value={k.timeoutMinutes} onChange={(e) => set({ timeoutMinutes: num(e.target.value) })} />
+        </Field>
+        <Field label="Stuck after silence" optional="0 for never">
+          <MoneyInput unit="min" min={0} value={k.idleMinutes} onChange={(e) => set({ idleMinutes: num(e.target.value) })} />
+        </Field>
       </div>
       <p className="muted small">
         The cap counts every attempt and review of a card, earlier runs included. The budget for all projects together is in
         Settings.
       </p>
-      {error && <p className="form-err">{error}</p>}
-      <div className="actions left">
-        <button className="primary" disabled={!dirty || busy || tomlDirty} onClick={save}>
+      {error && <FieldError>{error}</FieldError>}
+      <Actions start>
+        <Button variant="primary" disabled={!dirty || busy || tomlDirty} onClick={save}>
           Save
-        </button>
+        </Button>
         {dirty && (
-          <button className="ghost" onClick={() => setK(saved)}>
+          <Button variant="ghost" onClick={() => setK(saved)}>
             Revert
-          </button>
+          </Button>
         )}
         {tomlDirty && <span className="muted small">Save or revert the harn.toml edits below first.</span>}
-      </div>
-    </section>
+      </Actions>
+    </Card>
   );
 }

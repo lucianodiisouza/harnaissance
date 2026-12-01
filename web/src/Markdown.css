@@ -1,0 +1,7 @@
+/* The little markdown agents write in chat. */
+.md { display: flex; flex-direction: column; gap: var(--sp-8); min-width: 0; }
+.md p { margin: 0; white-space: normal; }
+.md strong { color: var(--text); font-weight: var(--weight-semibold); }
+.md code { font-size: var(--text-xs); background: var(--bg); border: 1px solid var(--border); border-radius: 5px; padding: 0 var(--sp-4); }
+.md-list { margin: 0; padding-left: var(--sp-20); display: flex; flex-direction: column; gap: var(--sp-4); }
+.md-code { margin: 0; font-size: var(--text-xs); line-height: 1.55; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: var(--sp-8) var(--sp-10); overflow-x: auto; white-space: pre; }
