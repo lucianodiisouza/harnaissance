@@ -16,3 +16,18 @@ harn `53a0680`, agent `claude` with `model = "sonnet"`, `max_attempts = 3`.
 | **total** | **5/5** | 5 | 91 | 4,574,045 | 27,588 | 191,729 | **1.9194** | 8 min 41 s |
 
 Read: cost tracks turns. Each turn re-reads ~30–60k tokens of context, so cutting turns (the agent re-reading files it was already given, running the build to explore) is the main lever.
+
+## 2026-12-01 · + repository map (`.harn/index.md`) in the context pack
+
+harn `26b80a1`, same agent and settings. One run per case, so expect noise of the same order as the differences.
+
+| case | status | turns | tokens | cost (USD) | vs. seed |
+|---|---|---|---|---|---|
+| max-attempts-flag | passed | 10 (14) | 407,012 | 0.2238 | −30% tokens |
+| base-option | passed | 16 (20) | 874,193 | 0.4114 | −16% tokens |
+| run-dry-run | passed | 16 (18) | 820,167 | 0.4034 | −6% tokens |
+| eval-list | passed | 11 (13) | 459,856 | 0.2400 | −21% tokens |
+| quiet-flag | passed | 26 (26) | 1,489,036 | 0.5922 | −1% tokens |
+| **total** | **5/5** | **79 (91)** | **4,050,264** | **1.8698** | **−13% turns, −11% tokens, −3% cost** |
+
+Read: the map removes some exploration turns, so tokens drop, but cost barely moves: each run writes a slightly bigger prompt to cache, and output (the expensive part per token) is unchanged. Next lever: see where the remaining turns go (the run log does not record tool calls yet).

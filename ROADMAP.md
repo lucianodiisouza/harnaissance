@@ -22,8 +22,9 @@ Goal: cut tokens per task, measured by the eval suite.
 - ✅ Suite of 5 cases, each with a check that proves the task was done
 - ✅ Baseline: 5/5 passed, 4.57M tokens, $1.92 (Sonnet)
 - ✅ Hash index (`.harn/index.json`, git blob ids, symbols per language) and `harn index` (by harn)
-- 🔄 Generated `.harn/index.md` (repo map, never committed) in the context pack
-- ⬜ Eval against the baseline; record the result
+- ✅ Generated `.harn/index.md` (repo map, never committed) in the context pack (by harn)
+- ✅ Eval against the baseline: −13% turns, −11% tokens, −3% cost (see evals/BASELINE.md)
+- ⬜ Record the agent's tool calls in the run log, to see where turns go
 - ⬜ Context pack v2: send relevant slices instead of whole files, using the index
 - ⬜ Eval again; record
 
