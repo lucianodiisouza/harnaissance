@@ -18,16 +18,22 @@ enum Command {
     Run {
         /// What the agent should do, in plain language.
         task: String,
+        /// Override `max_attempts` from harn.toml.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+        max_attempts: Option<u32>,
     },
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Command::Run { task } => {
+        Command::Run { task, max_attempts } => {
             let cwd = std::env::current_dir()?;
             let root = harn::git::repo_root(&cwd)?;
-            let config = Config::load(&root)?;
+            let mut config = Config::load(&root)?;
+            if let Some(n) = max_attempts {
+                config.max_attempts = n;
+            }
             let summary = run::run(&cwd, &task, &config)?;
             print!("{}", run::render(&summary));
             if summary.status != Status::Passed {
@@ -35,5 +41,44 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(args)
+    }
+
+    #[test]
+    fn max_attempts_is_optional() {
+        let cli = parse(&["harn", "run", "do it"]).unwrap();
+        let Command::Run { task, max_attempts } = cli.command;
+        assert_eq!(task, "do it");
+        assert_eq!(max_attempts, None);
+    }
+
+    #[test]
+    fn max_attempts_flag_is_parsed() {
+        let cli = parse(&["harn", "run", "do it", "--max-attempts", "5"]).unwrap();
+        let Command::Run { max_attempts, .. } = cli.command;
+        assert_eq!(max_attempts, Some(5));
+    }
+
+    #[test]
+    fn max_attempts_must_be_at_least_one() {
+        assert!(parse(&["harn", "run", "do it", "--max-attempts", "0"]).is_err());
+        assert!(parse(&["harn", "run", "do it", "--max-attempts", "-1"]).is_err());
+        assert!(parse(&["harn", "run", "do it", "--max-attempts", "x"]).is_err());
+        assert_eq!(
+            parse(&["harn", "run", "do it", "--max-attempts", "1"])
+                .map(|cli| match cli.command {
+                    Command::Run { max_attempts, .. } => max_attempts,
+                })
+                .unwrap(),
+            Some(1)
+        );
     }
 }

@@ -39,6 +39,8 @@ harn run "fix the failing test in src/parser.rs"
 
 Or from a checkout: `cargo run -- run "task"`.
 
+`--max-attempts <N>` (at least 1) overrides `max_attempts` from `harn.toml` for a single run.
+
 ## `harn.toml`
 
 Optional, at the repo root. Defaults shown:
