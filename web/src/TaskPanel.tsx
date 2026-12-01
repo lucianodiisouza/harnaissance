@@ -395,9 +395,7 @@ export function Entry({
               <li key={i}>{c}</li>
             ))}
           </ul>
-        ) : approved ? null : mine ? (
-          e.text && <p>{e.text}</p>
-        ) : (
+        ) : approved ? null : (
           text && <Markdown text={text} />
         )}
         {e.meta?.subtasks && e.meta.subtasks.length > 0 && (
@@ -479,10 +477,25 @@ function Details({
   }, [t.title, t.body]);
   const dirty = title !== t.title || body !== t.body;
   const proj = encodeURIComponent(t.project);
+  // A written spec reads better rendered; an empty card opens for writing.
+  const [editing, setEditing] = useState(!t.body.trim());
+  useEffect(() => setEditing(!t.body.trim()), [t.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <div className="drawer-body">
-      {editable ? (
+      {editable && !editing ? (
+        <section className="spec">
+          <div className="spec-head">
+            <span className="field-label">Spec</span>
+            <span className="spacer" />
+            <button className="ghost small-btn" onClick={() => setEditing(true)}>
+              Edit
+            </button>
+          </div>
+          <Markdown text={t.body} />
+          <AgentPicker agents={agents} value={t.agent ?? ""} onChange={(v) => act("PATCH", "", { agent: v })} />
+        </section>
+      ) : editable ? (
         <section className="form">
           <label>
             Title
@@ -493,13 +506,17 @@ function Details({
             <textarea
               rows={Math.min(14, Math.max(4, body.split("\n").length + 1))}
               value={body}
-              placeholder="What done looks like, files, constraints."
+              placeholder={"## Goal\n\n## Context\n\n## Acceptance criteria\n- [ ] \n\n## Out of scope"}
               onChange={(e) => setBody(e.target.value)}
             />
           </label>
           {dirty && (
             <div className="actions left">
-              <button className="primary" disabled={busy || !title.trim()} onClick={() => act("PATCH", "", { title, body })}>
+              <button
+                className="primary"
+                disabled={busy || !title.trim()}
+                onClick={() => act("PATCH", "", { title, body }).then(() => body.trim() && setEditing(false))}
+              >
                 Save
               </button>
               <button
@@ -507,16 +524,26 @@ function Details({
                 onClick={() => {
                   setTitle(t.title);
                   setBody(t.body);
+                  if (t.body.trim()) setEditing(false);
                 }}
               >
                 Revert
               </button>
             </div>
           )}
+          {!dirty && t.body.trim() && (
+            <div className="actions left">
+              <button className="ghost" onClick={() => setEditing(false)}>
+                Done
+              </button>
+            </div>
+          )}
           <AgentPicker agents={agents} value={t.agent ?? ""} onChange={(v) => act("PATCH", "", { agent: v })} />
         </section>
       ) : t.body ? (
-        <p className="body-text">{t.body}</p>
+        <section className="spec">
+          <Markdown text={t.body} />
+        </section>
       ) : (
         <p className="muted small">No details.</p>
       )}

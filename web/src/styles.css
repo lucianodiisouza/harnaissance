@@ -729,3 +729,13 @@ button.primary:disabled { background: var(--surface-2); color: var(--muted); bor
 .bubble.streaming .md > :is(ul, ol):last-child::after { content: none; }
 @keyframes caret { 50% { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .bubble.streaming .md > *::after { animation: none; } }
+
+/* ---- card spec ---------------------------------------------------------- */
+.spec { display: flex; flex-direction: column; gap: 12px; }
+.spec-head { display: flex; align-items: center; }
+.md .md-h { margin: 14px 0 2px; font-size: 11.5px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.md .md-h:first-child { margin-top: 0; }
+.md-list .md-check { list-style: none; display: flex; gap: 9px; align-items: baseline; margin-left: -18px; }
+.md-box { flex: none; width: 15px; height: 15px; border: 1.5px solid var(--border-strong); border-radius: 4px; display: inline-flex; align-items: center; justify-content: center; font-size: 10px; line-height: 1; transform: translateY(2px); }
+.md-check.done .md-box { background: var(--ok-bg); border-color: var(--ok); color: var(--ok); }
+.md-check.done > span:last-child { color: var(--muted); text-decoration: line-through; }
