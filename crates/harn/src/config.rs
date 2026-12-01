@@ -392,6 +392,102 @@ pub fn set_knobs(text: &str, k: &Knobs) -> Result<String> {
     Ok(out)
 }
 
+/// Programs that run whatever they are given: allowing `Bash(bash *)` would
+/// allow every command, so no rule is offered for them.
+const RUNS_ANYTHING: &[&str] = &[
+    "bash", "sh", "zsh", "fish", "dash", "eval", "exec", "source", ".", "sudo", "env", "xargs",
+    "nohup", "time", "command", "builtin", "su", "doas",
+];
+
+/// Programs whose first argument is the actual command (`git commit`).
+const SUBCOMMANDS: &[&str] = &[
+    "git", "npm", "pnpm", "yarn", "bun", "npx", "cargo", "go", "docker", "uv", "pip", "python",
+    "python3", "make", "gh", "kubectl",
+];
+
+/// The `allowed_tools` rule that would let a refused call through next time,
+/// or None when the only such rule would allow anything at all.
+pub fn suggest_rule(tool: &str, input: &serde_json::Value) -> Option<String> {
+    match tool {
+        "Bash" => {
+            let cmd = input["command"].as_str()?.trim();
+            let words: Vec<&str> = cmd.split_whitespace().take(2).collect();
+            let first = *words.first()?;
+            // A variable assignment or a path to run (`FOO=1 x`, `./x`) says nothing safe.
+            if RUNS_ANYTHING.contains(&first) || first.contains('=') || first.contains('/') {
+                return None;
+            }
+            let second = words.get(1).filter(|w| {
+                SUBCOMMANDS.contains(&first)
+                    && w.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == ':')
+                    && !w.starts_with('-')
+            });
+            Some(match second {
+                Some(s) => format!("Bash({first} {s} *)"),
+                None => format!("Bash({first} *)"),
+            })
+        }
+        "WebFetch" => {
+            let url = input["url"].as_str()?;
+            let host = url.split("://").nth(1)?.split(['/', '?', '#']).next()?;
+            (!host.is_empty()).then(|| format!("WebFetch(domain:{host})"))
+        }
+        "" => None,
+        other => Some(other.to_string()),
+    }
+}
+
+/// Adds `rule` to the `allowed_tools` of profile `agent` (or of `[agent]`,
+/// the implementer's base, for None), keeping the rest of the file. A
+/// profile's list starts from the base list when it had none.
+pub fn allow_tool(text: &str, agent: Option<&str>, rule: &str) -> Result<String> {
+    use toml_edit::{Array, DocumentMut, Item};
+    let cfg = Config::parse(text)?;
+    let mut doc: DocumentMut = text.parse().context("invalid harn.toml")?;
+    let in_file = agent.filter(|a| {
+        doc.get("agents")
+            .and_then(|t| t.get(a))
+            .is_some_and(|t| t.is_table_like())
+    });
+    if let Some(a) = agent {
+        anyhow::ensure!(
+            in_file.is_some() || builtin_profile(a).is_none(),
+            "the built-in {a} only reads; give it tools by defining [agents.{a}] in harn.toml"
+        );
+    }
+    let table = match in_file {
+        Some(a) => doc["agents"][a]
+            .as_table_like_mut()
+            .context("agents entry is not a table")?,
+        None => {
+            if !doc.contains_key("agent") {
+                doc["agent"] = toml_edit::table();
+            }
+            doc["agent"]
+                .as_table_like_mut()
+                .context("[agent] is not a table")?
+        }
+    };
+    if table.get("allowed_tools").is_none() {
+        let mut base = Array::new();
+        for t in &cfg.agent.allowed_tools {
+            base.push(t.as_str());
+        }
+        table.insert("allowed_tools", Item::Value(base.into()));
+    }
+    let list = table
+        .get_mut("allowed_tools")
+        .and_then(|i| i.as_array_mut())
+        .context("allowed_tools is not a list")?;
+    if !list.iter().any(|v| v.as_str() == Some(rule)) {
+        list.push(rule);
+    }
+    let out = doc.to_string();
+    Config::parse(&out)?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,6 +519,59 @@ mod tests {
     fn rejects_unknown_keys_and_zero_attempts() {
         assert!(Config::parse("chekcs = []").is_err());
         assert!(Config::parse("max_attempts = 0").is_err());
+    }
+
+    #[test]
+    fn suggests_a_rule_for_a_refused_call() {
+        let bash = |c: &str| suggest_rule("Bash", &serde_json::json!({ "command": c }));
+        assert_eq!(
+            bash("cargo build 2>&1 | tail -50").as_deref(),
+            Some("Bash(cargo build *)")
+        );
+        assert_eq!(
+            bash("git commit -m x").as_deref(),
+            Some("Bash(git commit *)")
+        );
+        assert_eq!(bash("git -C x log").as_deref(), Some("Bash(git *)"));
+        assert_eq!(bash("which cargo").as_deref(), Some("Bash(which *)"));
+        assert_eq!(bash("bash -lc 'which cargo'"), None);
+        assert_eq!(bash("FOO=1 make"), None);
+        assert_eq!(bash("./run.sh"), None);
+        let fetch = serde_json::json!({ "url": "https://docs.rs/serde/latest" });
+        assert_eq!(
+            suggest_rule("WebFetch", &fetch).as_deref(),
+            Some("WebFetch(domain:docs.rs)")
+        );
+        assert_eq!(
+            suggest_rule("Write", &serde_json::json!({})).as_deref(),
+            Some("Write")
+        );
+    }
+
+    #[test]
+    fn allows_a_tool_in_the_base_or_a_profile() {
+        let text = "# keep me\n[agent]\nallowed_tools = [\"Bash(cargo *)\"]\n\n[agents.web]\ndescription = \"web\"\n";
+        let out = allow_tool(text, None, "Bash(which *)").unwrap();
+        assert!(out.contains("# keep me"));
+        let c = Config::parse(&out).unwrap();
+        assert_eq!(c.agent.allowed_tools, ["Bash(cargo *)", "Bash(which *)"]);
+        // Again: no duplicate.
+        assert_eq!(allow_tool(&out, None, "Bash(which *)").unwrap(), out);
+
+        let out = allow_tool(text, Some("web"), "Bash(pnpm test *)").unwrap();
+        let c = Config::parse(&out).unwrap();
+        assert_eq!(
+            c.profile("web").unwrap().allowed_tools.unwrap(),
+            ["Bash(cargo *)", "Bash(pnpm test *)"]
+        );
+        assert_eq!(c.agent.allowed_tools, ["Bash(cargo *)"]);
+
+        // No file section and not built in: the base list, like the implementer.
+        let out = allow_tool("", Some("implementer"), "Edit").unwrap();
+        let mut want = Config::default().agent.allowed_tools;
+        want.push("Edit".into());
+        assert_eq!(Config::parse(&out).unwrap().agent.allowed_tools, want);
+        assert!(allow_tool(text, Some("reviewer"), "Edit").is_err());
     }
 
     #[test]

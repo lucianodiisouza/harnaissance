@@ -939,6 +939,8 @@ impl App {
                 )
             }
             (Post, ["api", "tasks", id, "discard"]) => self.discard_task(id),
+            (Get, ["api", "tasks", id, "denials"]) => self.denials(id),
+            (Post, ["api", "tasks", id, "allow"]) => self.allow(id, body),
             (Post, ["api", "tasks", id, "plan"]) => self.start_plan(id),
             (Get, ["api", "tasks", id, "chat"]) => {
                 let (_, board, _) = self.task(id)?;
@@ -1301,6 +1303,75 @@ impl App {
         t.order = board.next_order(Column::Ready)?;
         board.save(&mut t)?;
         Ok(json!(t))
+    }
+
+    /// The tool calls the permissions refused in the card's latest agent run,
+    /// once each, with the rule that would let each through.
+    fn denials(&self, id: &str) -> Reply {
+        let (p, _, t) = self.task(id)?;
+        let cfg = Config::load(&p.path)?;
+        let allowed = match &t.agent {
+            Some(a) => cfg
+                .for_agent(a)
+                .map(|c| c.agent.allowed_tools)
+                .unwrap_or_else(|_| cfg.agent.allowed_tools.clone()),
+            None => cfg.agent.allowed_tools.clone(),
+        };
+        let attempts: Vec<Value> = t
+            .runs
+            .iter()
+            .rev()
+            .filter_map(|log| runs::detail(&p.path, log).ok().flatten())
+            .map(|d| {
+                d["events"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|e| e["event"] == "attempt")
+                    .cloned()
+                    .collect::<Vec<Value>>()
+            })
+            .find(|a| !a.is_empty())
+            .unwrap_or_default();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for e in &attempts {
+            for d in e["agent"]["permission_denials"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                let tool = d["tool_name"].as_str().unwrap_or("");
+                let input = &d["tool_input"];
+                let what = crate::feed::tool_detail(&json!({ "name": tool, "input": input }));
+                if !seen.insert(what.clone()) {
+                    continue;
+                }
+                let rule = config::suggest_rule(tool, input);
+                let has = rule.as_ref().is_some_and(|r| allowed.contains(r));
+                out.push(json!({ "tool": tool, "what": what, "rule": rule, "allowed": has }));
+            }
+        }
+        Ok(json!({ "agent": t.agent, "denials": out }))
+    }
+
+    /// Adds a rule to the `allowed_tools` of the card's agent in harn.toml.
+    fn allow(&self, id: &str, body: &str) -> Reply {
+        #[derive(Deserialize)]
+        struct B {
+            rule: String,
+        }
+        let rule = parse::<B>(body)?.rule.trim().to_string();
+        if rule.is_empty() {
+            return Err(bad("which rule?"));
+        }
+        let (p, _, t) = self.task(id)?;
+        let path = p.path.join(config::FILE_NAME);
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let out = config::allow_tool(&text, t.agent.as_deref(), &rule)
+            .map_err(|e| bad(format!("{e:#}")))?;
+        std::fs::write(&path, out).map_err(anyhow::Error::from)?;
+        Ok(json!({ "rule": rule, "agent": t.agent }))
     }
 
     fn discard_task(&self, id: &str) -> Reply {

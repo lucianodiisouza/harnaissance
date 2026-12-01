@@ -43,6 +43,18 @@ pub struct AgentResult {
     /// One entry per assistant message (model turn), in order.
     #[serde(default, skip_deserializing)]
     pub turns: Vec<Turn>,
+    /// Tool calls the permission settings refused (the CLI cannot ask anyone).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permission_denials: Vec<Denial>,
+}
+
+/// One refused tool call, as the CLI's `result` event lists it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Denial {
+    #[serde(default)]
+    pub tool_name: String,
+    #[serde(default)]
+    pub tool_input: Value,
 }
 
 /// One `tool_use` block from the agent's stream, matched with its result.
