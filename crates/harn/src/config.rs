@@ -24,6 +24,11 @@ pub struct Config {
     pub agents: BTreeMap<String, Profile>,
     /// A reviewer agent that reads the diff after the checks pass.
     pub review: ReviewConfig,
+    /// Stop a card once its runs cost this much (USD), counting every
+    /// attempt and review. 0 means no cap.
+    pub max_cost_usd: f64,
+    /// What `harn serve` does without asking.
+    pub autopilot: Autopilot,
     /// The role this run plays, set by [`Config::for_agent`]; not read from the file.
     #[serde(skip)]
     pub role: Option<Role>,
@@ -70,6 +75,25 @@ impl Default for ReviewConfig {
             max_rounds: 1,
         }
     }
+}
+
+/// What the board does on its own for this project.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Autopilot {
+    /// Cards the planner wrote, and their subtasks, go straight to Ready.
+    pub queue: bool,
+    /// What happens when a card passes: wait in Review for a person, or
+    /// merge on its own when the reviewer approved.
+    pub land: Land,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Land {
+    #[default]
+    Review,
+    Merge,
 }
 
 /// Read-only tools for roles that look but do not edit.
@@ -133,6 +157,10 @@ pub struct AgentConfig {
     /// `CLAUDECODE` and `CLAUDE*` variables are removed from the agent's
     /// environment. Names listed here are kept anyway.
     pub keep_env: Vec<String>,
+    /// Stop one agent call after this many minutes. 0 means never.
+    pub timeout_minutes: u64,
+    /// Stop it when it prints nothing for this many minutes (stuck). 0 means never.
+    pub idle_minutes: u64,
 }
 
 impl Default for Config {
@@ -148,6 +176,8 @@ impl Default for Config {
             agent: AgentConfig::default(),
             agents: BTreeMap::new(),
             review: ReviewConfig::default(),
+            max_cost_usd: 0.0,
+            autopilot: Autopilot::default(),
             role: None,
         }
     }
@@ -166,6 +196,8 @@ impl Default for AgentConfig {
             ],
             extra_args: Vec::new(),
             keep_env: Vec::new(),
+            timeout_minutes: 45,
+            idle_minutes: 10,
         }
     }
 }
@@ -174,6 +206,14 @@ impl Config {
     pub fn parse(text: &str) -> Result<Self> {
         let config: Self = toml::from_str(text).context("invalid harn.toml")?;
         anyhow::ensure!(config.max_attempts >= 1, "max_attempts must be at least 1");
+        anyhow::ensure!(
+            config.max_cost_usd >= 0.0,
+            "max_cost_usd cannot be negative"
+        );
+        anyhow::ensure!(
+            config.autopilot.land != Land::Merge || config.review.enabled,
+            "autopilot.land = \"merge\" needs [review] enabled: harn merges only what the reviewer approved"
+        );
         Ok(config)
     }
 
@@ -269,6 +309,18 @@ mod tests {
     fn rejects_unknown_keys_and_zero_attempts() {
         assert!(Config::parse("chekcs = []").is_err());
         assert!(Config::parse("max_attempts = 0").is_err());
+    }
+
+    #[test]
+    fn autopilot_merges_only_with_review() {
+        assert!(Config::parse("[autopilot]\nland = \"merge\"").is_err());
+        let c =
+            Config::parse("[autopilot]\nqueue = true\nland = \"merge\"\n[review]\nenabled = true")
+                .unwrap();
+        assert!(c.autopilot.queue);
+        assert_eq!(c.autopilot.land, Land::Merge);
+        assert_eq!(Config::default().autopilot.land, Land::Review);
+        assert_eq!(Config::default().agent.idle_minutes, 10);
     }
 
     #[test]

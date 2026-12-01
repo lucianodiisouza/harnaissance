@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -246,12 +246,69 @@ where
     vars
 }
 
+/// If an agent error is the provider's usage or rate limit, when it resets:
+/// `Some(Some(epoch_ms))` when the message says, `Some(None)` when it does
+/// not. `None` for any other error.
+pub fn usage_limit(message: &str) -> Option<Option<u64>> {
+    let m = message.to_lowercase();
+    let hit = [
+        "usage limit",
+        "limit reached",
+        "rate limit",
+        "rate_limit",
+        "overloaded",
+        "429",
+        "quota",
+    ]
+    .iter()
+    .any(|k| m.contains(k));
+    if !hit {
+        return None;
+    }
+    // `Claude AI usage limit reached|1767225600`: seconds since the epoch.
+    let reset = message
+        .rsplit_once('|')
+        .and_then(|(_, n)| n.trim().parse::<u64>().ok())
+        .map(|s| if s < 1_000_000_000_000 { s * 1000 } else { s });
+    Some(reset)
+}
+
 /// Runs the agent, handing each live feed line to `on_feed` as it happens.
+/// A call that runs past `timeout_minutes`, or prints nothing for
+/// `idle_minutes`, is killed and reported as an agent error.
 pub fn run(
     dir: &Path,
     cfg: &AgentConfig,
     req: &Request,
     on_feed: &mut dyn FnMut(&str),
+) -> Result<AgentResult> {
+    let min = |m: u64| Duration::from_secs(m * 60);
+    run_limited(
+        dir,
+        cfg,
+        req,
+        on_feed,
+        min(cfg.timeout_minutes),
+        min(cfg.idle_minutes),
+    )
+}
+
+fn span(d: Duration) -> String {
+    if d.as_secs() >= 60 {
+        format!("{} minutes", d.as_secs() / 60)
+    } else {
+        format!("{} ms", d.as_millis())
+    }
+}
+
+/// [`run`] with explicit limits; a zero duration means no limit.
+pub fn run_limited(
+    dir: &Path,
+    cfg: &AgentConfig,
+    req: &Request,
+    on_feed: &mut dyn FnMut(&str),
+    total: Duration,
+    idle: Duration,
 ) -> Result<AgentResult> {
     let start = Instant::now();
     let mut cmd = Command::new(&cfg.command);
@@ -273,17 +330,58 @@ pub fn run(
         })?;
     let mut collector = Collector::default();
     let stdout = child.stdout.take().context("agent stdout")?;
-    for line in BufReader::new(stdout).lines() {
-        let line = line?;
-        let Ok(event) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        collector.push(&event);
-        for l in crate::feed::render(&event) {
-            on_feed(&l);
+    // Lines come from a reader thread so a silent or runaway agent can be
+    // stopped even while its children still hold the pipe open.
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut last = Instant::now();
+    let mut killed = None;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(line) => {
+                last = Instant::now();
+                let Ok(event) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                collector.push(&event);
+                for l in crate::feed::render(&event) {
+                    on_feed(&l);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let why = if !total.is_zero() && start.elapsed() >= total {
+                    Some(format!("stopped: still running after {}", span(total)))
+                } else if !idle.is_zero() && last.elapsed() >= idle {
+                    Some(format!("stopped: no output for {} (stuck)", span(idle)))
+                } else {
+                    None
+                };
+                if why.is_some() {
+                    let _ = child.kill();
+                    killed = why;
+                    break;
+                }
+            }
         }
     }
     let status = child.wait()?;
+    if let Some(why) = killed {
+        let mut res = collector.result.unwrap_or_default();
+        res.is_error = true;
+        res.result = why;
+        res.duration_ms = start.elapsed().as_millis();
+        res.tools = collector.tools;
+        res.turns = collector.turns;
+        return Ok(res);
+    }
     let Some(mut res) = collector.result else {
         bail!(
             "agent did not print a JSON result (exit {:?})",
@@ -310,6 +408,62 @@ mod tests {
         assert!(!r.is_error);
         assert_eq!(r.usage.total(), 6210);
         assert!((r.total_cost_usd - 0.0123).abs() < 1e-9);
+    }
+
+    #[test]
+    fn spots_usage_limits() {
+        assert_eq!(
+            usage_limit("Claude AI usage limit reached|1767225600"),
+            Some(Some(1_767_225_600_000))
+        );
+        assert_eq!(usage_limit("5-hour limit reached ∙ resets 3pm"), Some(None));
+        assert_eq!(usage_limit("API Error: 429 rate_limit_error"), Some(None));
+        assert_eq!(usage_limit("tool failed: file not found"), None);
+    }
+
+    #[test]
+    fn kills_an_agent_that_goes_quiet() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let script = d.path().join("slow");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho '{\"type\":\"system\"}'\nsleep 5\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = AgentConfig {
+            command: script.display().to_string(),
+            ..AgentConfig::default()
+        };
+        let req = Request {
+            prompt: "x",
+            system: "",
+            resume: None,
+        };
+        let t = Instant::now();
+        let res = run_limited(
+            d.path(),
+            &cfg,
+            &req,
+            &mut |_| {},
+            Duration::ZERO,
+            Duration::from_millis(400),
+        )
+        .unwrap();
+        assert!(res.is_error);
+        assert!(res.result.contains("no output"), "{}", res.result);
+        assert!(t.elapsed() < Duration::from_secs(3));
+        let res = run_limited(
+            d.path(),
+            &cfg,
+            &req,
+            &mut |_| {},
+            Duration::from_millis(300),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert!(res.result.contains("still running"), "{}", res.result);
     }
 
     #[test]
