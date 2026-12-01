@@ -1,4 +1,4 @@
-# harn's own definition of done. Every field is optional; these match the defaults.
+# harn's own definition of done. Every field is optional (see README).
 checks = [
   "cargo build",
   "cargo clippy --all-targets -- -D warnings",
