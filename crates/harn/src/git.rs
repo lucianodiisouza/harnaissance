@@ -26,7 +26,8 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
 }
 
 pub fn repo_root(dir: &Path) -> Result<PathBuf> {
-    let root = git(dir, &["rev-parse", "--show-toplevel"]).context("not inside a git repository")?;
+    let root =
+        git(dir, &["rev-parse", "--show-toplevel"]).context("not inside a git repository")?;
     Ok(PathBuf::from(root))
 }
 
@@ -35,7 +36,16 @@ pub fn head(dir: &Path) -> Result<String> {
 }
 
 fn branch_exists(root: &Path, branch: &str) -> bool {
-    git(root, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok()
+    git(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ],
+    )
+    .is_ok()
 }
 
 #[derive(Debug, Clone)]
@@ -58,7 +68,10 @@ pub fn create_worktree(root: &Path, slug: &str) -> Result<Worktree> {
         let path = root.join(HARN_DIR).join("worktrees").join(&name);
         if !branch_exists(root, &branch) && !path.exists() {
             let path_str = path.to_str().context("worktree path is not UTF-8")?;
-            git(root, &["worktree", "add", "-q", "-b", &branch, path_str, &base])?;
+            git(
+                root,
+                &["worktree", "add", "-q", "-b", &branch, path_str, &base],
+            )?;
             return Ok(Worktree { path, branch, base });
         }
         n += 1;
@@ -68,7 +81,11 @@ pub fn create_worktree(root: &Path, slug: &str) -> Result<Worktree> {
 
 fn exclude_harn_dir(root: &Path) -> Result<()> {
     let git_dir = PathBuf::from(git(root, &["rev-parse", "--git-common-dir"])?);
-    let git_dir = if git_dir.is_absolute() { git_dir } else { root.join(git_dir) };
+    let git_dir = if git_dir.is_absolute() {
+        git_dir
+    } else {
+        root.join(git_dir)
+    };
     let exclude = git_dir.join("info").join("exclude");
     let current = std::fs::read_to_string(&exclude).unwrap_or_default();
     let line = format!("/{HARN_DIR}/");
@@ -76,7 +93,11 @@ fn exclude_harn_dir(root: &Path) -> Result<()> {
         return Ok(());
     }
     std::fs::create_dir_all(exclude.parent().unwrap())?;
-    let sep = if current.is_empty() || current.ends_with('\n') { "" } else { "\n" };
+    let sep = if current.is_empty() || current.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
     std::fs::write(&exclude, format!("{current}{sep}{line}\n"))?;
     Ok(())
 }

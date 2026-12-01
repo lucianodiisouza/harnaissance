@@ -9,7 +9,14 @@ const CONTEXT_AFTER: usize = 12;
 const FALLBACK_TAIL: usize = 30;
 
 const MARKERS: &[&str] = &[
-    "error", "Error", "ERROR", "warning:", "FAILED", "panicked", "failed", "assertion",
+    "error",
+    "Error",
+    "ERROR",
+    "warning:",
+    "FAILED",
+    "panicked",
+    "failed",
+    "assertion",
 ];
 
 pub fn compress(output: &str) -> String {
@@ -30,7 +37,12 @@ pub fn compress(output: &str) -> String {
         }
     }
     let picked: Vec<&str> = if any {
-        lines.iter().zip(&keep).filter(|(_, k)| **k).map(|(l, _)| *l).collect()
+        lines
+            .iter()
+            .zip(&keep)
+            .filter(|(_, k)| **k)
+            .map(|(l, _)| *l)
+            .collect()
     } else {
         lines[lines.len().saturating_sub(FALLBACK_TAIL)..].to_vec()
     };
@@ -127,6 +139,9 @@ error: could not compile `harn` (bin \"harn\") due to 1 previous error
 
     #[test]
     fn strips_ansi() {
-        assert_eq!(strip_ansi("\u{1b}[1m\u{1b}[31merror\u{1b}[0m: x"), "error: x");
+        assert_eq!(
+            strip_ansi("\u{1b}[1m\u{1b}[31merror\u{1b}[0m: x"),
+            "error: x"
+        );
     }
 }

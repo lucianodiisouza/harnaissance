@@ -89,7 +89,10 @@ mod tests {
         assert_eq!(rs[1].exit_code, Some(2));
         assert_eq!(rs[1].errors, "error: boom\n");
         assert!(!d.path().join("never").exists());
-        assert_eq!(feedback(&rs), "$ echo 'error: boom' >&2; exit 2\nerror: boom\n");
+        assert_eq!(
+            feedback(&rs),
+            "$ echo 'error: boom' >&2; exit 2\nerror: boom\n"
+        );
     }
 
     #[test]

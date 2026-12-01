@@ -6,8 +6,17 @@ use std::path::Path;
 use std::process::Command;
 
 fn sh(dir: &Path, cmd: &str) -> String {
-    let out = Command::new("sh").arg("-c").arg(cmd).current_dir(dir).output().unwrap();
-    assert!(out.status.success(), "{cmd}: {}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{cmd}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
@@ -29,8 +38,11 @@ fn setup(script: &str) -> tempfile::TempDir {
     )
     .unwrap();
     std::fs::write(repo.join("AGENTS.md"), "rules\n").unwrap();
-    sh(&repo, "git init -q -b main && git config user.email t@e.com && git config user.name t \
-               && git config commit.gpgsign false && git add -A && git commit -qm init");
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
     d
 }
 
@@ -53,7 +65,11 @@ fn retries_with_feedback_then_commits_on_branch() {
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(stdout.contains("status:   passed"));
     assert!(stdout.contains("attempts: 2"));
     assert!(stdout.contains("tokens:   2300"));
@@ -71,15 +87,24 @@ fn retries_with_feedback_then_commits_on_branch() {
     // One verified commit on the task branch; main is untouched.
     let branch = "harn/make-done-txt-say-fixed";
     assert_eq!(sh(&repo, &format!("git show {branch}:done.txt")), "fixed");
-    assert_eq!(sh(&repo, &format!("git rev-list --count main..{branch}")), "1");
+    assert_eq!(
+        sh(&repo, &format!("git rev-list --count main..{branch}")),
+        "1"
+    );
     assert!(sh(&repo, &format!("git log -1 --format=%B {branch}")).contains("Harn-Attempt: 2"));
     assert!(!repo.join("done.txt").exists());
     assert_eq!(sh(&repo, "git status --porcelain"), "");
 
     // The run log has start, two attempts and end.
     let runs = sh(&repo, "cat .harn/runs/*.jsonl");
-    let events: Vec<serde_json::Value> = runs.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-    let names: Vec<&str> = events.iter().map(|e| e["event"].as_str().unwrap()).collect();
+    let events: Vec<serde_json::Value> = runs
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let names: Vec<&str> = events
+        .iter()
+        .map(|e| e["event"].as_str().unwrap())
+        .collect();
     assert_eq!(names, ["run_start", "attempt", "attempt", "run_end"]);
     assert_eq!(events[1]["passed"], false);
     assert_eq!(events[3]["status"], "passed");

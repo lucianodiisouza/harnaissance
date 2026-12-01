@@ -31,12 +31,19 @@ pub fn build(dir: &Path, task: &str) -> Context {
 
     let mut ctx = Context::default();
     for rel in paths {
-        let Ok(bytes) = std::fs::read(dir.join(&rel)) else { continue };
-        let mut body = String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_FILE_BYTES)]).into_owned();
+        let Ok(bytes) = std::fs::read(dir.join(&rel)) else {
+            continue;
+        };
+        let mut body =
+            String::from_utf8_lossy(&bytes[..bytes.len().min(MAX_FILE_BYTES)]).into_owned();
         if bytes.len() > MAX_FILE_BYTES {
             body.push_str("\n[... truncated by harn ...]\n");
         }
-        ctx.text.push_str(&format!("<file path=\"{}\">\n{}\n</file>\n", rel.display(), body.trim_end()));
+        ctx.text.push_str(&format!(
+            "<file path=\"{}\">\n{}\n</file>\n",
+            rel.display(),
+            body.trim_end()
+        ));
         ctx.files.push(rel);
     }
     ctx
@@ -80,16 +87,27 @@ mod tests {
     #[test]
     fn finds_mentioned_files_with_punctuation() {
         let d = fixture();
-        let files = mentioned_files(d.path(), "edit `src/main.rs`, then ./Cargo.toml. Ignore foo.rs and ../x");
-        assert_eq!(files, vec![PathBuf::from("src/main.rs"), PathBuf::from("Cargo.toml")]);
+        let files = mentioned_files(
+            d.path(),
+            "edit `src/main.rs`, then ./Cargo.toml. Ignore foo.rs and ../x",
+        );
+        assert_eq!(
+            files,
+            vec![PathBuf::from("src/main.rs"), PathBuf::from("Cargo.toml")]
+        );
     }
 
     #[test]
     fn pack_has_rules_first_then_mentions_without_duplicates() {
         let d = fixture();
         let ctx = build(d.path(), "see CLAUDE.md and src/main.rs");
-        assert_eq!(ctx.files, vec![PathBuf::from("CLAUDE.md"), PathBuf::from("src/main.rs")]);
-        assert!(ctx.text.contains("<file path=\"CLAUDE.md\">\nbe nice\n</file>"));
+        assert_eq!(
+            ctx.files,
+            vec![PathBuf::from("CLAUDE.md"), PathBuf::from("src/main.rs")]
+        );
+        assert!(ctx
+            .text
+            .contains("<file path=\"CLAUDE.md\">\nbe nice\n</file>"));
     }
 
     #[test]

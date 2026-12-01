@@ -46,7 +46,10 @@ pub struct Usage {
 
 impl Usage {
     pub fn total(&self) -> u64 {
-        self.input_tokens + self.output_tokens + self.cache_creation_input_tokens + self.cache_read_input_tokens
+        self.input_tokens
+            + self.output_tokens
+            + self.cache_creation_input_tokens
+            + self.cache_read_input_tokens
     }
 
     pub fn add(&mut self, other: &Usage) {
@@ -108,7 +111,12 @@ pub fn run(dir: &Path, cfg: &AgentConfig, req: &Request) -> Result<AgentResult> 
         .current_dir(dir)
         .stdin(std::process::Stdio::null())
         .output()
-        .with_context(|| format!("failed to start `{}`; is it installed and on PATH?", cfg.command))?;
+        .with_context(|| {
+            format!(
+                "failed to start `{}`; is it installed and on PATH?",
+                cfg.command
+            )
+        })?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let mut res = match parse(&stdout) {
         Ok(r) => r,
@@ -145,20 +153,46 @@ mod tests {
 
     #[test]
     fn builds_args() {
-        let cfg = AgentConfig { model: Some("sonnet".into()), ..AgentConfig::default() };
-        let a = args(&cfg, &Request { prompt: "do it", system: "ctx", resume: Some("s1") });
+        let cfg = AgentConfig {
+            model: Some("sonnet".into()),
+            ..AgentConfig::default()
+        };
+        let a = args(
+            &cfg,
+            &Request {
+                prompt: "do it",
+                system: "ctx",
+                resume: Some("s1"),
+            },
+        );
         let s = a.join(" ");
-        assert!(s.starts_with("--allowedTools Bash(cargo *) Bash(git status *) Bash(git diff *) --output-format json"));
+        assert!(s.starts_with(
+            "--allowedTools Bash(cargo *) Bash(git status *) Bash(git diff *) --output-format json"
+        ));
         assert!(s.ends_with("--model sonnet --resume s1 --append-system-prompt ctx -p do it"));
-        let a = args(&AgentConfig::default(), &Request { prompt: "x", system: "", resume: None });
+        let a = args(
+            &AgentConfig::default(),
+            &Request {
+                prompt: "x",
+                system: "",
+                resume: None,
+            },
+        );
         assert!(!a.contains(&"--append-system-prompt".to_string()));
         assert!(!a.contains(&"--resume".to_string()));
     }
 
     #[test]
     fn sums_usage() {
-        let mut u = Usage { input_tokens: 1, ..Usage::default() };
-        u.add(&Usage { output_tokens: 2, cache_read_input_tokens: 3, ..Usage::default() });
+        let mut u = Usage {
+            input_tokens: 1,
+            ..Usage::default()
+        };
+        u.add(&Usage {
+            output_tokens: 2,
+            cache_read_input_tokens: 3,
+            ..Usage::default()
+        });
         assert_eq!(u.total(), 6);
     }
 }

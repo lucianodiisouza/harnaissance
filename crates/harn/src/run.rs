@@ -65,7 +65,10 @@ fn commit_message(task: &str, attempt: u32, log: &Path) -> String {
     if title.len() < task.lines().next().unwrap_or("").len() {
         title.push('…');
     }
-    let log_name = log.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let log_name = log
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     format!("harn: {title}\n\nTask: {task}\n\nHarn-Attempt: {attempt}\nHarn-Run: {log_name}\n")
 }
 
@@ -115,7 +118,10 @@ pub fn run(cwd: &Path, task: &str, cfg: &Config) -> Result<Summary> {
 
     for attempt in 1..=cfg.max_attempts {
         summary.attempts = attempt;
-        eprintln!("harn: attempt {attempt}/{}: running {}", cfg.max_attempts, cfg.agent.command);
+        eprintln!(
+            "harn: attempt {attempt}/{}: running {}",
+            cfg.max_attempts, cfg.agent.command
+        );
         let req = agent::Request {
             prompt: &prompt,
             // The first call carries the context; resumed sessions already have it.
@@ -131,7 +137,10 @@ pub fn run(cwd: &Path, task: &str, cfg: &Config) -> Result<Summary> {
         if res.is_error {
             summary.status = Status::AgentError;
             summary.error = Some(res.result.clone());
-            log.event("attempt", &json!({ "n": attempt, "agent": res, "checks": [] }))?;
+            log.event(
+                "attempt",
+                &json!({ "n": attempt, "agent": res, "checks": [] }),
+            )?;
             break;
         }
 
@@ -140,7 +149,10 @@ pub fn run(cwd: &Path, task: &str, cfg: &Config) -> Result<Summary> {
         let passed = results.iter().all(|r| r.ok);
         let mut commit = None;
         if passed && git::has_changes(&wt.path)? {
-            commit = Some(git::commit_all(&wt.path, &commit_message(task, attempt, &log.path))?);
+            commit = Some(git::commit_all(
+                &wt.path,
+                &commit_message(task, attempt, &log.path),
+            )?);
         }
         log.event(
             "attempt",
@@ -154,7 +166,10 @@ pub fn run(cwd: &Path, task: &str, cfg: &Config) -> Result<Summary> {
             break;
         }
         let feedback = checks::feedback(&results);
-        eprintln!("harn: attempt {attempt}: checks failed ({} bytes of errors)", feedback.len());
+        eprintln!(
+            "harn: attempt {attempt}: checks failed ({} bytes of errors)",
+            feedback.len()
+        );
         prompt = retry_prompt(&feedback);
     }
 
@@ -197,11 +212,19 @@ mod tests {
 
     #[test]
     fn commit_message_has_title_and_trailers() {
-        let m = commit_message("add a flag", 2, Path::new("/x/.harn/runs/1-add-a-flag.jsonl"));
+        let m = commit_message(
+            "add a flag",
+            2,
+            Path::new("/x/.harn/runs/1-add-a-flag.jsonl"),
+        );
         assert!(m.starts_with("harn: add a flag\n\nTask: add a flag\n"));
         assert!(m.contains("Harn-Attempt: 2\nHarn-Run: 1-add-a-flag.jsonl"));
         let long = "x".repeat(100);
-        assert!(commit_message(&long, 1, Path::new("l")).lines().next().unwrap().ends_with('…'));
+        assert!(commit_message(&long, 1, Path::new("l"))
+            .lines()
+            .next()
+            .unwrap()
+            .ends_with('…'));
     }
 
     #[test]

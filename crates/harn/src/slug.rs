@@ -57,7 +57,10 @@ mod tests {
 
     #[test]
     fn folds_accents_and_drops_punctuation() {
-        assert_eq!(slugify("adicionar a flag `--max-attempts`, já!"), "adicionar-a-flag-max-attempts-ja");
+        assert_eq!(
+            slugify("adicionar a flag `--max-attempts`, já!"),
+            "adicionar-a-flag-max-attempts-ja"
+        );
     }
 
     #[test]

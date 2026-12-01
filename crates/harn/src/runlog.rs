@@ -16,7 +16,10 @@ pub struct RunLog {
 }
 
 pub fn now_ms() -> u128 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
 }
 
 impl RunLog {
@@ -54,10 +57,14 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let mut log = RunLog::create(d.path(), "t").unwrap();
         log.event("run_start", &json!({ "task": "x" })).unwrap();
-        log.event("run_end", &json!({ "status": "passed" })).unwrap();
+        log.event("run_end", &json!({ "status": "passed" }))
+            .unwrap();
         assert!(log.path.starts_with(d.path().join(".harn/runs")));
         let text = std::fs::read_to_string(&log.path).unwrap();
-        let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0]["event"], "run_start");
         assert_eq!(lines[0]["task"], "x");
