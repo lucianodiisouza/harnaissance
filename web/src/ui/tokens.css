@@ -1,0 +1,219 @@
+/* Design tokens. Colors per theme, then the scales. */
+:root {
+  --bg: #0b0b0c;
+  --surface: #151517;
+  --surface-2: #1b1b1e;
+  --side: #0e0e10;
+  --col: #101012;
+  --border: #26262a;
+  --border-strong: #3a3a40;
+  --focus: #4a4a52;
+  --ring: rgba(232, 255, 89, 0.08);
+  --divider: #1e1e21;
+  --fill: #3a3a40;
+  --fill-strong: #55555c;
+  --text: #f2f2f0;
+  --text-soft: #d6d6d3;
+  --muted: #9a9aa2;
+  --subtle: #6b6b72;
+  --faint: #5d5d64;
+  --accent: #e8ff59;
+  --accent-fg: #e8ff59;
+  --accent-soft: #d8ec6a;
+  --accent-bg: #16190b;
+  --accent-bg-strong: #1f2210;
+  --accent-border: #2c3116;
+  --primary-bg: #e8ff59;
+  --primary-fg: #0b0b0c;
+  --ok: #4ade80;
+  --ok-bg: #0f2417;
+  --ok-border: #1d3b27;
+  --ok-tint: rgba(74, 222, 128, 0.07);
+  --info: #60a5fa;
+  --info-bg: #0f1d2e;
+  --info-border: #1b2c44;
+  --info-soft: #b7d3fb;
+  --warn: #fb923c;
+  --warn-bg: #2a1a0e;
+  --warn-border: #4a2e15;
+  --bad: #f87171;
+  --bad-bg: #2a1012;
+  --bad-border: #4a1f22;
+  --bad-soft: #f3b4b4;
+  --bad-tint: rgba(248, 113, 113, 0.07);
+  --scrim: rgba(0, 0, 0, 0.55);
+  --shadow-color: rgba(0, 0, 0, 0.5);
+  color-scheme: dark;
+}
+
+/* Light: picked in Settings, or the system's when set to System. */
+:root[data-theme="light"] {
+  --bg: #f5f5f2;
+  --surface: #ffffff;
+  --surface-2: #f7f7f4;
+  --side: #efefeb;
+  --col: #ecece8;
+  --border: #e6e6e1;
+  --border-strong: #cfcfc8;
+  --focus: #a9a9a2;
+  --ring: rgba(17, 17, 19, 0.07);
+  --divider: #eeeeea;
+  --fill: #dcdcd6;
+  --fill-strong: #b4b4ad;
+  --text: #111113;
+  --text-soft: #2b2b2f;
+  --muted: #6b6b72;
+  --subtle: #85858c;
+  --faint: #9a9aa1;
+  --accent: #7d9100;
+  --accent-fg: #536100;
+  --accent-soft: #536100;
+  --accent-bg: #f4f8dc;
+  --accent-bg-strong: #eef5c6;
+  --accent-border: #dce7a0;
+  --primary-bg: #111113;
+  --primary-fg: #e8ff59;
+  --ok: #15803d;
+  --ok-bg: #dcfce7;
+  --ok-border: #b6e7c6;
+  --ok-tint: rgba(21, 128, 61, 0.08);
+  --info: #1d4ed8;
+  --info-bg: #dbeafe;
+  --info-border: #bcd3f7;
+  --info-soft: #1d4ed8;
+  --warn: #c2410c;
+  --warn-bg: #ffedd5;
+  --warn-border: #f7cfa6;
+  --bad: #b91c1c;
+  --bad-bg: #fee2e2;
+  --bad-border: #f4c2c2;
+  --bad-soft: #b91c1c;
+  --bad-tint: rgba(185, 28, 28, 0.07);
+  --scrim: rgba(17, 17, 19, 0.28);
+  --shadow-color: rgba(17, 17, 19, 0.14);
+  color-scheme: light;
+}
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) {
+    --bg: #f5f5f2;
+    --surface: #ffffff;
+    --surface-2: #f7f7f4;
+    --side: #efefeb;
+    --col: #ecece8;
+    --border: #e6e6e1;
+    --border-strong: #cfcfc8;
+    --focus: #a9a9a2;
+    --ring: rgba(17, 17, 19, 0.07);
+    --divider: #eeeeea;
+    --fill: #dcdcd6;
+    --fill-strong: #b4b4ad;
+    --text: #111113;
+    --text-soft: #2b2b2f;
+    --muted: #6b6b72;
+    --subtle: #85858c;
+    --faint: #9a9aa1;
+    --accent: #7d9100;
+    --accent-fg: #536100;
+    --accent-soft: #536100;
+    --accent-bg: #f4f8dc;
+    --accent-bg-strong: #eef5c6;
+    --accent-border: #dce7a0;
+    --primary-bg: #111113;
+    --primary-fg: #e8ff59;
+    --ok: #15803d;
+    --ok-bg: #dcfce7;
+    --ok-border: #b6e7c6;
+    --ok-tint: rgba(21, 128, 61, 0.08);
+    --info: #1d4ed8;
+    --info-bg: #dbeafe;
+    --info-border: #bcd3f7;
+    --info-soft: #1d4ed8;
+    --warn: #c2410c;
+    --warn-bg: #ffedd5;
+    --warn-border: #f7cfa6;
+    --bad: #b91c1c;
+    --bad-bg: #fee2e2;
+    --bad-border: #f4c2c2;
+    --bad-soft: #b91c1c;
+    --bad-tint: rgba(185, 28, 28, 0.07);
+    --scrim: rgba(17, 17, 19, 0.28);
+    --shadow-color: rgba(17, 17, 19, 0.14);
+    color-scheme: light;
+  }
+}
+
+/* Scales: the same in both themes. See docs/design.md. */
+:root {
+  /* Type: Geist for UI, Geist Mono for data (numbers, paths, code, times). */
+  --sans: "Geist", system-ui, -apple-system, sans-serif;
+  --mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --text-3xs: 11px;
+  --text-2xs: 11.5px;
+  --text-xs: 12px;
+  --text-sm: 12.5px;
+  --text-md: 13px;
+  --text-base: 13.5px;
+  --text-body: 14px;
+  --text-body-lg: 14.5px;
+  --text-lg: 15px;
+  --text-xl: 16px;
+  --text-2xl: 17px;
+  --text-3xl: 18px;
+  --text-4xl: 20px;
+  --text-5xl: 22px;
+  --text-6xl: 26px;
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+  --weight-bold: 700;
+
+  /* Spacing, named by pixels. Odd values (3, 5, 7, 9, 11, 13) are optical nudges and stay literal. */
+  --sp-2: 2px;
+  --sp-4: 4px;
+  --sp-6: 6px;
+  --sp-8: 8px;
+  --sp-10: 10px;
+  --sp-12: 12px;
+  --sp-14: 14px;
+  --sp-16: 16px;
+  --sp-18: 18px;
+  --sp-20: 20px;
+  --sp-24: 24px;
+  --sp-28: 28px;
+  --sp-32: 32px;
+  --sp-40: 40px;
+
+  /* Radius */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-row: 9px;
+  --radius-button: 10px;
+  --radius-input: 12px;
+  --radius-lg: 14px;
+  --radius-card: 16px;
+  --radius-modal: 18px;
+  --radius-chip: 999px;
+
+  /* Shadows */
+  --shadow-modal: 0 24px 80px var(--shadow-color);
+  --shadow-toast: 0 12px 40px var(--shadow-color);
+  --shadow-focus: 0 0 0 3px var(--ring);
+  --shadow-inset: inset 0 0 0 1px var(--border);
+
+  /* Motion */
+  --dur-fast: 0.1s;
+  --dur-base: 0.12s;
+  --dur-slow: 0.16s;
+  --dur-slower: 0.18s;
+  --dur-caret: 1s;
+  --dur-typing: 1.2s;
+  --dur-pulse: 1.4s;
+  --ease-out: ease-out;
+
+  /* Layers */
+  --z-overlay: 20;
+  --z-toast: 30;
+
+  /* Touch: the smallest tap target on a phone (below 760px). */
+  --touch: 44px;
+}
