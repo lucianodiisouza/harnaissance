@@ -10,10 +10,12 @@ import {
 } from "./api";
 import { clock, duration, tokens, usd } from "./format";
 import { Status } from "./Status";
-import { Stat } from "./Runs";
 
-export function Run({ id }: { id: string }) {
-  const { data, error } = usePoll<RunDetail>(`/api/runs/${encodeURIComponent(id)}`, 1500);
+export function Run({ project, log }: { project: string; log: string }) {
+  const { data, error } = usePoll<RunDetail>(
+    `/api/projects/${encodeURIComponent(project)}/runs/${encodeURIComponent(log)}`,
+    1500,
+  );
   if (!data) return <p className="muted">{error ?? "Loading…"}</p>;
   const { summary: s, events } = data;
   const feed = events.filter((e) => e.event === "feed");
@@ -23,8 +25,13 @@ export function Run({ id }: { id: string }) {
 
   return (
     <>
-      <a className="back" href="#/">
-        ← Runs
+      <a className="back" href={`#/p/${encodeURIComponent(project)}`} onClick={(e) => {
+        if (window.history.length > 1) {
+          e.preventDefault();
+          window.history.back();
+        }
+      }}>
+        ← Back
       </a>
       <section className="head card">
         <div className="head-top">
@@ -72,7 +79,7 @@ export function Run({ id }: { id: string }) {
   );
 }
 
-function Feed({ feed, live }: { feed: RunEvent[]; live: boolean }) {
+export function Feed({ feed, live }: { feed: RunEvent[]; live: boolean }) {
   const box = useRef<HTMLDivElement>(null);
   const [follow, setFollow] = useState(true);
   useEffect(() => {
@@ -176,5 +183,15 @@ function Attempt({ a }: { a: RunEvent }) {
         </>
       )}
     </section>
+  );
+}
+
+export function Stat({ label, value, sub }: { label: string; value: string; sub?: string }) {
+  return (
+    <div className="stat">
+      <span>{label}</span>
+      <strong>{value}</strong>
+      {sub && <small>{sub}</small>}
+    </div>
   );
 }

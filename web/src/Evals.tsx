@@ -9,10 +9,11 @@ const totals = (e: EvalRun) => ({
   ms: e.cases.reduce((s, c) => s + c.duration_ms, 0),
 });
 
-export function Evals() {
-  const { data, error } = usePoll<EvalRun[]>("/api/evals", 4000);
+export function Evals({ project }: { project: string }) {
+  const p = encodeURIComponent(project);
+  const { data, error } = usePoll<EvalRun[]>(`/api/projects/${p}/evals`, 4000);
   if (!data) return <p className="muted">{error ?? "Loading…"}</p>;
-  if (data.length === 0) return <p className="empty card">No evals yet. Run harn eval.</p>;
+  if (data.length === 0) return <p className="empty card">No evals for this project. Run <code>harn eval</code> in it to measure attempts, tokens and cost over a fixed suite.</p>;
 
   const oldest = data[data.length - 1];
   const base = totals(oldest);
@@ -68,7 +69,7 @@ export function Evals() {
                 {e.cases.map((c) => {
                   const run = c.log.split("/").pop()!;
                   return (
-                    <tr key={c.name} onClick={() => (window.location.hash = `#/runs/${encodeURIComponent(run)}`)}>
+                    <tr key={c.name} onClick={() => (window.location.hash = `#/p/${p}/runs/${encodeURIComponent(run)}`)}>
                       <td>
                         <code>{c.name}</code>
                       </td>

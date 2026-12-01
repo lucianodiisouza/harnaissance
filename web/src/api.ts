@@ -58,11 +58,60 @@ export type EvalRun = { id: string; startedAt: number; cases: EvalCase[] };
 export const totalTokens = (u: Usage) =>
   u.input_tokens + u.output_tokens + u.cache_creation_input_tokens + u.cache_read_input_tokens;
 
-/** Fetches `url` now and every `ms` after, keeping the last good value. */
-export function usePoll<T>(url: string, ms = 2000): { data: T | null; error: string | null } {
+export type Column = "backlog" | "ready" | "running" | "review" | "failed" | "done";
+
+export type Task = {
+  id: string;
+  project: string;
+  title: string;
+  body: string;
+  column: Column;
+  order: number;
+  createdAt: number;
+  updatedAt: number;
+  source: { kind: string; externalId?: string; url?: string };
+  branch: string | null;
+  worktree: string | null;
+  base: string | null;
+  runs: string[];
+  error: string | null;
+  attempts: number;
+  tokens: number;
+  costUsd: number;
+};
+
+export type Project = {
+  id: string;
+  name: string;
+  path: string;
+  counts: Record<Column, number>;
+};
+
+export type Settings = { maxParallel: number };
+
+/** Calls the harn serve API; throws the server's error message on failure. */
+export async function api<T = unknown>(method: string, url: string, body?: unknown): Promise<T> {
+  const r = await fetch(url, {
+    method,
+    headers: body === undefined ? undefined : { "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const json = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(json.error ?? `${r.status} ${r.statusText}`);
+  return json as T;
+}
+
+/** Fetches `url` now and every `ms` after, keeping the last good value.
+ *  `reload()` fetches right away (after a mutation). A null url fetches nothing. */
+export function usePoll<T>(
+  url: string | null,
+  ms = 2000,
+): { data: T | null; error: string | null; reload: () => void } {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [tick, setTick] = useState(0);
   useEffect(() => {
+    if (!url) return;
     let alive = true;
     const load = async () => {
       try {
@@ -83,6 +132,6 @@ export function usePoll<T>(url: string, ms = 2000): { data: T | null; error: str
       alive = false;
       clearInterval(t);
     };
-  }, [url, ms]);
-  return { data, error };
+  }, [url, ms, tick]);
+  return { data, error, reload: () => setTick((n) => n + 1) };
 }
