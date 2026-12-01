@@ -110,7 +110,8 @@ pub fn run_observed(
 ) -> Result<Summary> {
     let root = git::repo_root(cwd)?;
     let base = git::resolve_rev(&root, base.unwrap_or("HEAD"))?;
-    let slug = slugify(task);
+    // The branch is named after the first line, the task's title.
+    let slug = slugify(task.lines().next().unwrap_or(task));
     let wt = git::create_worktree(&root, &slug, &base)?;
     let mut log = RunLog::create(&root, &slug)?;
     on_start(&Started {
