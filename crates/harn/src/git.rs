@@ -207,6 +207,28 @@ pub fn commit_all(dir: &Path, message: &str) -> Result<String> {
     head(dir)
 }
 
+/// `git diff --stat` and the full patch of `branch` against `base`.
+pub fn diff(root: &Path, base: &str, branch: &str) -> Result<(String, String)> {
+    let range = format!("{base}..{branch}");
+    let stat = git(root, &["diff", "--stat", &range])?;
+    let patch = git(root, &["diff", &range])?;
+    Ok((stat, patch))
+}
+
+/// Merges `branch` into the branch checked out at `root`: fast-forward when
+/// possible, a merge commit otherwise. On a conflict the merge is aborted and
+/// the checkout is left as it was. Returns the new HEAD.
+pub fn merge(root: &Path, branch: &str) -> Result<String> {
+    if git(root, &["merge", "--ff-only", "-q", branch]).is_err() {
+        let msg = format!("harn: merge {branch}");
+        if let Err(e) = git(root, &["merge", "--no-ff", "-q", "-m", &msg, branch]) {
+            let _ = git(root, &["merge", "--abort"]);
+            return Err(e.context(format!("could not merge {branch}")));
+        }
+    }
+    head(root)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -237,6 +259,23 @@ pub(crate) mod tests {
         assert_eq!(a.base, b.base);
         // The worktrees do not show up as changes in the main checkout.
         assert!(!has_changes(&root).unwrap());
+    }
+
+    #[test]
+    fn diffs_and_merges_a_task_branch() {
+        let repo = temp_repo();
+        let root = repo_root(repo.path()).unwrap();
+        let base = head(&root).unwrap();
+        let wt = create_worktree(&root, "edit", &base).unwrap();
+        std::fs::write(wt.path.join("new.txt"), "x\n").unwrap();
+        commit_all(&wt.path, "add new").unwrap();
+        let (stat, patch) = diff(&root, &base, &wt.branch).unwrap();
+        assert!(stat.contains("new.txt"));
+        assert!(patch.contains("+x"));
+        let new_head = merge(&root, &wt.branch).unwrap();
+        assert_eq!(new_head, head(&wt.path).unwrap(), "fast-forward");
+        assert!(root.join("new.txt").exists());
+        remove_worktree(&root, &wt).unwrap();
     }
 
     #[test]
