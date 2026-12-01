@@ -53,6 +53,7 @@ fn retries_with_feedback_then_commits_on_branch() {
     // First call writes a wrong file; the resumed call fixes it.
     let d = setup(&format!(
         "#!/bin/sh\nprintf '%s\\n---\\n' \"$*\" >> \"$FAKE_LOG\"\n\
+         echo '{{\"type\":\"assistant\",\"message\":{{\"id\":\"m1\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}},\"content\":[{{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{{\"command\":\"ls\"}}}}]}}}}'\n\
          case \"$*\" in *--resume*) echo fixed > done.txt ;; *) echo broken > done.txt ;; esac\n\
          echo '{RESULT}'\n"
     ));
@@ -74,6 +75,7 @@ fn retries_with_feedback_then_commits_on_branch() {
     assert!(stdout.contains("attempts: 2"));
     assert!(stdout.contains("tokens:   2300"));
     assert!(stdout.contains("cost:     $0.0200"));
+    assert!(stdout.contains("tools:    Bash 2"));
 
     // The second call resumed the session and got only the compressed error.
     let calls = std::fs::read_to_string(&log).unwrap();
@@ -109,6 +111,13 @@ fn retries_with_feedback_then_commits_on_branch() {
     assert_eq!(names, ["run_start", "attempt", "attempt", "run_end"]);
     assert_eq!(events[1]["passed"], false);
     assert_eq!(events[3]["status"], "passed");
+
+    // Each attempt's tool call and the turn that made it are recorded.
+    let tools = &events[1]["agent"]["tools"];
+    assert_eq!(tools[0]["name"], "Bash");
+    assert_eq!(tools[0]["detail"], "Bash ls");
+    assert_eq!(tools[0]["turn"], 0);
+    assert_eq!(events[1]["agent"]["turns"][0]["tool_calls"], 1);
 }
 
 #[test]

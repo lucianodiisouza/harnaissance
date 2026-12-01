@@ -1,12 +1,13 @@
 //! `harn run "task"`: worktree, context, agent, checks, retry, commit, log.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::agent::{self, Usage};
+use crate::agent::{self, ToolCall, Usage};
 use crate::checks;
 use crate::config::Config;
 use crate::context;
@@ -37,6 +38,8 @@ pub struct Summary {
     pub commits: Vec<String>,
     pub usage: Usage,
     pub cost_usd: f64,
+    /// Every tool call made across all attempts, in order.
+    pub tools: Vec<ToolCall>,
     pub log: PathBuf,
     /// The agent's error message, for `AgentError`.
     pub error: Option<String>,
@@ -122,6 +125,7 @@ pub fn run(cwd: &Path, task: &str, cfg: &Config, base: Option<&str>) -> Result<S
         commits: Vec::new(),
         usage: Usage::default(),
         cost_usd: 0.0,
+        tools: Vec::new(),
         log: log.path.clone(),
         error: None,
     };
@@ -143,6 +147,7 @@ pub fn run(cwd: &Path, task: &str, cfg: &Config, base: Option<&str>) -> Result<S
         let res = agent::run(&wt.path, &cfg.agent, &req, true)?;
         summary.usage.add(&res.usage);
         summary.cost_usd += res.total_cost_usd;
+        summary.tools.extend(res.tools.iter().cloned());
         if res.session_id.is_some() {
             session = res.session_id.clone();
         }
@@ -189,6 +194,33 @@ pub fn run(cwd: &Path, task: &str, cfg: &Config, base: Option<&str>) -> Result<S
     Ok(summary)
 }
 
+/// Tool call counts by name across all attempts, most used first, e.g.
+/// `Bash 8, Read 5, Edit 4 (2 failed)`.
+fn tool_summary(tools: &[ToolCall]) -> String {
+    let mut counts: HashMap<&str, (u32, u32)> = HashMap::new();
+    for t in tools {
+        let e = counts.entry(t.name.as_str()).or_default();
+        e.0 += 1;
+        if t.is_error {
+            e.1 += 1;
+        }
+    }
+    let mut counts: Vec<(&str, u32, u32)> =
+        counts.into_iter().map(|(n, (c, f))| (n, c, f)).collect();
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    counts
+        .into_iter()
+        .map(|(name, count, failed)| {
+            if failed > 0 {
+                format!("{name} {count} ({failed} failed)")
+            } else {
+                format!("{name} {count}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Human-readable summary printed at the end of a run.
 pub fn render(s: &Summary) -> String {
     let status = match s.status {
@@ -210,6 +242,9 @@ pub fn render(s: &Summary) -> String {
     );
     for c in &s.commits {
         out.push_str(&format!("commit:   {}\n", &c[..c.len().min(12)]));
+    }
+    if !s.tools.is_empty() {
+        out.push_str(&format!("tools:    {}\n", tool_summary(&s.tools)));
     }
     if let Some(e) = &s.error {
         out.push_str(&format!("error:    {e}\n"));
@@ -245,5 +280,35 @@ mod tests {
         assert!(p.contains("- `cargo test`\n"));
         assert!(p.contains("branch `harn/x`"));
         assert!(p.ends_with("CTX"));
+    }
+
+    #[test]
+    fn render_lists_tool_counts_most_used_first() {
+        let tool = |name: &str, is_error: bool| ToolCall {
+            turn: 0,
+            name: name.into(),
+            detail: String::new(),
+            is_error,
+        };
+        let s = Summary {
+            status: Status::Passed,
+            task: "t".into(),
+            branch: "harn/t".into(),
+            worktree: PathBuf::from("/wt"),
+            base: "main".into(),
+            attempts: 1,
+            commits: Vec::new(),
+            usage: Usage::default(),
+            cost_usd: 0.0,
+            tools: vec![tool("Bash", false), tool("Edit", true), tool("Bash", false)],
+            log: PathBuf::from("/log.jsonl"),
+            error: None,
+        };
+        assert!(render(&s).contains("tools:    Bash 2, Edit 1 (1 failed)\n"));
+        assert!(!render(&Summary {
+            tools: Vec::new(),
+            ..s
+        })
+        .contains("tools:"));
     }
 }

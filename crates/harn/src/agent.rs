@@ -5,6 +5,7 @@
 //! `stream-json` events it prints: each one goes to the live feed on stderr, and
 //! the final `result` event carries usage and cost.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -12,6 +13,7 @@ use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::config::AgentConfig;
 
@@ -35,6 +37,108 @@ pub struct AgentResult {
     pub usage: Usage,
     #[serde(default, skip_deserializing)]
     pub duration_ms: u128,
+    /// Every `tool_use` block seen in the stream, in order.
+    #[serde(default, skip_deserializing)]
+    pub tools: Vec<ToolCall>,
+    /// One entry per assistant message (model turn), in order.
+    #[serde(default, skip_deserializing)]
+    pub turns: Vec<Turn>,
+}
+
+/// One `tool_use` block from the agent's stream, matched with its result.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    /// Index into `AgentResult::turns` of the message that made this call.
+    pub turn: usize,
+    pub name: String,
+    pub detail: String,
+    pub is_error: bool,
+}
+
+/// One assistant message (model turn): its token usage and how many tool
+/// calls it made.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Turn {
+    #[serde(flatten)]
+    pub usage: Usage,
+    pub tool_calls: u32,
+}
+
+/// Builds `AgentResult::tools` and `AgentResult::turns` from the
+/// `stream-json` events of one agent call, one event at a time.
+#[derive(Debug, Default)]
+pub struct Collector {
+    pub tools: Vec<ToolCall>,
+    pub turns: Vec<Turn>,
+    pub result: Option<AgentResult>,
+    turn_by_message_id: HashMap<String, usize>,
+    tool_by_id: HashMap<String, usize>,
+}
+
+impl Collector {
+    pub fn push(&mut self, event: &Value) {
+        match event["type"].as_str() {
+            Some("assistant") => self.push_assistant(event),
+            Some("user") => self.push_user(event),
+            Some("result") => {
+                if let Ok(r) = serde_json::from_value::<AgentResult>(event.clone()) {
+                    self.result = Some(r);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn push_assistant(&mut self, event: &Value) {
+        let message = &event["message"];
+        let id = message["id"].as_str().unwrap_or_default().to_string();
+        let turn = match self.turn_by_message_id.get(&id) {
+            Some(&i) => i,
+            None => {
+                let i = self.turns.len();
+                self.turns.push(Turn::default());
+                self.turn_by_message_id.insert(id, i);
+                i
+            }
+        };
+        if !message["usage"].is_null() {
+            if let Ok(usage) = serde_json::from_value::<Usage>(message["usage"].clone()) {
+                self.turns[turn].usage = usage;
+            }
+        }
+        for block in message["content"].as_array().into_iter().flatten() {
+            if block["type"] != "tool_use" {
+                continue;
+            }
+            let tool_id = block["id"].as_str().unwrap_or_default().to_string();
+            if self.tool_by_id.contains_key(&tool_id) {
+                continue;
+            }
+            let name = block["name"].as_str().unwrap_or("tool").to_string();
+            let detail = crate::feed::tool_detail(block);
+            let idx = self.tools.len();
+            self.tools.push(ToolCall {
+                turn,
+                name,
+                detail,
+                is_error: false,
+            });
+            self.tool_by_id.insert(tool_id, idx);
+            self.turns[turn].tool_calls += 1;
+        }
+    }
+
+    fn push_user(&mut self, event: &Value) {
+        for block in event["message"]["content"].as_array().into_iter().flatten() {
+            if block["type"] != "tool_result" {
+                continue;
+            }
+            let tool_id = block["tool_use_id"].as_str().unwrap_or_default();
+            if let Some(&idx) = self.tool_by_id.get(tool_id) {
+                self.tools[idx].is_error = block["is_error"] == true;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -162,28 +266,30 @@ pub fn run(dir: &Path, cfg: &AgentConfig, req: &Request, live: bool) -> Result<A
                 cfg.command
             )
         })?;
-    let mut result = None;
+    let mut collector = Collector::default();
     let stdout = child.stdout.take().context("agent stdout")?;
     for line in BufReader::new(stdout).lines() {
         let line = line?;
-        if let Some(r) = parse_result(&line) {
-            result = Some(r);
-        } else if live {
-            if let Ok(event) = serde_json::from_str(&line) {
-                for l in crate::feed::render(&event) {
-                    eprintln!("{l}");
-                }
+        let Ok(event) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        collector.push(&event);
+        if live {
+            for l in crate::feed::render(&event) {
+                eprintln!("{l}");
             }
         }
     }
     let status = child.wait()?;
-    let Some(mut res) = result else {
+    let Some(mut res) = collector.result else {
         bail!(
             "agent did not print a JSON result (exit {:?})",
             status.code()
         );
     };
     res.duration_ms = start.elapsed().as_millis();
+    res.tools = collector.tools;
+    res.turns = collector.turns;
     Ok(res)
 }
 
@@ -284,5 +390,60 @@ mod tests {
             ..Usage::default()
         });
         assert_eq!(u.total(), 6);
+    }
+
+    #[test]
+    fn collector_tracks_tools_and_turns_and_dedupes_messages() {
+        use serde_json::json;
+
+        let events = [
+            // First event for message m1: no tool use yet.
+            json!({"type": "assistant", "message": {"id": "m1", "usage": {"input_tokens": 10, "output_tokens": 5}, "content": [
+                {"type": "text", "text": "thinking"},
+            ]}}),
+            // Same message id, now with a tool call and updated usage: harn
+            // should update the existing turn rather than add a new one.
+            json!({"type": "assistant", "message": {"id": "m1", "usage": {"input_tokens": 10, "output_tokens": 20}, "content": [
+                {"type": "text", "text": "thinking"},
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "cargo test"}},
+            ]}}),
+            json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "t1", "is_error": true, "content": "boom"},
+            ]}}),
+            json!({"type": "assistant", "message": {"id": "m2", "usage": {"input_tokens": 2, "output_tokens": 3}, "content": [
+                {"type": "tool_use", "id": "t2", "name": "Read", "input": {"file_path": "src/main.rs"}},
+            ]}}),
+            serde_json::from_str::<Value>(SAMPLE).unwrap(),
+        ];
+
+        let mut c = Collector::default();
+        for e in &events {
+            c.push(e);
+        }
+
+        assert_eq!(c.turns.len(), 2);
+        assert_eq!(c.turns[0].usage.output_tokens, 20);
+        assert_eq!(c.turns[0].tool_calls, 1);
+        assert_eq!(c.turns[1].tool_calls, 1);
+
+        assert_eq!(
+            c.tools,
+            [
+                ToolCall {
+                    turn: 0,
+                    name: "Bash".into(),
+                    detail: "Bash cargo test".into(),
+                    is_error: true,
+                },
+                ToolCall {
+                    turn: 1,
+                    name: "Read".into(),
+                    detail: "Read src/main.rs".into(),
+                    is_error: false,
+                },
+            ]
+        );
+
+        assert_eq!(c.result.unwrap().session_id.as_deref(), Some("abc"));
     }
 }

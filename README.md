@@ -68,6 +68,8 @@ When `harn` itself runs inside a Claude Code session (`CLAUDECODE` is set), it r
 
 Each run writes `.harn/runs/<unix-ms>-<slug>.jsonl` with `run_start`, one `attempt` per try (agent usage and cost, each check's result and compressed errors, commit) and `run_end` (the summary). `.harn/` is added to `.git/info/exclude`, so it never shows up in `git status`.
 
+Each attempt's agent result also carries `tools` (every tool call the agent made, with the model turn that made it, a one-line detail and whether it failed) and `turns` (one entry per model turn, with its token usage and how many tool calls it made), so you can see where turns and tokens go. The run's summary prints a `tools:` line with call counts by name, most used first.
+
 ## `harn eval`
 
 ```sh

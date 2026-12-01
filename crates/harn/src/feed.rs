@@ -35,6 +35,12 @@ fn text_line(text: &str) -> Option<String> {
 }
 
 fn tool_line(block: &Value) -> String {
+    clip(&format!("  → {}", tool_detail(block)))
+}
+
+/// A one-line summary of a `tool_use` block: its name plus the first line of
+/// whichever "what it's doing" field is present, e.g. `Bash cargo test`.
+pub fn tool_detail(block: &Value) -> String {
     let name = block["name"].as_str().unwrap_or("tool");
     let input = &block["input"];
     let detail = [
@@ -48,7 +54,9 @@ fn tool_line(block: &Value) -> String {
     .iter()
     .find_map(|k| input[*k].as_str())
     .unwrap_or("");
-    clip(format!("  → {name} {}", first_line(detail)).trim_end())
+    format!("{name} {}", first_line(detail))
+        .trim_end()
+        .to_string()
 }
 
 fn result_text(block: &Value) -> String {
