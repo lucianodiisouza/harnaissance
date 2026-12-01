@@ -30,6 +30,8 @@ pub struct App {
     running: Mutex<HashSet<String>>,
     /// The latest feed line of each project chat session that is answering.
     live: Mutex<HashMap<String, String>>,
+    /// The reply each chat session is writing right now.
+    drafts: Mutex<HashMap<String, String>>,
     /// Set when an agent hit the provider's usage limit: no card starts
     /// until then.
     pause: Mutex<Pause>,
@@ -85,6 +87,7 @@ impl App {
             lock: Mutex::new(()),
             running: Mutex::new(HashSet::new()),
             live: Mutex::new(HashMap::new()),
+            drafts: Mutex::new(HashMap::new()),
             pause: Mutex::new(Pause::default()),
             this: std::sync::OnceLock::new(),
         });
@@ -590,6 +593,7 @@ impl App {
                     if !reply.is_empty() {
                         let _ = sessions.post(sid, &ChatEntry::new("harn", "message", reply));
                     }
+                    self.drafts.lock().unwrap().remove(sid);
                     let mut lines = Vec::new();
                     for a in actions {
                         match self.apply(p, a) {
@@ -614,6 +618,7 @@ impl App {
             }
         }
         self.live.lock().unwrap().remove(sid);
+        self.drafts.lock().unwrap().remove(sid);
         let _g = self.lock.lock().unwrap();
         if let Ok(Some(mut s)) = sessions.get(sid) {
             s.busy = false;
@@ -640,25 +645,35 @@ impl App {
         });
         let max = self.reg.settings()?.max_parallel;
         let system = assistant::system_prompt(&p.name, &cfg, max, &snapshot);
-        let mut on_feed = |line: &str| {
-            self.live
-                .lock()
-                .unwrap()
-                .insert(session.id.clone(), line.trim_start().to_string());
+        let mut draft = agent::Draft::default();
+        let mut on_event = |event: &Value| {
+            for line in crate::feed::render(event) {
+                self.live
+                    .lock()
+                    .unwrap()
+                    .insert(session.id.clone(), line.trim_start().to_string());
+            }
+            if draft.push(event) {
+                let shown = assistant::visible_draft(&draft.text).to_string();
+                self.drafts
+                    .lock()
+                    .unwrap()
+                    .insert(session.id.clone(), shown);
+            }
         };
         let req = agent::Request {
             prompt: text,
             system: &system,
             resume: session.claude_session.as_deref(),
         };
-        let res = agent::run(&p.path, &acfg.agent, &req, &mut on_feed)?;
+        let res = agent::run_streaming(&p.path, &acfg.agent, &req, &mut on_event)?;
         // A session the CLI no longer has: start over, with this message.
         if res.is_error && req.resume.is_some() && res.num_turns == 0 {
             let fresh = agent::Request {
                 resume: None,
                 ..req
             };
-            return agent::run(&p.path, &acfg.agent, &fresh, &mut on_feed);
+            return agent::run_streaming(&p.path, &acfg.agent, &fresh, &mut on_event);
         }
         Ok(res)
     }
@@ -893,8 +908,12 @@ impl App {
             (Get, ["api", "projects", id, "sessions", sid]) => {
                 let sessions = Sessions::open(&self.project(id)?.path);
                 let s = sessions.get(sid)?.ok_or_else(not_found)?;
+                // The draft before the entries: the reply is posted before
+                // its draft is dropped, so a read never misses both.
+                let draft = self.drafts.lock().unwrap().get(*sid).cloned();
                 let live = self.live.lock().unwrap().get(*sid).cloned();
-                Ok(json!({ "session": s, "entries": sessions.entries(sid)?, "live": live }))
+                let entries = sessions.entries(sid)?;
+                Ok(json!({ "session": s, "entries": entries, "live": live, "draft": draft }))
             }
             (Post, ["api", "projects", id, "sessions", sid]) => self.ask(id, Some(sid), body),
             (Delete, ["api", "projects", id, "sessions", sid]) => {

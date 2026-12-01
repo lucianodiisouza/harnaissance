@@ -197,7 +197,32 @@ pub fn agent_config(cfg: &Config) -> Config {
     let mut c = cfg.clone();
     c.agent.permission_mode = "default".into();
     c.agent.allowed_tools = READ_ONLY_TOOLS.iter().map(|s| s.to_string()).collect();
+    // Text deltas, so the chat shows the reply while it is written.
+    let partial = "--include-partial-messages".to_string();
+    if !c.agent.extra_args.contains(&partial) {
+        c.agent.extra_args.push(partial);
+    }
     c
+}
+
+/// What the chat shows of a reply still being written: the text before the
+/// actions line, which the person never sees.
+pub fn visible_draft(text: &str) -> &str {
+    match text.find(ACTIONS_MARKER) {
+        Some(i) => text[..i].trim_end(),
+        None => {
+            // A marker still arriving ("ACT") stays hidden too.
+            let tail = text.rsplit('\n').next().unwrap_or("");
+            if !tail.is_empty()
+                && ACTIONS_MARKER.starts_with(tail.trim_start())
+                && tail.trim_start().len() >= 2
+            {
+                text[..text.len() - tail.len()].trim_end()
+            } else {
+                text
+            }
+        }
+    }
 }
 
 /// One line per card, grouped by column, for the system prompt.
@@ -314,6 +339,17 @@ pub fn system_prompt(project: &str, cfg: &Config, max_parallel: u32, snapshot: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_draft_hides_the_actions_line() {
+        assert_eq!(
+            visible_draft("Two cards.\n\nACTIONS: [{\"do\""),
+            "Two cards."
+        );
+        assert_eq!(visible_draft("Two cards.\nAC"), "Two cards.");
+        assert_eq!(visible_draft("Two cards.\nA"), "Two cards.\nA");
+        assert_eq!(visible_draft("All good"), "All good");
+    }
 
     #[test]
     fn splits_the_reply_from_its_actions() {

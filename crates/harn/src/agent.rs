@@ -310,6 +310,72 @@ pub fn run_limited(
     total: Duration,
     idle: Duration,
 ) -> Result<AgentResult> {
+    let mut on_event = |event: &Value| {
+        for l in crate::feed::render(event) {
+            on_feed(&l);
+        }
+    };
+    run_events(dir, cfg, req, &mut on_event, total, idle)
+}
+
+/// Like [`run`], handing over every `stream-json` event as it arrives
+/// instead of rendered feed lines.
+pub fn run_streaming(
+    dir: &Path,
+    cfg: &AgentConfig,
+    req: &Request,
+    on_event: &mut dyn FnMut(&Value),
+) -> Result<AgentResult> {
+    let min = |m: u64| Duration::from_secs(m * 60);
+    run_events(
+        dir,
+        cfg,
+        req,
+        on_event,
+        min(cfg.timeout_minutes),
+        min(cfg.idle_minutes),
+    )
+}
+
+/// The text of the message being written, from the partial-message events
+/// `--include-partial-messages` adds. A new message (after a tool call)
+/// starts over, so it ends as the text of the last one: the reply.
+#[derive(Debug, Default)]
+pub struct Draft {
+    pub text: String,
+}
+
+impl Draft {
+    /// Feeds one event; true when the text changed.
+    pub fn push(&mut self, event: &Value) -> bool {
+        if event["type"] != "stream_event" {
+            return false;
+        }
+        let e = &event["event"];
+        match e["type"].as_str() {
+            Some("message_start") => {
+                let had = !self.text.is_empty();
+                self.text.clear();
+                had
+            }
+            Some("content_block_delta") if e["delta"]["type"] == "text_delta" => {
+                let t = e["delta"]["text"].as_str().unwrap_or("");
+                self.text.push_str(t);
+                !t.is_empty()
+            }
+            _ => false,
+        }
+    }
+}
+
+fn run_events(
+    dir: &Path,
+    cfg: &AgentConfig,
+    req: &Request,
+    on_event: &mut dyn FnMut(&Value),
+    total: Duration,
+    idle: Duration,
+) -> Result<AgentResult> {
     let start = Instant::now();
     let mut cmd = Command::new(&cfg.command);
     for var in inherited_session_vars(std::env::vars(), &cfg.keep_env) {
@@ -351,9 +417,7 @@ pub fn run_limited(
                     continue;
                 };
                 collector.push(&event);
-                for l in crate::feed::render(&event) {
-                    on_feed(&l);
-                }
+                on_event(&event);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -397,6 +461,26 @@ pub fn run_limited(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn draft_keeps_the_text_of_the_last_message() {
+        let ev = |e: Value| json!({ "type": "stream_event", "event": e });
+        let delta = |t: &str| {
+            ev(
+                json!({ "type": "content_block_delta", "delta": { "type": "text_delta", "text": t } }),
+            )
+        };
+        let mut d = Draft::default();
+        assert!(!d.push(&ev(json!({ "type": "message_start" }))));
+        assert!(d.push(&delta("Let me look")));
+        assert!(!d.push(&json!({ "type": "assistant", "message": {} })));
+        assert!(d.push(&ev(json!({ "type": "message_start" }))));
+        assert!(d.push(&delta("It has ")));
+        assert!(d.push(&delta("two cards.")));
+        assert!(!d.push(&ev(json!({ "type": "content_block_delta", "delta": { "type": "input_json_delta", "partial_json": "{" } }))));
+        assert_eq!(d.text, "It has two cards.");
+    }
 
     const SAMPLE: &str = r#"{"type":"result","subtype":"success","is_error":false,"num_turns":4,"result":"Done.","session_id":"abc","total_cost_usd":0.0123,"usage":{"input_tokens":10,"output_tokens":200,"cache_creation_input_tokens":1000,"cache_read_input_tokens":5000,"service_tier":"standard"},"extra":1}"#;
 
