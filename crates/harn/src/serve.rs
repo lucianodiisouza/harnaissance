@@ -1,0 +1,591 @@
+//! `harn serve`: an HTTP API over projects, their boards, runs and evals, and
+//! a worker that takes Ready tasks in order and runs them, up to
+//! `max_parallel` agents at once across all projects.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{anyhow, Result};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tiny_http::{Header, Method, Request, Response, Server};
+
+use crate::board::{Board, Column, Task};
+use crate::config::{self, Config};
+use crate::git;
+use crate::projects::{Project, Registry, Settings};
+use crate::run::{self, Status};
+use crate::runs;
+
+pub struct App {
+    pub reg: Registry,
+    /// Serializes every read-modify-write of task files.
+    lock: Mutex<()>,
+    /// Ids of tasks whose agent is running in this process.
+    running: Mutex<HashSet<String>>,
+}
+
+/// An HTTP error: status code and message.
+struct Fail(u16, String);
+
+impl From<anyhow::Error> for Fail {
+    fn from(e: anyhow::Error) -> Self {
+        Fail(500, format!("{e:#}"))
+    }
+}
+
+fn bad(msg: impl Into<String>) -> Fail {
+    Fail(400, msg.into())
+}
+fn conflict(msg: impl Into<String>) -> Fail {
+    Fail(409, msg.into())
+}
+fn not_found() -> Fail {
+    Fail(404, "not found".into())
+}
+
+type Reply = std::result::Result<Value, Fail>;
+
+impl App {
+    pub fn new(home: PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            reg: Registry::new(home),
+            lock: Mutex::new(()),
+            running: Mutex::new(HashSet::new()),
+        })
+    }
+
+    /// Tasks left in Running by a previous server go to Failed.
+    pub fn recover(&self) -> Result<()> {
+        let _g = self.lock.lock().unwrap();
+        for p in self.reg.list()? {
+            let board = Board::open(&p.path);
+            for mut t in board.list()? {
+                if t.column == Column::Running {
+                    t.column = Column::Failed;
+                    t.error = Some("interrupted: the server stopped while this task ran".into());
+                    board.save(&mut t)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn find(&self, id: &str) -> Result<Option<(Project, Board, Task)>> {
+        for p in self.reg.list()? {
+            let board = Board::open(&p.path);
+            if let Some(t) = board.get(id)? {
+                return Ok(Some((p, board, t)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Loads task `id` from `project`, applies `f` and saves it, under the lock.
+    /// Does nothing if the task was deleted meanwhile.
+    fn update(&self, project: &Project, id: &str, f: impl FnOnce(&mut Task)) -> Result<()> {
+        let _g = self.lock.lock().unwrap();
+        let board = Board::open(&project.path);
+        if let Some(mut t) = board.get(id)? {
+            f(&mut t);
+            board.save(&mut t)?;
+        }
+        Ok(())
+    }
+
+    /// Starts Ready tasks while there are free slots. Returns how many started.
+    pub fn tick(self: &Arc<Self>) -> Result<usize> {
+        let max = self.reg.settings()?.max_parallel as usize;
+        let free = max.saturating_sub(self.running.lock().unwrap().len());
+        if free == 0 {
+            return Ok(0);
+        }
+        let mut picked = Vec::new();
+        {
+            let _g = self.lock.lock().unwrap();
+            let mut ready = Vec::new();
+            for p in self.reg.list()? {
+                for t in Board::open(&p.path).list()? {
+                    if t.column == Column::Ready {
+                        ready.push((p.clone(), t));
+                    }
+                }
+            }
+            ready.sort_by(|a, b| {
+                a.1.order
+                    .total_cmp(&b.1.order)
+                    .then(a.1.created_at.cmp(&b.1.created_at))
+            });
+            for (p, mut t) in ready.into_iter().take(free) {
+                t.column = Column::Running;
+                t.error = None;
+                Board::open(&p.path).save(&mut t)?;
+                self.running.lock().unwrap().insert(t.id.clone());
+                picked.push((p, t));
+            }
+        }
+        let n = picked.len();
+        for (p, t) in picked {
+            let app = Arc::clone(self);
+            std::thread::spawn(move || app.run_task(&p, &t));
+        }
+        Ok(n)
+    }
+
+    fn run_task(&self, p: &Project, task: &Task) {
+        let outcome = Config::load(&p.path).and_then(|cfg| {
+            run::run_observed(&p.path, &task.prompt(), &cfg, None, &mut |s| {
+                let log = s.log.file_name().map(|n| n.to_string_lossy().into_owned());
+                let _ = self.update(p, &task.id, |t| {
+                    t.branch = Some(s.branch.clone());
+                    t.worktree = Some(s.worktree.clone());
+                    t.base = Some(s.base.clone());
+                    t.runs.extend(log);
+                });
+            })
+        });
+        let _ = self.update(p, &task.id, |t| match outcome {
+            Ok(s) => {
+                t.attempts += s.attempts;
+                t.tokens += s.usage.total();
+                t.cost_usd += s.cost_usd;
+                if s.status == Status::Passed {
+                    t.column = Column::Review;
+                    t.error = None;
+                } else {
+                    t.column = Column::Failed;
+                    t.error = Some(s.error.unwrap_or_else(|| {
+                        format!("checks still failing after {} attempts", s.attempts)
+                    }));
+                }
+            }
+            Err(e) => {
+                t.column = Column::Failed;
+                t.error = Some(format!("{e:#}"));
+            }
+        });
+        self.running.lock().unwrap().remove(&task.id);
+    }
+
+    // ---- HTTP ---------------------------------------------------------------
+
+    pub fn handle(&self, method: &Method, url: &str, body: &str) -> (u16, Value) {
+        match self.route(method, url, body) {
+            Ok(v) => (200, v),
+            Err(Fail(code, msg)) => (code, json!({ "error": msg })),
+        }
+    }
+
+    fn route(&self, method: &Method, url: &str, body: &str) -> Reply {
+        let (path, query) = url.split_once('?').unwrap_or((url, ""));
+        let seg: Vec<String> = path
+            .trim_matches('/')
+            .split('/')
+            .map(percent_decode)
+            .collect();
+        let seg: Vec<&str> = seg.iter().map(String::as_str).collect();
+        use Method::*;
+        match (method, seg.as_slice()) {
+            (Get, ["api", "projects"]) => self.projects(),
+            (Post, ["api", "projects"]) => self.add_project(body),
+            (Delete, ["api", "projects", id]) => {
+                if self.reg.remove(id)? {
+                    Ok(json!({ "ok": true }))
+                } else {
+                    Err(not_found())
+                }
+            }
+            (Get, ["api", "projects", id, "config"]) => {
+                let p = self.project(id)?;
+                let text =
+                    std::fs::read_to_string(p.path.join(config::FILE_NAME)).unwrap_or_default();
+                Ok(json!({ "text": text, "file": config::FILE_NAME }))
+            }
+            (Put, ["api", "projects", id, "config"]) => {
+                let p = self.project(id)?;
+                let text = parse::<TextBody>(body)?.text;
+                Config::parse(&text).map_err(|e| bad(format!("{e:#}")))?;
+                std::fs::write(p.path.join(config::FILE_NAME), &text)
+                    .map_err(anyhow::Error::from)?;
+                Ok(json!({ "ok": true }))
+            }
+            (Get, ["api", "projects", id, "runs"]) => {
+                let p = self.project(id)?;
+                let dir = runs::runs_dir(&p.path);
+                let list: Vec<Value> = runs::list_jsonl(&dir)
+                    .into_iter()
+                    .filter_map(|n| {
+                        let path = dir.join(&n);
+                        runs::read_jsonl(&path)
+                            .ok()
+                            .map(|e| runs::summary(&path, &e))
+                    })
+                    .collect();
+                Ok(json!(list))
+            }
+            (Get, ["api", "projects", id, "runs", log]) => {
+                let p = self.project(id)?;
+                runs::detail(&p.path, log)?.ok_or_else(not_found)
+            }
+            (Get, ["api", "projects", id, "evals"]) => {
+                Ok(json!(runs::evals(&self.project(id)?.path)?))
+            }
+            (Get, ["api", "settings"]) => Ok(json!(self.reg.settings()?)),
+            (Put, ["api", "settings"]) => {
+                let s: Settings = parse(body)?;
+                self.reg
+                    .save_settings(&s)
+                    .map_err(|e| bad(format!("{e:#}")))?;
+                Ok(json!(s))
+            }
+            (Get, ["api", "tasks"]) => self.tasks(query_param(query, "project").as_deref()),
+            (Post, ["api", "tasks"]) => self.create_task(body),
+            (Get, ["api", "tasks", id]) => Ok(json!(self.task(id)?.2)),
+            (Patch, ["api", "tasks", id]) => self.patch_task(id, body),
+            (Delete, ["api", "tasks", id]) => self.delete_task(id),
+            (Get, ["api", "tasks", id, "diff"]) => {
+                let (p, _, t) = self.task(id)?;
+                let (Some(base), Some(branch)) = (&t.base, &t.branch) else {
+                    return Err(conflict("this task has no branch yet"));
+                };
+                let (stat, patch) = git::diff(&p.path, base, branch)?;
+                Ok(json!({ "stat": stat, "patch": patch }))
+            }
+            (Post, ["api", "tasks", id, "merge"]) => self.merge_task(id),
+            (Post, ["api", "tasks", id, "discard"]) => self.discard_task(id),
+            _ => Err(not_found()),
+        }
+    }
+
+    fn project(&self, id: &str) -> std::result::Result<Project, Fail> {
+        self.reg.get(id)?.ok_or_else(not_found)
+    }
+
+    fn task(&self, id: &str) -> std::result::Result<(Project, Board, Task), Fail> {
+        self.find(id)?.ok_or_else(not_found)
+    }
+
+    fn projects(&self) -> Reply {
+        let mut out = Vec::new();
+        for p in self.reg.list()? {
+            let tasks = Board::open(&p.path).list()?;
+            let count = |c: Column| tasks.iter().filter(|t| t.column == c).count();
+            out.push(json!({
+                "id": p.id, "name": p.name, "path": p.path,
+                "counts": {
+                    "backlog": count(Column::Backlog), "ready": count(Column::Ready),
+                    "running": count(Column::Running), "review": count(Column::Review),
+                    "done": count(Column::Done), "failed": count(Column::Failed),
+                },
+            }));
+        }
+        Ok(json!(out))
+    }
+
+    fn add_project(&self, body: &str) -> Reply {
+        #[derive(Deserialize)]
+        struct B {
+            path: String,
+            name: Option<String>,
+        }
+        let b: B = parse(body)?;
+        let path = expand_home(b.path.trim());
+        let p = self
+            .reg
+            .add(&path, b.name.as_deref())
+            .map_err(|e| bad(format!("{e:#}")))?;
+        Ok(json!(p))
+    }
+
+    fn tasks(&self, project: Option<&str>) -> Reply {
+        let _g = self.lock.lock().unwrap();
+        let mut out = Vec::new();
+        for p in self.reg.list()? {
+            if project.is_some_and(|id| id != p.id && id != "all") {
+                continue;
+            }
+            out.extend(Board::open(&p.path).list()?);
+        }
+        out.sort_by(|a, b| a.order.total_cmp(&b.order));
+        Ok(json!(out))
+    }
+
+    fn create_task(&self, body: &str) -> Reply {
+        #[derive(Deserialize)]
+        struct B {
+            project: String,
+            title: String,
+            #[serde(default)]
+            body: String,
+            column: Option<Column>,
+        }
+        let b: B = parse(body)?;
+        if b.title.trim().is_empty() {
+            return Err(bad("title is required"));
+        }
+        let column = b.column.unwrap_or(Column::Backlog);
+        if !column.is_manual() {
+            return Err(bad("new tasks go to backlog or ready"));
+        }
+        let p = self.project(&b.project)?;
+        let _g = self.lock.lock().unwrap();
+        let board = Board::open(&p.path);
+        let mut t = Task::new(&p.id, &b.title, &b.body, column, board.next_order(column)?);
+        board.save(&mut t)?;
+        Ok(json!(t))
+    }
+
+    fn patch_task(&self, id: &str, body: &str) -> Reply {
+        #[derive(Deserialize)]
+        struct B {
+            title: Option<String>,
+            body: Option<String>,
+            column: Option<Column>,
+            order: Option<f64>,
+        }
+        let b: B = parse(body)?;
+        let _g = self.lock.lock().unwrap();
+        let (p, board, mut t) = self.task(id)?;
+        let editable = matches!(t.column, Column::Backlog | Column::Ready | Column::Failed);
+        if (b.title.is_some() || b.body.is_some()) && !editable {
+            return Err(conflict(
+                "only backlog, ready and failed tasks can be edited",
+            ));
+        }
+        if let Some(title) = b.title {
+            if title.trim().is_empty() {
+                return Err(bad("title is required"));
+            }
+            t.title = title.trim().into();
+        }
+        if let Some(text) = b.body {
+            t.body = text.trim().into();
+        }
+        if let Some(col) = b.column.filter(|c| *c != t.column) {
+            if !col.is_manual() {
+                return Err(conflict(
+                    "cards move to running, review and done on their own",
+                ));
+            }
+            match t.column {
+                Column::Backlog | Column::Ready => {}
+                Column::Failed => clear_branch(&p, &mut t)?,
+                _ => {
+                    return Err(conflict(
+                        format!("a {:?} card cannot be moved by hand", t.column).to_lowercase(),
+                    ))
+                }
+            }
+            t.column = col;
+        }
+        if let Some(o) = b.order {
+            t.order = o;
+        }
+        board.save(&mut t)?;
+        Ok(json!(t))
+    }
+
+    fn delete_task(&self, id: &str) -> Reply {
+        let _g = self.lock.lock().unwrap();
+        let (p, board, mut t) = self.task(id)?;
+        if t.column == Column::Running {
+            return Err(conflict("the task is running"));
+        }
+        if t.column != Column::Done {
+            clear_branch(&p, &mut t)?;
+        }
+        board.delete(id)?;
+        Ok(json!({ "ok": true }))
+    }
+
+    fn merge_task(&self, id: &str) -> Reply {
+        let _g = self.lock.lock().unwrap();
+        let (p, board, mut t) = self.task(id)?;
+        if t.column != Column::Review {
+            return Err(conflict("only tasks in review can be merged"));
+        }
+        let branch = t.branch.clone().ok_or_else(|| conflict("no branch"))?;
+        let head = git::merge(&p.path, &branch).map_err(|e| conflict(format!("{e:#}")))?;
+        if let Some(wt) = t.worktree.take() {
+            let _ = git::git(
+                &p.path,
+                &["worktree", "remove", "--force", &wt.to_string_lossy()],
+            );
+        }
+        let _ = git::git(&p.path, &["branch", "-D", &branch]);
+        t.column = Column::Done;
+        t.order = board.next_order(Column::Done)?;
+        board.save(&mut t)?;
+        Ok(json!({ "task": t, "head": head }))
+    }
+
+    fn discard_task(&self, id: &str) -> Reply {
+        let _g = self.lock.lock().unwrap();
+        let (p, board, mut t) = self.task(id)?;
+        if !matches!(t.column, Column::Review | Column::Failed) {
+            return Err(conflict("only tasks in review or failed can be discarded"));
+        }
+        clear_branch(&p, &mut t)?;
+        t.column = Column::Backlog;
+        t.order = board.next_order(Column::Backlog)?;
+        board.save(&mut t)?;
+        Ok(json!(t))
+    }
+}
+
+/// Removes the task's worktree and branch, if any, keeping its run history.
+fn clear_branch(p: &Project, t: &mut Task) -> Result<()> {
+    if let Some(wt) = t.worktree.take() {
+        if wt.exists() {
+            git::git(
+                &p.path,
+                &["worktree", "remove", "--force", &wt.to_string_lossy()],
+            )?;
+        }
+    }
+    if let Some(b) = t.branch.take() {
+        let _ = git::git(&p.path, &["branch", "-D", &b]);
+    }
+    t.base = None;
+    t.error = None;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct TextBody {
+    text: String,
+}
+
+fn parse<T: for<'de> Deserialize<'de>>(body: &str) -> std::result::Result<T, Fail> {
+    serde_json::from_str(body).map_err(|e| bad(format!("invalid JSON body: {e}")))
+}
+
+fn expand_home(p: &str) -> PathBuf {
+    match (p.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => PathBuf::from(p),
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| percent_decode(v))
+}
+
+fn content_type(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") => "text/javascript",
+        Some("css") => "text/css",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("json") => "application/json",
+        Some("woff2") => "font/woff2",
+        _ => "application/octet-stream",
+    }
+}
+
+fn header(k: &str, v: &str) -> Header {
+    Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap()
+}
+
+fn respond(app: &App, web: Option<&Path>, mut req: Request) {
+    let url = req.url().to_string();
+    if url.starts_with("/api/") {
+        let mut body = String::new();
+        let _ = req.as_reader().read_to_string(&mut body);
+        let (code, value) = app.handle(req.method(), &url, &body);
+        let res = Response::from_string(value.to_string())
+            .with_status_code(code)
+            .with_header(header("Content-Type", "application/json"))
+            .with_header(header("Cache-Control", "no-store"));
+        let _ = req.respond(res);
+        return;
+    }
+    let Some(web) = web else {
+        let _ = req.respond(Response::from_string("harn serve: API only").with_status_code(404));
+        return;
+    };
+    let rel = url.split('?').next().unwrap_or("/").trim_start_matches('/');
+    let mut file = web.join(if rel.is_empty() || rel.contains("..") {
+        "index.html"
+    } else {
+        rel
+    });
+    if !file.is_file() {
+        file = web.join("index.html");
+    }
+    match std::fs::read(&file) {
+        Ok(bytes) => {
+            let res =
+                Response::from_data(bytes).with_header(header("Content-Type", content_type(&file)));
+            let _ = req.respond(res);
+        }
+        Err(_) => {
+            let _ = req.respond(Response::from_string("not found").with_status_code(404));
+        }
+    }
+}
+
+/// Runs the server until the process is stopped.
+pub fn serve(addr: &str, home: PathBuf, web: Option<PathBuf>) -> Result<()> {
+    let app = App::new(home);
+    app.recover()?;
+    let server = Server::http(addr).map_err(|e| anyhow!("cannot listen on {addr}: {e}"))?;
+    eprintln!("harn serve: http://{addr}");
+    {
+        let app = Arc::clone(&app);
+        std::thread::spawn(move || loop {
+            if let Err(e) = app.tick() {
+                eprintln!("harn serve: worker: {e:#}");
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        });
+    }
+    let web = web.map(Arc::new);
+    for req in server.incoming_requests() {
+        let app = Arc::clone(&app);
+        let web = web.clone();
+        std::thread::spawn(move || respond(&app, web.as_deref().map(PathBuf::as_path), req));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_percent_escapes_and_query() {
+        assert_eq!(percent_decode("a%20b"), "a b");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(
+            query_param("x=1&project=my%2Dapp", "project").as_deref(),
+            Some("my-app")
+        );
+        assert_eq!(query_param("", "project"), None);
+    }
+}

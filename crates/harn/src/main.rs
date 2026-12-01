@@ -43,6 +43,15 @@ enum Command {
     },
     /// Build or update the repository's hash index.
     Index,
+    /// Serve the board: HTTP API plus a worker that runs Ready tasks.
+    Serve {
+        /// Address to listen on.
+        #[arg(long, default_value = "127.0.0.1:7778")]
+        addr: String,
+        /// Serve the built web app from this directory (e.g. web/dist).
+        #[arg(long, value_name = "DIR")]
+        web: Option<std::path::PathBuf>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -102,6 +111,7 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+        Command::Serve { addr, web } => harn::serve::serve(&addr, harn::projects::home(), web),
     }
 }
 
@@ -159,7 +169,7 @@ mod tests {
             parse(&["harn", "run", "do it", "--max-attempts", "1"])
                 .map(|cli| match cli.command {
                     Command::Run { max_attempts, .. } => max_attempts,
-                    Command::Eval { .. } | Command::Index => None,
+                    Command::Eval { .. } | Command::Index | Command::Serve { .. } => None,
                 })
                 .unwrap(),
             Some(1)

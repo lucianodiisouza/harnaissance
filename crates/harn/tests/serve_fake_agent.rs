@@ -1,0 +1,132 @@
+//! The board end to end against a fake agent: a Ready task is picked by the
+//! worker, lands in Review, and merging it brings the change to main.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use harn::serve::App;
+use serde_json::{json, Value};
+use tiny_http::Method;
+
+fn sh(dir: &Path, cmd: &str) -> String {
+    let out = Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{cmd}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+const RESULT: &str = r#"{"type":"result","is_error":false,"result":"ok","session_id":"s1","num_turns":2,"total_cost_usd":0.01,"usage":{"input_tokens":100,"output_tokens":50,"cache_creation_input_tokens":0,"cache_read_input_tokens":1000}}"#;
+
+fn call(app: &App, method: Method, url: &str, body: Value) -> Value {
+    let (code, v) = app.handle(&method, url, &body.to_string());
+    assert_eq!(code, 200, "{method} {url}: {v}");
+    v
+}
+
+#[test]
+fn ready_task_runs_lands_in_review_and_merges() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let agent = d.path().join("fake-agent");
+    std::fs::write(
+        &agent,
+        format!("#!/bin/sh\necho fixed > done.txt\necho '{RESULT}'\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = [\"grep -q fixed done.txt\"]\nfixes = []\n[agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+
+    let app = App::new(d.path().join("home"));
+    let p = call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    assert_eq!(p["id"], "demo");
+
+    let t = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "demo", "title": "make done.txt say fixed" }),
+    );
+    assert_eq!(t["column"], "backlog");
+    let id = t["id"].as_str().unwrap().to_string();
+    let url = format!("/api/tasks/{id}");
+
+    // Backlog does not run; moving to Ready queues it.
+    assert_eq!(app.tick().unwrap(), 0);
+    call(&app, Method::Patch, &url, json!({ "column": "ready" }));
+    assert_eq!(app.tick().unwrap(), 1);
+    // Running cards cannot be dragged.
+    let (code, _) = app.handle(
+        &Method::Patch,
+        &url,
+        &json!({ "column": "backlog" }).to_string(),
+    );
+    assert_eq!(code, 409);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let task = loop {
+        let t = call(&app, Method::Get, &url, json!(null));
+        if t["column"] != "running" {
+            break t;
+        }
+        assert!(Instant::now() < deadline, "task never finished");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(task["column"], "review", "{task}");
+    assert_eq!(task["attempts"], 1);
+    assert_eq!(task["runs"].as_array().unwrap().len(), 1);
+
+    let log = task["runs"][0].as_str().unwrap();
+    let run = call(
+        &app,
+        Method::Get,
+        &format!("/api/projects/demo/runs/{log}"),
+        json!(null),
+    );
+    assert_eq!(run["summary"]["status"], "passed");
+
+    let diff = call(&app, Method::Get, &format!("{url}/diff"), json!(null));
+    assert!(diff["patch"].as_str().unwrap().contains("+fixed"));
+
+    let board = call(&app, Method::Get, "/api/projects", json!(null));
+    assert_eq!(board[0]["counts"]["review"], 1);
+
+    call(&app, Method::Post, &format!("{url}/merge"), json!(null));
+    assert_eq!(
+        std::fs::read_to_string(repo.join("done.txt")).unwrap(),
+        "fixed\n"
+    );
+    let done = call(&app, Method::Get, &url, json!(null));
+    assert_eq!(done["column"], "done");
+    assert!(
+        sh(&repo, "git branch --list 'harn/*'").is_empty(),
+        "branch removed"
+    );
+}

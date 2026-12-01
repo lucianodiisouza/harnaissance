@@ -14,4 +14,5 @@ pub mod projects;
 pub mod run;
 pub mod runlog;
 pub mod runs;
+pub mod serve;
 pub mod slug;
