@@ -1,0 +1,358 @@
+//! The project chat: a conversation with harn about one project's board.
+//!
+//! The assistant is the same `claude` CLI the cards use, run read-only in the
+//! repository. It sees a snapshot of the board in its system prompt and acts
+//! on it by ending its answer with an `ACTIONS:` line; the server carries
+//! those out through the same routes the web app uses. It never edits code.
+//! Each session keeps the CLI's session id, so a follow-up resumes it.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::board::{new_id, valid_id, ChatEntry, Column, Task};
+use crate::config::{Config, READ_ONLY_TOOLS};
+use crate::runlog::now_ms;
+
+pub const ACTIONS_MARKER: &str = "ACTIONS:";
+
+/// One conversation with the project's assistant (`.harn/chat/<id>.json`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Session {
+    pub id: String,
+    pub project: String,
+    pub title: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+    /// The CLI's session, resumed by the next message.
+    #[serde(default)]
+    pub claude_session: Option<String>,
+    /// The assistant is answering.
+    #[serde(default)]
+    pub busy: bool,
+    #[serde(default)]
+    pub tokens: u64,
+    #[serde(default)]
+    pub cost_usd: f64,
+}
+
+/// Something the assistant asks harn to do on the board.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "lowercase")]
+pub enum Action {
+    /// A new card, in Backlog unless `column` is `ready`.
+    Create {
+        title: String,
+        #[serde(default)]
+        body: String,
+        #[serde(default)]
+        agent: Option<String>,
+        #[serde(default)]
+        column: Option<Column>,
+    },
+    /// Changes a Backlog, Ready or Failed card.
+    Edit {
+        id: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        body: Option<String>,
+        #[serde(default)]
+        agent: Option<String>,
+    },
+    /// Between Backlog and Ready.
+    Move { id: String, column: Column },
+    /// Sends a Backlog card to the planner.
+    Plan { id: String },
+}
+
+pub struct Sessions {
+    dir: PathBuf,
+}
+
+impl Sessions {
+    pub fn open(repo_root: &Path) -> Self {
+        Self {
+            dir: repo_root.join(crate::git::HARN_DIR).join("chat"),
+        }
+    }
+
+    pub fn create(&self, project: &str, first: &str) -> Result<Session> {
+        let now = now_ms() as u64;
+        let line = first.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+        let mut title: String = line.trim().chars().take(60).collect();
+        if line.trim().chars().count() > 60 {
+            title.push('…');
+        }
+        let mut s = Session {
+            id: new_id(),
+            project: project.into(),
+            title,
+            created_at: now,
+            updated_at: now,
+            ..Session::default()
+        };
+        self.save(&mut s)?;
+        Ok(s)
+    }
+
+    /// Newest first.
+    pub fn list(&self) -> Result<Vec<Session>> {
+        let mut out: Vec<Session> = Vec::new();
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "json") {
+                if let Ok(s) = serde_json::from_str(&std::fs::read_to_string(&path)?) {
+                    out.push(s);
+                }
+            }
+        }
+        out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        Ok(out)
+    }
+
+    pub fn get(&self, id: &str) -> Result<Option<Session>> {
+        if !valid_id(id) {
+            return Ok(None);
+        }
+        match std::fs::read_to_string(self.dir.join(format!("{id}.json"))) {
+            Ok(t) => Ok(Some(serde_json::from_str(&t)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn save(&self, s: &mut Session) -> Result<()> {
+        if !valid_id(&s.id) {
+            bail!("invalid session id: {}", s.id);
+        }
+        std::fs::create_dir_all(&self.dir)?;
+        s.updated_at = now_ms() as u64;
+        let tmp = self.dir.join(format!(".{}.tmp", s.id));
+        std::fs::write(&tmp, serde_json::to_vec_pretty(s)?)?;
+        std::fs::rename(&tmp, self.dir.join(format!("{}.json", s.id)))?;
+        Ok(())
+    }
+
+    pub fn delete(&self, id: &str) -> Result<()> {
+        if valid_id(id) {
+            let _ = std::fs::remove_file(self.dir.join(format!("{id}.jsonl")));
+            let _ = std::fs::remove_file(self.dir.join(format!("{id}.json")));
+        }
+        Ok(())
+    }
+
+    pub fn post(&self, id: &str, entry: &ChatEntry) -> Result<()> {
+        use std::io::Write;
+        if !valid_id(id) {
+            bail!("invalid session id: {id}");
+        }
+        std::fs::create_dir_all(&self.dir)?;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join(format!("{id}.jsonl")))?;
+        writeln!(f, "{}", serde_json::to_string(entry)?)?;
+        Ok(())
+    }
+
+    pub fn entries(&self, id: &str) -> Result<Vec<ChatEntry>> {
+        if !valid_id(id) {
+            return Ok(Vec::new());
+        }
+        match std::fs::read_to_string(self.dir.join(format!("{id}.jsonl"))) {
+            Ok(t) => Ok(t
+                .lines()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .collect()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// The reply without its actions line, and the actions (empty if none or
+/// unreadable).
+pub fn split_reply(text: &str) -> (String, Vec<Action>) {
+    let Some(i) = text.rfind(ACTIONS_MARKER) else {
+        return (text.trim().to_string(), Vec::new());
+    };
+    let rest = &text[i + ACTIONS_MARKER.len()..];
+    let actions = match (rest.find('['), rest.rfind(']')) {
+        (Some(a), Some(b)) if b > a => serde_json::from_str(&rest[a..=b]).unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    (text[..i].trim().to_string(), actions)
+}
+
+/// The assistant's agent config: the project's base agent, read-only.
+pub fn agent_config(cfg: &Config) -> Config {
+    let mut c = cfg.clone();
+    c.agent.permission_mode = "default".into();
+    c.agent.allowed_tools = READ_ONLY_TOOLS.iter().map(|s| s.to_string()).collect();
+    c
+}
+
+/// One line per card, grouped by column, for the system prompt.
+pub fn board_snapshot(tasks: &[Task], live: &dyn Fn(&Task) -> Option<String>) -> String {
+    let mut out = String::new();
+    let order = [
+        Column::Running,
+        Column::Review,
+        Column::Failed,
+        Column::Ready,
+        Column::Backlog,
+        Column::Done,
+    ];
+    for col in order {
+        let mut cards: Vec<&Task> = tasks.iter().filter(|t| t.column == col).collect();
+        if col == Column::Done {
+            cards.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            cards.truncate(10);
+        }
+        out.push_str(&format!("\n## {} ({})\n", col_name(col), cards.len()));
+        for t in cards {
+            let mut line = format!("- [{}] {}", t.id, t.title);
+            if let Some(a) = &t.agent {
+                line.push_str(&format!(" · agent {a}"));
+            }
+            if t.attempts > 0 {
+                line.push_str(&format!(" · {} attempts", t.attempts));
+            }
+            if t.cost_usd > 0.0 {
+                line.push_str(&format!(" · ${:.2}", t.cost_usd));
+            }
+            if t.planning {
+                line.push_str(" · the planner is writing its spec");
+            }
+            if let Some(r) = t.review.as_ref().filter(|_| col == Column::Review) {
+                line.push_str(&format!(
+                    " · reviewer: {}",
+                    r["verdict"].as_str().unwrap_or("?")
+                ));
+            }
+            if let Some(e) = t.error.as_ref().filter(|_| col == Column::Failed) {
+                line.push_str(&format!(" · error: {}", one_line(e, 160)));
+            }
+            if col == Column::Running {
+                if let Some(l) = live(t) {
+                    line.push_str(&format!(" · now: {}", one_line(&l, 120)));
+                }
+            }
+            if matches!(col, Column::Backlog | Column::Ready) && !t.body.is_empty() {
+                line.push_str(&format!("\n  {}", one_line(&t.body, 200)));
+            }
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn col_name(c: Column) -> &'static str {
+    match c {
+        Column::Backlog => "Backlog",
+        Column::Ready => "Ready",
+        Column::Running => "Running",
+        Column::Review => "Review",
+        Column::Failed => "Failed",
+        Column::Done => "Done",
+    }
+}
+
+fn one_line(s: &str, max: usize) -> String {
+    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > max {
+        format!("{}…", flat.chars().take(max).collect::<String>())
+    } else {
+        flat
+    }
+}
+
+pub fn system_prompt(project: &str, cfg: &Config, max_parallel: u32, snapshot: &str) -> String {
+    let checks: String = cfg.checks.iter().map(|c| format!("`{c}` ")).collect();
+    let roles: String = if cfg.agents.is_empty() {
+        "none".into()
+    } else {
+        cfg.agents
+            .iter()
+            .map(|(n, p)| format!("\n- `{n}`: {}", p.description))
+            .collect()
+    };
+    format!(
+        "You are harn, the orchestrator of coding agents for the project \"{project}\". You talk \
+         with the person who runs it, about its board: what is running, what is stuck, what it \
+         cost, and what to work on next. You read the repository to give good answers and \
+         write good cards, but you never edit files: agents do the work through cards.\n\n\
+         How the board works: Backlog holds drafts. Ready is the queue; up to {max_parallel} \
+         agents take cards from its top, each in its own git worktree and branch, and the card \
+         is done when these checks pass: {checks}. Running cards land in Review (the person \
+         merges or sends it back) or Failed. The planner can turn a rough Backlog card into a \
+         spec. Agent roles for cards: {roles}\n\n\
+         To change the board, end your answer with one line: {ACTIONS_MARKER} followed by a \
+         JSON array. Each item is one of:\n\
+         {{\"do\": \"create\", \"title\": \"...\", \"body\": \"...\", \"agent\": null, \"column\": \"backlog\"}}\n\
+         {{\"do\": \"edit\", \"id\": \"...\", \"title\": \"...\", \"body\": \"...\", \"agent\": \"...\"}}\n\
+         {{\"do\": \"move\", \"id\": \"...\", \"column\": \"ready\"}}  (backlog or ready only)\n\
+         {{\"do\": \"plan\", \"id\": \"...\"}}  (backlog cards)\n\
+         Only act when the person asks for it or agrees. Put new cards in Ready only when they \
+         ask for the work to start. A card's title is one imperative line; its body says what \
+         to change and where (repo-relative paths), and what done looks like. You cannot merge, \
+         discard or delete: tell the person to do it on the card. Answer briefly and plainly; \
+         refer to cards by title.\n\n\
+         The board now:{snapshot}"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_the_reply_from_its_actions() {
+        let text = "Two cards.\n\nACTIONS: [{\"do\": \"create\", \"title\": \"A\"}, \
+                    {\"do\": \"move\", \"id\": \"x1\", \"column\": \"ready\"}]";
+        let (reply, actions) = split_reply(text);
+        assert_eq!(reply, "Two cards.");
+        assert_eq!(actions.len(), 2);
+        assert!(matches!(&actions[0], Action::Create { title, column: None, .. } if title == "A"));
+        assert!(matches!(&actions[1], Action::Move { id, column: Column::Ready } if id == "x1"));
+        assert_eq!(split_reply("Just talk.").1, vec![]);
+        assert_eq!(split_reply("x ACTIONS: nonsense").0, "x");
+    }
+
+    #[test]
+    fn keeps_sessions_and_their_entries() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Sessions::open(d.path());
+        let a = s
+            .create("demo", "What is running right now and why is it slow?")
+            .unwrap();
+        s.post(&a.id, &ChatEntry::new("you", "message", "hi"))
+            .unwrap();
+        assert_eq!(s.entries(&a.id).unwrap().len(), 1);
+        assert_eq!(s.list().unwrap()[0].id, a.id);
+        assert!(s.get("../x").unwrap().is_none());
+        s.delete(&a.id).unwrap();
+        assert!(s.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn snapshot_lists_cards_by_column() {
+        let mut t = Task::new("demo", "Fix login", "In src/auth.rs", Column::Backlog, 1.0);
+        t.agent = Some("web".into());
+        let mut r = Task::new("demo", "Add tests", "", Column::Running, 2.0);
+        r.attempts = 1;
+        let s = board_snapshot(&[t, r], &|_| Some("→ Edit src/a.rs".into()));
+        assert!(s.find("## Running (1)").unwrap() < s.find("## Backlog (1)").unwrap());
+        assert!(s.contains("Fix login · agent web\n  In src/auth.rs"));
+        assert!(s.contains("now: → Edit src/a.rs"));
+    }
+}

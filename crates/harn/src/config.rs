@@ -73,7 +73,7 @@ impl Default for ReviewConfig {
 }
 
 /// Read-only tools for roles that look but do not edit.
-const READ_ONLY_TOOLS: &[&str] = &[
+pub const READ_ONLY_TOOLS: &[&str] = &[
     "Read",
     "Grep",
     "Glob",

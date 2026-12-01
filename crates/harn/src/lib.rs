@@ -1,6 +1,7 @@
 //! Harnaissance core. The `harn` binary is a thin CLI over this library.
 
 pub mod agent;
+pub mod assistant;
 pub mod board;
 pub mod checks;
 pub mod compress;

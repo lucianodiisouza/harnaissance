@@ -2,7 +2,7 @@
 //! a worker that takes Ready tasks in order and runs them, up to
 //! `max_parallel` agents at once across all projects.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,6 +12,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, Server};
 
+use crate::agent;
+use crate::assistant::{self, Action, Sessions};
 use crate::board::{Board, ChatEntry, Column, Task};
 use crate::config::{self, Config};
 use crate::git;
@@ -26,6 +28,8 @@ pub struct App {
     lock: Mutex<()>,
     /// Ids of tasks whose agent is running in this process.
     running: Mutex<HashSet<String>>,
+    /// The latest feed line of each project chat session that is answering.
+    live: Mutex<HashMap<String, String>>,
     /// A handle to the `Arc` this app lives in, for background work started
     /// from a request.
     this: std::sync::OnceLock<std::sync::Weak<App>>,
@@ -58,6 +62,7 @@ impl App {
             reg: Registry::new(home),
             lock: Mutex::new(()),
             running: Mutex::new(HashSet::new()),
+            live: Mutex::new(HashMap::new()),
             this: std::sync::OnceLock::new(),
         });
         let _ = app.this.set(Arc::downgrade(&app));
@@ -79,6 +84,21 @@ impl App {
                     t.column = Column::Failed;
                     t.error = Some("interrupted: the server stopped while this task ran".into());
                     board.save(&mut t)?;
+                }
+            }
+            let sessions = Sessions::open(&p.path);
+            for mut s in sessions.list()? {
+                if s.busy {
+                    s.busy = false;
+                    sessions.save(&mut s)?;
+                    sessions.post(
+                        &s.id,
+                        &ChatEntry::new(
+                            "harn",
+                            "error",
+                            "The server stopped before I answered. Send it again.",
+                        ),
+                    )?;
                 }
             }
         }
@@ -315,6 +335,204 @@ impl App {
         let _ = board.save(&mut t);
     }
 
+    // ---- project chat -------------------------------------------------------
+
+    /// A message to the project's assistant: starts a session when `sid` is
+    /// `None`, and answers in the background.
+    fn ask(&self, project: &str, sid: Option<&str>, body: &str) -> Reply {
+        let text = parse::<TextBody>(body)?.text.trim().to_string();
+        if text.is_empty() {
+            return Err(bad("empty message"));
+        }
+        let p = self.project(project)?;
+        let sessions = Sessions::open(&p.path);
+        let s = {
+            let _g = self.lock.lock().unwrap();
+            let mut s = match sid {
+                Some(sid) => sessions.get(sid)?.ok_or_else(not_found)?,
+                None => sessions.create(&p.id, &text)?,
+            };
+            if s.busy {
+                return Err(conflict("harn is still answering; wait for it"));
+            }
+            s.busy = true;
+            sessions.save(&mut s)?;
+            sessions.post(&s.id, &ChatEntry::new("you", "message", text.clone()))?;
+            s
+        };
+        let app = self
+            .this
+            .get()
+            .and_then(|w| w.upgrade())
+            .ok_or_else(|| Fail(500, "server not ready".into()))?;
+        let (p2, id) = (p.clone(), s.id.clone());
+        std::thread::spawn(move || app.answer(&p2, &id, &text));
+        Ok(json!(s))
+    }
+
+    fn answer(&self, p: &Project, sid: &str, text: &str) {
+        let sessions = Sessions::open(&p.path);
+        let Ok(Some(session)) = sessions.get(sid) else {
+            return;
+        };
+        let outcome = self.ask_agent(p, &session, text);
+        let mut cards = Vec::new();
+        let (mut tokens, mut cost, mut claude) = (0, 0.0, session.claude_session.clone());
+        match outcome {
+            Ok(res) => {
+                tokens = res.usage.total();
+                cost = res.total_cost_usd;
+                claude = res.session_id.clone().or(claude);
+                let (reply, actions) = assistant::split_reply(&res.result);
+                if res.is_error {
+                    let _ =
+                        sessions.post(sid, &ChatEntry::new("harn", "error", res.result.clone()));
+                } else {
+                    if !reply.is_empty() {
+                        let _ = sessions.post(sid, &ChatEntry::new("harn", "message", reply));
+                    }
+                    let mut lines = Vec::new();
+                    for a in actions {
+                        match self.apply(p, a) {
+                            Ok((line, card)) => {
+                                lines.push(line);
+                                cards.extend(card);
+                            }
+                            Err(Fail(_, msg)) => lines.push(format!("Could not do it: {msg}")),
+                        }
+                    }
+                    if !lines.is_empty() {
+                        let _ = sessions.post(
+                            sid,
+                            &ChatEntry::new("harn", "status", lines.join("\n"))
+                                .with_meta(json!({ "cards": cards })),
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = sessions.post(sid, &ChatEntry::new("harn", "error", format!("{e:#}")));
+            }
+        }
+        self.live.lock().unwrap().remove(sid);
+        let _g = self.lock.lock().unwrap();
+        if let Ok(Some(mut s)) = sessions.get(sid) {
+            s.busy = false;
+            s.claude_session = claude;
+            s.tokens += tokens;
+            s.cost_usd += cost;
+            let _ = sessions.save(&mut s);
+        }
+    }
+
+    fn ask_agent(
+        &self,
+        p: &Project,
+        session: &assistant::Session,
+        text: &str,
+    ) -> Result<agent::AgentResult> {
+        let cfg = Config::load(&p.path)?;
+        let acfg = assistant::agent_config(&cfg);
+        let tasks = Board::open(&p.path).list()?;
+        let snapshot = assistant::board_snapshot(&tasks, &|t| {
+            let log = t.runs.last()?;
+            let d = runs::detail(&p.path, log).ok()??;
+            d["summary"]["lastLine"].as_str().map(String::from)
+        });
+        let max = self.reg.settings()?.max_parallel;
+        let system = assistant::system_prompt(&p.name, &cfg, max, &snapshot);
+        let mut on_feed = |line: &str| {
+            self.live
+                .lock()
+                .unwrap()
+                .insert(session.id.clone(), line.trim_start().to_string());
+        };
+        let req = agent::Request {
+            prompt: text,
+            system: &system,
+            resume: session.claude_session.as_deref(),
+        };
+        let res = agent::run(&p.path, &acfg.agent, &req, &mut on_feed)?;
+        // A session the CLI no longer has: start over, with this message.
+        if res.is_error && req.resume.is_some() && res.num_turns == 0 {
+            let fresh = agent::Request {
+                resume: None,
+                ..req
+            };
+            return agent::run(&p.path, &acfg.agent, &fresh, &mut on_feed);
+        }
+        Ok(res)
+    }
+
+    /// Carries out one assistant action through the same routes the web app
+    /// uses. Returns a line for the conversation and the card it touched.
+    fn apply(&self, p: &Project, a: Action) -> std::result::Result<(String, Option<Value>), Fail> {
+        let card = |t: &Value| json!({ "id": t["id"], "title": t["title"] });
+        let ours = |id: &str| -> std::result::Result<Task, Fail> {
+            let (tp, _, t) = self.task(id)?;
+            if tp.id != p.id {
+                return Err(not_found());
+            }
+            Ok(t)
+        };
+        match a {
+            Action::Create {
+                title,
+                body,
+                agent,
+                column,
+            } => {
+                let column = column.unwrap_or(Column::Backlog);
+                let t = self.create_task(
+                    &json!({ "project": p.id, "title": title, "body": body, "agent": agent, "column": column })
+                        .to_string(),
+                )?;
+                let line = format!(
+                    "Created \"{}\" in {}.",
+                    t["title"].as_str().unwrap_or(""),
+                    col_label(column)
+                );
+                Ok((line, Some(card(&t))))
+            }
+            Action::Edit {
+                id,
+                title,
+                body,
+                agent,
+            } => {
+                ours(&id)?;
+                let t = self.patch_task(
+                    &id,
+                    &json!({ "title": title, "body": body, "agent": agent }).to_string(),
+                )?;
+                Ok((
+                    format!("Edited \"{}\".", t["title"].as_str().unwrap_or("")),
+                    Some(card(&t)),
+                ))
+            }
+            Action::Move { id, column } => {
+                ours(&id)?;
+                let t = self.patch_task(&id, &json!({ "column": column }).to_string())?;
+                Ok((
+                    format!(
+                        "Moved \"{}\" to {}.",
+                        t["title"].as_str().unwrap_or(""),
+                        col_label(column)
+                    ),
+                    Some(card(&t)),
+                ))
+            }
+            Action::Plan { id } => {
+                let t = ours(&id)?;
+                self.start_plan(&id)?;
+                Ok((
+                    format!("Sent \"{}\" to the planner.", t.title),
+                    Some(json!({ "id": t.id, "title": t.title })),
+                ))
+            }
+        }
+    }
+
     // ---- HTTP ---------------------------------------------------------------
 
     pub fn handle(&self, method: &Method, url: &str, body: &str) -> (u16, Value) {
@@ -428,6 +646,26 @@ impl App {
                 Ok(json!(board.chat(id)?))
             }
             (Post, ["api", "tasks", id, "chat"]) => self.chat_message(id, body),
+            (Get, ["api", "projects", id, "sessions"]) => {
+                Ok(json!(Sessions::open(&self.project(id)?.path).list()?))
+            }
+            (Post, ["api", "projects", id, "sessions"]) => self.ask(id, None, body),
+            (Get, ["api", "projects", id, "sessions", sid]) => {
+                let sessions = Sessions::open(&self.project(id)?.path);
+                let s = sessions.get(sid)?.ok_or_else(not_found)?;
+                let live = self.live.lock().unwrap().get(*sid).cloned();
+                Ok(json!({ "session": s, "entries": sessions.entries(sid)?, "live": live }))
+            }
+            (Post, ["api", "projects", id, "sessions", sid]) => self.ask(id, Some(sid), body),
+            (Delete, ["api", "projects", id, "sessions", sid]) => {
+                let sessions = Sessions::open(&self.project(id)?.path);
+                let s = sessions.get(sid)?.ok_or_else(not_found)?;
+                if s.busy {
+                    return Err(conflict("harn is still answering in this session"));
+                }
+                sessions.delete(sid)?;
+                Ok(json!({ "ok": true }))
+            }
             _ => Err(not_found()),
         }
     }
@@ -809,6 +1047,17 @@ fn clear_branch(p: &Project, t: &mut Task) -> Result<()> {
 #[derive(Deserialize)]
 struct TextBody {
     text: String,
+}
+
+fn col_label(c: Column) -> &'static str {
+    match c {
+        Column::Backlog => "Backlog",
+        Column::Ready => "Ready",
+        Column::Running => "Running",
+        Column::Review => "Review",
+        Column::Failed => "Failed",
+        Column::Done => "Done",
+    }
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(body: &str) -> std::result::Result<T, Fail> {
