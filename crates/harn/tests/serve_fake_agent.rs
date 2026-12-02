@@ -6,6 +6,8 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use harn::board::{Board, Column, Task};
+use harn::git;
 use harn::serve::App;
 use serde_json::{json, Value};
 use tiny_http::Method;
@@ -669,4 +671,196 @@ fn a_comment_while_running_is_the_retry_when_the_run_fails() {
     assert_eq!(t["column"], "ready", "{t}");
     assert_eq!(t["feedback"], "the check wants the word fixed");
     assert!(t["error"].is_null());
+}
+
+/// A project (no agent needed: these tests call `recover` directly) with
+/// `autopilot.queue` on or off, for the restart-recovery tests below.
+fn recover_repo(
+    autopilot_queue: bool,
+) -> (tempfile::TempDir, std::path::PathBuf, std::sync::Arc<App>) {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let autopilot = if autopilot_queue {
+        "[autopilot]\nqueue = true\n"
+    } else {
+        ""
+    };
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!("checks = []\nfixes = []\n{autopilot}"),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    (d, repo, app)
+}
+
+/// A running card with a real worktree/branch/base, as if left by a server
+/// killed mid-run.
+fn running_card_with_branch(repo: &Path, wt: &git::Worktree) -> (Board, Task) {
+    let board = Board::open(repo);
+    let mut t = Task::new("demo", "the card", "", Column::Running, 1.0);
+    t.worktree = Some(wt.path.clone());
+    t.branch = Some(wt.branch.clone());
+    t.base = Some(wt.base.clone());
+    board.save(&mut t).unwrap();
+    (board, t)
+}
+
+#[test]
+fn restart_resumes_an_autopilot_card_on_its_own_branch() {
+    let (_d, repo, app) = recover_repo(true);
+    let base = git::head(&repo).unwrap();
+    let wt = git::create_worktree(&repo, "resume-test", &base).unwrap();
+    // Work the killed run already committed, before the restart.
+    std::fs::write(wt.path.join("partial.txt"), "work\n").unwrap();
+    sh(&wt.path, "git add -A && git commit -qm partial");
+    let (board, t) = running_card_with_branch(&repo, &wt);
+
+    app.recover().unwrap();
+
+    let after = board.get(&t.id).unwrap().unwrap();
+    assert_eq!(after.column, Column::Ready);
+    assert_eq!(after.worktree, Some(wt.path.clone()));
+    assert_eq!(after.branch, Some(wt.branch.clone()));
+    assert_eq!(after.base, Some(wt.base.clone()));
+    assert!(wt.path.exists(), "the worktree is kept on disk");
+    let chat = board.chat(&t.id).unwrap();
+    assert!(
+        chat.iter()
+            .any(|c| c.text.contains("Continuing on its branch")),
+        "{chat:?}"
+    );
+}
+
+#[test]
+fn restart_falls_back_to_clearing_the_branch_when_the_worktree_is_gone() {
+    let (_d, repo, app) = recover_repo(true);
+    let base = git::head(&repo).unwrap();
+    let wt = git::create_worktree(&repo, "resume-gone", &base).unwrap();
+    // `.harn/worktrees` was removed between restarts.
+    std::fs::remove_dir_all(&wt.path).unwrap();
+    let (board, t) = running_card_with_branch(&repo, &wt);
+
+    app.recover().unwrap();
+
+    let after = board.get(&t.id).unwrap().unwrap();
+    assert_eq!(after.column, Column::Ready);
+    assert!(after.worktree.is_none());
+    assert!(after.branch.is_none());
+    assert!(after.base.is_none());
+    let chat = board.chat(&t.id).unwrap();
+    assert!(
+        chat.iter()
+            .any(|c| c.text.contains("Back in Ready to start over")),
+        "{chat:?}"
+    );
+}
+
+#[test]
+fn restart_fails_a_non_autopilot_card_and_keeps_its_branch() {
+    let (_d, repo, app) = recover_repo(false);
+    let base = git::head(&repo).unwrap();
+    let wt = git::create_worktree(&repo, "resume-manual", &base).unwrap();
+    let (board, t) = running_card_with_branch(&repo, &wt);
+
+    app.recover().unwrap();
+
+    let after = board.get(&t.id).unwrap().unwrap();
+    assert_eq!(after.column, Column::Failed);
+    assert_eq!(after.worktree, Some(wt.path.clone()));
+    assert_eq!(after.branch, Some(wt.branch.clone()));
+    assert_eq!(after.base, Some(wt.base.clone()));
+    assert_eq!(
+        after.error.as_deref(),
+        Some("interrupted: the server stopped while this task ran")
+    );
+    assert!(wt.path.exists());
+}
+
+#[test]
+fn a_resumed_run_continues_on_the_kept_branch_instead_of_a_fresh_one() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let agent = d.path().join("fake-agent");
+    std::fs::write(
+        &agent,
+        format!("#!/bin/sh\necho fixed >> done.txt\necho '{RESULT}'\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = [\"grep -q fixed done.txt\"]\nfixes = []\n[review]\nenabled = false\n\
+             [agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+
+    let base = git::head(&repo).unwrap();
+    let wt = git::create_worktree(&repo, "kept", &base).unwrap();
+    std::fs::write(wt.path.join("partial.txt"), "earlier work\n").unwrap();
+    sh(
+        &wt.path,
+        "git add -A && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git commit -qm partial",
+    );
+
+    let t = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "demo", "title": "resume me" }),
+    );
+    let id = t["id"].as_str().unwrap().to_string();
+    let url = format!("/api/tasks/{id}");
+    // As `recover` would leave it after a restart: back in Ready, branch kept.
+    let board = Board::open(&repo);
+    let mut task = board.get(&id).unwrap().unwrap();
+    task.worktree = Some(wt.path.clone());
+    task.branch = Some(wt.branch.clone());
+    task.base = Some(wt.base.clone());
+    task.column = Column::Ready;
+    board.save(&mut task).unwrap();
+
+    app.tick().unwrap();
+    let done = wait_until(&app, &url, |t| {
+        t["column"] != "running" && t["column"] != "ready"
+    });
+    assert_eq!(done["column"], "review", "{done}");
+    assert_eq!(done["branch"], wt.branch);
+    assert_eq!(
+        done["worktree"].as_str().unwrap(),
+        wt.path.to_string_lossy()
+    );
+
+    // The branch still carries the commit made before the restart.
+    let log = sh(&wt.path, "git log --oneline");
+    assert!(log.contains("partial"), "{log}");
 }

@@ -153,20 +153,21 @@ impl App {
                         .unwrap_or(false);
                     if auto && t.feedback.is_none() {
                         // On autopilot nobody may be around to press Retry.
-                        clear_branch(&p, &mut t)?;
+                        // Keep the branch and worktree if they still exist on
+                        // disk: the next run continues where it left off.
+                        let keep = t.worktree.as_ref().is_some_and(|w| w.exists());
+                        let note = if keep {
+                            "The server stopped while this ran. Continuing on its branch."
+                        } else {
+                            clear_branch(&p, &mut t)?;
+                            "The server stopped while this ran. Back in Ready to start over."
+                        };
                         if let Some(notes) = t.pending.take() {
                             resend(&board, &mut t, notes);
                         }
                         t.column = Column::Ready;
                         board.save(&mut t)?;
-                        board.post(
-                            &t.id,
-                            &ChatEntry::new(
-                                "harn",
-                                "status",
-                                "The server stopped while this ran. Back in Ready to start over.",
-                            ),
-                        )?;
+                        board.post(&t.id, &ChatEntry::new("harn", "status", note))?;
                     } else {
                         t.column = Column::Failed;
                         t.error =
@@ -447,15 +448,14 @@ impl App {
     }
 
     fn run_task(&self, p: &Project, task: &Task) {
-        // A change request continues on the branch the card already has.
-        let existing = match (&task.feedback, &task.worktree, &task.branch, &task.base) {
-            (Some(_), Some(path), Some(branch), Some(base)) if path.exists() => {
-                Some(git::Worktree {
-                    path: path.clone(),
-                    branch: branch.clone(),
-                    base: base.clone(),
-                })
-            }
+        // A change request, or a run resumed after a restart, continues on
+        // the branch the card already has.
+        let existing = match (&task.worktree, &task.branch, &task.base) {
+            (Some(path), Some(branch), Some(base)) if path.exists() => Some(git::Worktree {
+                path: path.clone(),
+                branch: branch.clone(),
+                base: base.clone(),
+            }),
             _ => None,
         };
         let prompt = match (&task.feedback, &existing) {
