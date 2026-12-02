@@ -13,6 +13,7 @@ pub mod feed;
 pub mod git;
 pub mod index;
 pub mod inspect;
+pub mod land;
 pub mod planner;
 pub mod projects;
 pub mod remote;

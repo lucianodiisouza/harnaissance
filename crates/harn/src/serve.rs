@@ -17,6 +17,7 @@ use crate::assistant::{self, Action, Sessions};
 use crate::board::{self, Board, ChatEntry, Column, Kind, Task};
 use crate::config::{self, Config};
 use crate::git;
+use crate::land;
 use crate::planner;
 use crate::projects::{Project, Registry, Settings};
 use crate::remote;
@@ -1590,7 +1591,10 @@ impl App {
             return Err(conflict("only tasks in review can be merged"));
         }
         let branch = t.branch.clone().ok_or_else(|| conflict("no branch"))?;
-        let head = git::merge(&p.path, &branch).map_err(|e| conflict(format!("{e:#}")))?;
+        let cfg = Config::load(&p.path).map_err(|e| conflict(format!("{e:#}")))?;
+        let landed =
+            land::land(&p.path, &branch, &cfg.checks).map_err(|e| conflict(format!("{e:#}")))?;
+        let head = landed.head.clone();
         if let Some(wt) = t.worktree.take() {
             let _ = git::git(
                 &p.path,
@@ -1606,12 +1610,15 @@ impl App {
             id,
             &ChatEntry::new("harn", "status", format!("Merged {branch} ({short}).")),
         )?;
+        if let Some(note) = landed.checkout_note() {
+            board.post(id, &ChatEntry::new("harn", "status", note))?;
+        }
         close_epics(&board);
         notify_unblocked(&board, id, &t.title);
-        if Config::load(&p.path).is_ok_and(|c| c.autopilot.push == config::Push::Auto) {
+        if cfg.autopilot.push == config::Push::Auto {
             let _ = self.start_push(&p);
         }
-        Ok(json!({ "task": t, "head": head }))
+        Ok(json!({ "task": t, "head": head, "checkout": landed.checkout_note() }))
     }
 
     fn start_plan(&self, id: &str) -> Reply {

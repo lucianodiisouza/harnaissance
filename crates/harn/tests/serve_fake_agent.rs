@@ -473,6 +473,69 @@ fn auto_push_sends_the_merge_to_the_remote() {
 }
 
 #[test]
+fn merging_with_local_changes_in_files_the_card_does_not_touch() {
+    let (_d, repo, bare, app) = pushing_repo("auto");
+    std::fs::write(repo.join("notes.txt"), "mine\n").unwrap();
+    let toml = std::fs::read_to_string(repo.join("harn.toml")).unwrap();
+    std::fs::write(repo.join("harn.toml"), format!("{toml}# local\n")).unwrap();
+    run_and_merge(&app);
+    // The card landed, the checkout has it, and the local edits are intact.
+    assert_eq!(
+        std::fs::read_to_string(repo.join("done.txt")).unwrap(),
+        "fixed\n"
+    );
+    assert!(std::fs::read_to_string(repo.join("harn.toml"))
+        .unwrap()
+        .ends_with("# local\n"));
+    assert_eq!(
+        sh(&repo, "git status --porcelain"),
+        "M harn.toml\n?? notes.txt"
+    );
+    wait_until(&app, "/api/projects/demo/push", |s| {
+        s["run"]["at"].is_number()
+    });
+    assert_eq!(
+        sh(&bare, "git --git-dir=. rev-parse main"),
+        sh(&repo, "git rev-parse HEAD")
+    );
+}
+
+#[test]
+fn merging_with_local_changes_in_a_file_the_card_touches() {
+    let (_d, repo, bare, app) = pushing_repo("auto");
+    // Untracked here, written by the card: never overwritten.
+    std::fs::write(repo.join("done.txt"), "mine\n").unwrap();
+    let t = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "demo", "title": "fix it" }),
+    );
+    let url = format!("/api/tasks/{}", t["id"].as_str().unwrap());
+    call(&app, Method::Patch, &url, json!({ "column": "ready" }));
+    app.tick().unwrap();
+    wait_until(&app, &url, |t| t["column"] == "review");
+    let r = call(&app, Method::Post, &format!("{url}/merge"), json!(null));
+    assert_eq!(r["task"]["column"], "done", "{r}");
+    assert!(r["checkout"].as_str().unwrap().contains("done.txt"), "{r}");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("done.txt")).unwrap(),
+        "mine\n"
+    );
+    // The branch moved anyway and went out with the push.
+    assert_eq!(sh(&repo, "git show HEAD:done.txt"), "fixed");
+    let chat = call(&app, Method::Get, &format!("{url}/chat"), json!(null)).to_string();
+    assert!(chat.contains("local changes in done.txt"), "{chat}");
+    wait_until(&app, "/api/projects/demo/push", |s| {
+        s["run"]["at"].is_number()
+    });
+    assert_eq!(
+        sh(&bare, "git --git-dir=. rev-parse main"),
+        sh(&repo, "git rev-parse HEAD")
+    );
+}
+
+#[test]
 fn manual_push_waits_for_the_button() {
     let (_d, repo, bare, app) = pushing_repo("manual");
     let before = sh(&bare, "git --git-dir=. rev-parse main");
