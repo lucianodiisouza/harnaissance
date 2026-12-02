@@ -90,6 +90,8 @@ export type Task = {
   parent: string | null;
   priority: Priority;
   kind: "task" | "epic";
+  /** Other cards on this board that must be Done before this one runs. */
+  dependsOn: string[];
 };
 
 export type AgentProfile = {

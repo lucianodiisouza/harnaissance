@@ -260,6 +260,7 @@ impl App {
             let mut ready = Vec::new();
             let mut backlog = Vec::new();
             let mut planning = false;
+            let mut done = HashSet::new();
             for p in self.reg.list()? {
                 let auto_plan = Config::load(&p.path)
                     .map(|c| c.autopilot.plan)
@@ -272,6 +273,9 @@ impl App {
                     .collect();
                 for t in tasks.iter().cloned() {
                     planning |= t.planning;
+                    if t.column == Column::Done {
+                        done.insert(t.id.clone());
+                    }
                     if t.column == Column::Ready && !t.is_epic() {
                         ready.push((p.clone(), t));
                     } else if auto_plan && unplanned(&t, &epics) {
@@ -279,8 +283,7 @@ impl App {
                     }
                 }
             }
-            ready.sort_by(|a, b| board::queue_cmp(&a.1, &b.1));
-            for (p, mut t) in ready.into_iter().take(free) {
+            for (p, mut t) in pick_ready(ready, &done, free) {
                 t.column = Column::Running;
                 t.error = None;
                 Board::open(&p.path).save(&mut t)?;
@@ -713,12 +716,17 @@ impl App {
                 }
                 let mut order = t.order;
                 let mut subs = Vec::new();
-                for sub in &o.plan.subtasks {
+                let created_ids: Vec<String> =
+                    o.plan.subtasks.iter().map(|_| board::new_id()).collect();
+                let depends_on = planner::resolve_depends_on(&o.plan.subtasks, &created_ids);
+                for (i, sub) in o.plan.subtasks.iter().enumerate() {
                     order += 0.001;
                     let mut st = Task::new(&p.id, &sub.title, &sub.body, col, order);
+                    st.id = created_ids[i].clone();
                     st.agent = valid(&sub.agent);
                     st.parent = Some(t.id.clone());
                     st.priority = t.priority;
+                    st.depends_on = depends_on[i].clone();
                     if board.save(&mut st).is_ok() {
                         let _ = board.post(
                             &st.id,
@@ -1451,6 +1459,7 @@ impl App {
             &ChatEntry::new("harn", "status", format!("Merged {branch} ({short}).")),
         )?;
         close_epics(&board);
+        notify_unblocked(&board, id, &t.title);
         Ok(json!({ "task": t, "head": head }))
     }
 
@@ -1864,6 +1873,33 @@ fn close_epics(board: &Board) {
     }
 }
 
+/// Posts a status note on every task that depended on `dep_id`, once every
+/// one of its dependencies (now including `dep_id`) is Done.
+fn notify_unblocked(board: &Board, dep_id: &str, dep_title: &str) {
+    let Ok(all) = board.list() else {
+        return;
+    };
+    let done: HashSet<&str> = all
+        .iter()
+        .filter(|t| t.column == Column::Done)
+        .map(|t| t.id.as_str())
+        .collect();
+    for t in all
+        .iter()
+        .filter(|t| t.depends_on.iter().any(|d| d == dep_id))
+        .filter(|t| t.depends_on.iter().all(|d| done.contains(d.as_str())))
+    {
+        let _ = board.post(
+            &t.id,
+            &ChatEntry::new(
+                "harn",
+                "status",
+                format!("{dep_title} landed; this task can now run."),
+            ),
+        );
+    }
+}
+
 fn check_priority(p: Option<u8>) -> std::result::Result<Option<u8>, Fail> {
     match p {
         Some(p) if p > board::LOWEST_PRIORITY => Err(bad("priority goes from 0 (P0) to 3 (P3)")),
@@ -1889,6 +1925,17 @@ fn check_parent(board: &Board, id: &str, parent: &str) -> std::result::Result<()
 /// A Backlog card autopilot may plan: nobody worked on it yet (no planner or
 /// agent run, no error) and it was not split off another card (a card in an
 /// epic is fine).
+/// Orders Ready tasks by the worker's queue order and takes the first `free`
+/// of them whose dependencies (if any) are all Done.
+fn pick_ready<P>(mut ready: Vec<(P, Task)>, done: &HashSet<String>, free: usize) -> Vec<(P, Task)> {
+    ready.sort_by(|a, b| board::queue_cmp(&a.1, &b.1));
+    ready
+        .into_iter()
+        .filter(|(_, t)| t.depends_on.iter().all(|d| done.contains(d)))
+        .take(free)
+        .collect()
+}
+
 fn unplanned(t: &Task, epics: &HashSet<&str>) -> bool {
     t.column == Column::Backlog
         && !t.is_epic()
@@ -1940,5 +1987,39 @@ mod tests {
             Some("my-app")
         );
         assert_eq!(query_param("", "project"), None);
+    }
+
+    #[test]
+    fn pick_ready_waits_on_unmet_dependencies() {
+        let dep = Task::new("p", "dep", "", Column::Review, 1.0);
+        let mut blocked = Task::new("p", "blocked", "", Column::Ready, 2.0);
+        blocked.depends_on = vec![dep.id.clone()];
+        let free_task = Task::new("p", "free", "", Column::Ready, 3.0);
+        let ready = vec![((), blocked.clone()), ((), free_task.clone())];
+        let done = HashSet::new();
+        let picked = pick_ready(ready, &done, 2);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].1.id, free_task.id);
+    }
+
+    #[test]
+    fn pick_ready_picks_independent_tasks_up_to_the_free_slots() {
+        let a = Task::new("p", "a", "", Column::Ready, 1.0);
+        let b = Task::new("p", "b", "", Column::Ready, 2.0);
+        let ready = vec![((), a.clone()), ((), b.clone())];
+        let done = HashSet::new();
+        let picked = pick_ready(ready, &done, 2);
+        assert_eq!(picked.len(), 2);
+    }
+
+    #[test]
+    fn pick_ready_runs_a_task_once_its_dependency_is_done() {
+        let dep = Task::new("p", "dep", "", Column::Done, 1.0);
+        let mut t = Task::new("p", "t", "", Column::Ready, 2.0);
+        t.depends_on = vec![dep.id.clone()];
+        let mut done = HashSet::new();
+        done.insert(dep.id.clone());
+        let picked = pick_ready(vec![((), t.clone())], &done, 1);
+        assert_eq!(picked.len(), 1);
     }
 }

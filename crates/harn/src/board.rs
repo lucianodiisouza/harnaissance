@@ -129,6 +129,9 @@ pub struct Task {
     pub priority: u8,
     #[serde(default)]
     pub kind: Kind,
+    /// Other cards on this board that must be Done before this one runs.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
 }
 
 impl Task {
@@ -160,6 +163,7 @@ impl Task {
             parent: None,
             priority: DEFAULT_PRIORITY,
             kind: Kind::Task,
+            depends_on: Vec::new(),
         }
     }
 

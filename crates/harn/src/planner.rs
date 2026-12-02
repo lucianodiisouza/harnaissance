@@ -25,6 +25,10 @@ pub struct PlannedTask {
     /// A profile name from the project's config, if one fits.
     #[serde(default)]
     pub agent: Option<String>,
+    /// Indices into `Plan::subtasks` (not including the main task) of
+    /// earlier subtasks this one needs the code of before it can run.
+    #[serde(default)]
+    pub depends_on: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -41,6 +45,21 @@ pub struct Outcome {
     pub plan: Plan,
     pub agent: AgentResult,
     pub log: PathBuf,
+}
+
+/// Resolves each subtask's `depends_on` indices to the real ids already
+/// assigned to the subtasks (`created_ids[i]` is `subtasks[i]`'s id). An
+/// out-of-range index is dropped rather than causing a panic.
+pub fn resolve_depends_on(subtasks: &[PlannedTask], created_ids: &[String]) -> Vec<Vec<String>> {
+    subtasks
+        .iter()
+        .map(|s| {
+            s.depends_on
+                .iter()
+                .filter_map(|&i| created_ids.get(i).cloned())
+                .collect()
+        })
+        .collect()
 }
 
 /// Reads the JSON after the last `marker` in `text`.
@@ -76,8 +95,13 @@ pub fn system_prompt(cfg: &Config, profiles: &[(String, String)], ctx: &str) -> 
          - body: the spec, written as described below.\n\
          - Split into subtasks only when one agent run cannot reasonably do it all; each \
          subtask must pass the checks on its own. The main task is the first step.\n\
+         - When a subtask needs code another subtask writes first, set its \"depends_on\" \
+         to the 0-based indices of those earlier subtasks in the \"subtasks\" array (the \
+         main task is not in that array and cannot be a dependency); it will wait until \
+         they land. Leave it empty when subtasks are independent.\n\
          End your answer with one line: {PLAN_MARKER} followed by JSON \
-         {{\"title\": \"...\", \"body\": \"...\", \"agent\": null, \"subtasks\": []}}.\n\n\
+         {{\"title\": \"...\", \"body\": \"...\", \"agent\": null, \"subtasks\": \
+         [{{\"title\": \"...\", \"body\": \"...\", \"agent\": null, \"depends_on\": [0]}}]}}.\n\n\
          {spec}\n\n\
          Repository context:\n{ctx}",
         spec = crate::board::SPEC_FORMAT,
@@ -161,6 +185,31 @@ mod tests {
         assert_eq!(p.subtasks.len(), 1);
         assert_eq!(p.subtasks[0].body, "");
         assert!(parse_marked::<Plan>("nothing", PLAN_MARKER).is_none());
+    }
+
+    #[test]
+    fn resolves_depends_on_indices_to_ids() {
+        let subtasks = vec![
+            PlannedTask {
+                title: "A".into(),
+                ..Default::default()
+            },
+            PlannedTask {
+                title: "B".into(),
+                depends_on: vec![0],
+                ..Default::default()
+            },
+            PlannedTask {
+                title: "C".into(),
+                depends_on: vec![0, 9],
+                ..Default::default()
+            },
+        ];
+        let ids = vec!["id-a".to_string(), "id-b".to_string(), "id-c".to_string()];
+        let resolved = resolve_depends_on(&subtasks, &ids);
+        assert_eq!(resolved[0], Vec::<String>::new());
+        assert_eq!(resolved[1], vec!["id-a".to_string()]);
+        assert_eq!(resolved[2], vec!["id-a".to_string()]);
     }
 
     #[test]
