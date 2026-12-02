@@ -3,6 +3,7 @@ import { PickRepo } from "./PickRepo";
 import { api, useAgents, usePoll, type Column, type Priority, type Project, type ServerInfo, type Settings, type Task } from "./api";
 import { cardRef, PRIORITIES } from "./cards";
 import { Actions, Button, Choice, CodeBlock, ErrorBlock, Field, FieldError, Form, FormSep, Hint, Input, List, Modal, MoneyInput, Picker, Textarea } from "./ui";
+import { subscribeToPush, unsubscribeFromPush } from "./push";
 import "./Dialogs.css";
 
 function useSubmit() {
@@ -299,6 +300,31 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
             finish. Each card can also have its own cap: <code>max_cost_usd</code> in harn.toml.
           </p>
           <FormSep />
+          <NotificationsToggle
+            enabled={s.notificationsEnabled}
+            onChange={(notificationsEnabled) => setS({ ...s, notificationsEnabled })}
+          />
+          <Choice
+            label="Morning digest"
+            value={s.digestEnabled ? "on" : "off"}
+            onChange={(v) => setS({ ...s, digestEnabled: v === "on" })}
+            options={[
+              { value: "on", label: "On", hint: "A summary of the night, every morning." },
+              { value: "off", label: "Off" },
+            ]}
+          />
+          {s.digestEnabled && (
+            <Field label="Digest time" optional="hour, local time">
+              <Input
+                type="number"
+                min={0}
+                max={23}
+                value={s.digestHour}
+                onChange={(e) => setS({ ...s, digestHour: Math.min(23, Math.max(0, Number(e.target.value) || 0)) })}
+              />
+            </Field>
+          )}
+          <FormSep />
           <ServerControls />
           <FormSep />
           <ThemeChoice />
@@ -314,6 +340,40 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
         </Form>
       )}
     </Modal>
+  );
+}
+
+/** Turning it on registers the service worker and subscribes this device; turning it off unsubscribes. */
+function NotificationsToggle({ enabled, onChange }: { enabled: boolean; onChange: (v: boolean) => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const toggle = async (next: boolean) => {
+    setBusy(true);
+    setError(null);
+    try {
+      if (next) await subscribeToPush();
+      else await unsubscribeFromPush();
+      onChange(next);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="field">
+      <Choice
+        label="Push notifications"
+        value={enabled ? "on" : "off"}
+        onChange={(v) => toggle(v === "on")}
+        options={[
+          { value: "on", label: "On", hint: "Asks the browser for permission and subscribes this device." },
+          { value: "off", label: "Off" },
+        ]}
+      />
+      {busy && <span className="field-hint">Working…</span>}
+      {error && <FieldError>{error}</FieldError>}
+    </div>
   );
 }
 

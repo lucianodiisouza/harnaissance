@@ -123,7 +123,14 @@ export type Project = {
   indexed?: { files: number; symbols: number };
 };
 
-export type Settings = { maxParallel: number; dailyBudgetUsd: number };
+export type Settings = {
+  maxParallel: number;
+  dailyBudgetUsd: number;
+  notificationsEnabled: boolean;
+  digestEnabled: boolean;
+  /** Hour of the day, 0-23, local time, the morning digest goes out. */
+  digestHour: number;
+};
 
 export type Hold = { kind: "usage_limit" | "budget" | "paused" | "restarting"; reason: string; until: number | null };
 
