@@ -130,6 +130,7 @@ pub fn pull_and_build(
 }
 
 /// Replaces this process with a fresh run of the same binary and arguments.
+#[cfg(unix)]
 pub fn restart() -> Result<()> {
     use std::os::unix::process::CommandExt;
     let exe = std::env::current_exe()?;
@@ -137,6 +138,15 @@ pub fn restart() -> Result<()> {
     // Only returns on failure.
     let e = Command::new(exe).args(args).exec();
     Err(e).context("restart")
+}
+
+/// No `exec` outside Unix: run the new binary, wait for it, exit with its code.
+#[cfg(not(unix))]
+pub fn restart() -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let status = Command::new(exe).args(args).status().context("restart")?;
+    std::process::exit(status.code().unwrap_or(1));
 }
 
 fn npm(dir: &Path, args: &[&str]) -> Command {

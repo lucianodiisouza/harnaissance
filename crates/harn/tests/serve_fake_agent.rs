@@ -1,5 +1,6 @@
 //! The board end to end against a fake agent: a Ready task is picked by the
 //! worker, lands in Review, and merging it brings the change to main.
+#![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
