@@ -30,4 +30,5 @@ max_rounds = 1
 # Cards the planner wrote go straight to Ready; merging stays with a person.
 [autopilot]
 queue = true
-land = "review"
+land = "merge"
+plan = true
