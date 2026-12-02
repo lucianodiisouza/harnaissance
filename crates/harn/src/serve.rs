@@ -2842,8 +2842,9 @@ impl App {
         };
         inbox::merge(&url).map_err(|e| conflict(format!("{e:#}")))?;
         let _g = self.lock.lock().unwrap();
-        let (_p, board, mut t) = self.task(id)?;
-        inbox::mark_merged(&board, &mut t)?;
+        let (p, board, mut t) = self.task(id)?;
+        complete_via_pr(&p, &board, &mut t)?;
+        close_epics(&board);
         Ok(json!(t))
     }
 

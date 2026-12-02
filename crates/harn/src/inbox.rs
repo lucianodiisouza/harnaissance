@@ -10,8 +10,6 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::board::{Board, Column, Task};
-
 /// One check GitHub ran on the PR (a check run or a status context).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Check {
@@ -147,17 +145,6 @@ impl Cache {
             .insert(url.to_string(), (Instant::now(), status.clone()));
         Ok(status)
     }
-}
-
-/// Marks a card done once its PR has merged on GitHub.
-///
-/// TODO: the card that adds `Task.pr_url` and `Land::Pr` is also meant to add
-/// a background job that notices a PR merging and moves its card to Done on
-/// its own. Once that reconciliation function exists, call it from here
-/// instead of duplicating the done transition.
-pub fn mark_merged(board: &Board, task: &mut Task) -> Result<()> {
-    task.column = Column::Done;
-    board.save(task)
 }
 
 #[cfg(test)]
