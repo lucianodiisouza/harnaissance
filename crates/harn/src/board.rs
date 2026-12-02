@@ -121,6 +121,10 @@ pub struct Task {
     /// A change request from a person; the next run continues on the branch.
     #[serde(default)]
     pub feedback: Option<String>,
+    /// Comments left while the card ran, all in one. When the run ends they
+    /// send the card straight back to Ready as its feedback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<String>,
     /// The card this one belongs to: the epic, or the card the planner
     /// split it from.
     #[serde(default)]
@@ -160,6 +164,7 @@ impl Task {
             planning: false,
             review: None,
             feedback: None,
+            pending: None,
             parent: None,
             priority: DEFAULT_PRIORITY,
             kind: Kind::Task,

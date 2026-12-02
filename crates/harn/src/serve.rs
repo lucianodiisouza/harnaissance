@@ -154,6 +154,9 @@ impl App {
                     if auto && t.feedback.is_none() {
                         // On autopilot nobody may be around to press Retry.
                         clear_branch(&p, &mut t)?;
+                        if let Some(notes) = t.pending.take() {
+                            resend(&board, &mut t, notes);
+                        }
                         t.column = Column::Ready;
                         board.save(&mut t)?;
                         board.post(
@@ -533,6 +536,9 @@ impl App {
                     } else {
                         let _ = clear_branch(p, t);
                     }
+                    if let Some(notes) = t.pending.take() {
+                        resend(&board, t, notes);
+                    }
                     t.column = Column::Ready;
                 });
                 self.running.lock().unwrap().remove(&task.id);
@@ -578,28 +584,47 @@ impl App {
                 let _ = board.post(&task.id, &ChatEntry::new("harn", "error", format!("{e:#}")));
             }
         }
-        let _ = self.update(p, &task.id, |t| match outcome {
-            Ok(s) => {
-                t.attempts += s.attempts;
-                t.tokens += s.usage.total();
-                t.cost_usd += s.cost_usd;
-                t.review = s.review.as_ref().map(|r| json!(r));
-                if s.status == Status::Passed {
-                    t.column = Column::Review;
-                    t.error = None;
-                } else {
+        let mut resent = false;
+        let _ = self.update(p, &task.id, |t| {
+            match outcome {
+                Ok(s) => {
+                    t.attempts += s.attempts;
+                    t.tokens += s.usage.total();
+                    t.cost_usd += s.cost_usd;
+                    t.review = s.review.as_ref().map(|r| json!(r));
+                    if s.status == Status::Passed {
+                        t.column = Column::Review;
+                        t.error = None;
+                    } else {
+                        t.column = Column::Failed;
+                        t.error = Some(s.error.unwrap_or_else(|| {
+                            format!("checks still failing after {} attempts", s.attempts)
+                        }));
+                    }
+                }
+                Err(e) => {
                     t.column = Column::Failed;
-                    t.error = Some(s.error.unwrap_or_else(|| {
-                        format!("checks still failing after {} attempts", s.attempts)
-                    }));
+                    t.error = Some(format!("{e:#}"));
                 }
             }
-            Err(e) => {
-                t.column = Column::Failed;
-                t.error = Some(format!("{e:#}"));
+            // Comments left during the run send it straight back, first in
+            // its priority, without waiting for a person in Review.
+            if let Some(notes) = t.pending.take() {
+                resend(&board, t, notes);
+                resent = true;
             }
         });
-        if approved && autopilot.land == config::Land::Merge {
+        if resent {
+            let _ = board.post(
+                &task.id,
+                &ChatEntry::new(
+                    "harn",
+                    "status",
+                    "Back in Ready, first in line, with the comments left during the run.",
+                ),
+            );
+        }
+        if approved && !resent && autopilot.land == config::Land::Merge {
             match self.merge_task(&task.id) {
                 Ok(_) => {
                     let _ = board.post(
@@ -1625,11 +1650,18 @@ impl App {
                 )?;
             }
             Column::Running => {
-                let (_, board, _) = self.task(id)?;
+                let _g = self.lock.lock().unwrap();
+                let (_, board, mut t) = self.task(id)?;
                 board.post(id, &ChatEntry::new("you", "message", &text))?;
+                t.pending = Some(join_notes(t.pending.take(), &text));
+                board.save(&mut t)?;
                 board.post(
                     id,
-                    &ChatEntry::new("harn", "status", "The agent is mid-run and cannot read this. When it reaches Review, reply there to send it back."),
+                    &ChatEntry::new(
+                        "harn",
+                        "status",
+                        "Saved; it goes to the agent when this run reaches Review.",
+                    ),
                 )?;
             }
             Column::Done => return Err(conflict("this card is done; open a new one")),
@@ -2014,6 +2046,30 @@ fn check_parent(board: &Board, id: &str, parent: &str) -> std::result::Result<()
         return Err(bad("that card is already below this one"));
     }
     Ok(())
+}
+
+/// `old` and `new` as one note, a blank line apart.
+fn join_notes(old: Option<String>, new: &str) -> String {
+    match old {
+        Some(o) if !o.trim().is_empty() => format!("{o}\n\n{new}"),
+        _ => new.to_string(),
+    }
+}
+
+/// Back to Ready, first among its priority, with `notes` for the agent: as
+/// feedback when its branch is still there to continue on, else added to the
+/// task's details for a fresh start.
+fn resend(board: &Board, t: &mut Task, notes: String) {
+    if t.worktree.as_deref().is_some_and(|w| w.exists()) {
+        t.feedback = Some(join_notes(t.feedback.take(), &notes));
+    } else {
+        t.body = join_notes(Some(std::mem::take(&mut t.body)), &notes);
+    }
+    t.column = Column::Ready;
+    t.error = None;
+    if let Ok(o) = board.front_order(t.priority, &t.id) {
+        t.order = o;
+    }
 }
 
 /// A Backlog card autopilot may plan: nobody worked on it yet (no planner or

@@ -618,3 +618,55 @@ fn a_card_sent_back_goes_first_in_its_priority() {
         1
     );
 }
+
+#[test]
+fn a_comment_while_running_sends_the_card_back_when_the_run_ends() {
+    let (d, app) = gated_repo("fixed");
+    let card = new_card(&app, "the card", "ready");
+    let other = new_card(&app, "queued", "ready");
+    call(&app, Method::Patch, &other, json!({ "column": "backlog" }));
+    app.tick().unwrap();
+    assert_eq!(
+        call(&app, Method::Get, &card, json!(null))["column"],
+        "running"
+    );
+    call(&app, Method::Patch, &other, json!({ "column": "ready" }));
+
+    let r = chat(&app, &card, "also update the README");
+    assert!(r["chat"]
+        .to_string()
+        .contains("Saved; it goes to the agent when this run reaches Review."));
+    chat(&app, &card, "and keep it short");
+    assert_eq!(
+        call(&app, Method::Get, &card, json!(null))["pending"],
+        "also update the README\n\nand keep it short"
+    );
+
+    std::fs::write(d.path().join("go"), "").unwrap();
+    let t = wait_until(&app, &card, |t| t["column"] != "running");
+    // Checks passed, but the comments come first: no stop in Review.
+    assert_eq!(t["column"], "ready", "{t}");
+    assert_eq!(t["feedback"], "also update the README\n\nand keep it short");
+    assert!(t.get("pending").is_none_or(|p| p.is_null()));
+    let order = |url: &str| {
+        call(&app, Method::Get, url, json!(null))["order"]
+            .as_f64()
+            .unwrap()
+    };
+    assert!(order(&card) < order(&other));
+    let chat = call(&app, Method::Get, &format!("{card}/chat"), json!(null)).to_string();
+    assert!(chat.contains("first in line"), "{chat}");
+}
+
+#[test]
+fn a_comment_while_running_is_the_retry_when_the_run_fails() {
+    let (d, app) = gated_repo("broken");
+    let card = new_card(&app, "the card", "ready");
+    app.tick().unwrap();
+    chat(&app, &card, "the check wants the word fixed");
+    std::fs::write(d.path().join("go"), "").unwrap();
+    let t = wait_until(&app, &card, |t| t["column"] != "running");
+    assert_eq!(t["column"], "ready", "{t}");
+    assert_eq!(t["feedback"], "the check wants the word fixed");
+    assert!(t["error"].is_null());
+}
