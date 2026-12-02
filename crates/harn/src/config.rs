@@ -302,7 +302,10 @@ impl Default for AgentConfig {
 
 impl Config {
     pub fn parse(text: &str) -> Result<Self> {
-        let config: Self = toml::from_str(text).context("invalid harn.toml")?;
+        let mut config: Self = toml::from_str(text).context("invalid harn.toml")?;
+        if config.agent.kind == AgentKind::Codex && config.agent.command == "claude" {
+            config.agent.command = "codex".into();
+        }
         anyhow::ensure!(config.max_attempts >= 1, "max_attempts must be at least 1");
         anyhow::ensure!(
             config.max_cost_usd >= 0.0,

@@ -211,16 +211,22 @@ pub trait Adapter {
     /// The argument list for the CLI, without the program name.
     fn args(&self, cfg: &AgentConfig, req: &Request) -> Vec<String>;
     /// Folds one parsed JSON line of the agent's output into `collector`.
+    /// Only called for a CLI whose output is a `stream-json` event stream.
     fn push(&self, collector: &mut Collector, event: &Value);
-    /// The live feed lines worth showing for one event.
+    /// The live feed lines worth showing for one event. Only called for a
+    /// CLI whose output is a `stream-json` event stream.
     fn feed(&self, event: &Value) -> Vec<String>;
+    /// Builds the final result from the whole stdout and whether the
+    /// process exited successfully, for a CLI with no event stream to
+    /// collect from (`push`/`feed` are not called for it).
+    fn parse(&self, stdout: &str, exit_ok: bool) -> Result<AgentResult>;
 }
 
 /// The adapter for this project's configured agent.
 pub fn adapter_for(kind: AgentKind) -> Box<dyn Adapter> {
     match kind {
         AgentKind::Claude => Box::new(ClaudeAdapter),
-        AgentKind::Codex => todo!("Codex adapter: see the dependent task"),
+        AgentKind::Codex => Box::new(CodexAdapter),
     }
 }
 
@@ -256,6 +262,60 @@ impl Adapter for ClaudeAdapter {
 
     fn feed(&self, event: &Value) -> Vec<String> {
         crate::feed::render(event)
+    }
+
+    fn parse(&self, stdout: &str, _exit_ok: bool) -> Result<AgentResult> {
+        parse(stdout)
+    }
+}
+
+/// The Codex CLI (`codex exec`), in non-interactive mode. Codex prints plain
+/// text rather than a `stream-json` event stream, so this adapter only has a
+/// single-line result to show: no live tool-call feed, no cost reporting
+/// (Codex does not print one, so `total_cost_usd` is always 0.0), and no
+/// session resume (`--resume` is Claude-only and has no Codex equivalent, so
+/// `req.resume` is ignored).
+pub struct CodexAdapter;
+
+impl Adapter for CodexAdapter {
+    fn args(&self, cfg: &AgentConfig, req: &Request) -> Vec<String> {
+        let mut a: Vec<String> = vec!["exec".into(), "--skip-git-repo-check".into()];
+        // Codex has no `--allowedTools` equivalent to let specific commands
+        // through; its sandbox is coarser, so `permission_mode` picks one of
+        // Codex's own approval levels instead.
+        a.push(match cfg.permission_mode.as_str() {
+            "bypassPermissions" => "--dangerously-bypass-approvals-and-sandbox".into(),
+            "acceptEdits" => "--full-auto".into(),
+            _ => "--sandbox=read-only".into(),
+        });
+        if let Some(m) = &cfg.model {
+            a.extend(["--model".into(), m.clone()]);
+        }
+        a.extend(cfg.extra_args.iter().cloned());
+        // Codex exec has no flag for extra system instructions, so they are
+        // folded into the prompt itself.
+        let prompt = if req.system.is_empty() {
+            req.prompt.to_string()
+        } else {
+            format!("{}\n\n{}", req.system, req.prompt)
+        };
+        a.push(prompt);
+        a
+    }
+
+    fn push(&self, _collector: &mut Collector, _event: &Value) {}
+
+    fn feed(&self, _event: &Value) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn parse(&self, stdout: &str, exit_ok: bool) -> Result<AgentResult> {
+        Ok(AgentResult {
+            is_error: !exit_ok,
+            result: stdout.trim().to_string(),
+            total_cost_usd: 0.0,
+            ..Default::default()
+        })
     }
 }
 
@@ -839,10 +899,19 @@ fn run_events(
     });
     let mut last = Instant::now();
     let mut killed = None;
+    // Codex prints plain text, not `stream-json` events: there is nothing to
+    // feed the collector or `on_event`, so its lines are just kept for the
+    // final result.
+    let mut raw_output = String::new();
     loop {
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(line) => {
                 last = Instant::now();
+                if cfg.kind != AgentKind::Claude {
+                    raw_output.push_str(&line);
+                    raw_output.push('\n');
+                    continue;
+                }
                 let Ok(event) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
@@ -873,6 +942,11 @@ fn run_events(
         res.result = why;
         res.duration_ms = start.elapsed().as_millis();
         collector.finish(&mut res);
+        return Ok(res);
+    }
+    if cfg.kind != AgentKind::Claude {
+        let mut res = adapter.parse(&raw_output, status.success())?;
+        res.duration_ms = start.elapsed().as_millis();
         return Ok(res);
     }
     // Stopped by the plan's limit before it could print a result.
@@ -1137,6 +1211,78 @@ mod tests {
         );
         assert!(!a.contains(&"--append-system-prompt".to_string()));
         assert!(!a.contains(&"--resume".to_string()));
+    }
+
+    #[test]
+    fn codex_adapter_builds_args() {
+        let cfg = AgentConfig {
+            kind: AgentKind::Codex,
+            model: Some("gpt-5-codex".into()),
+            permission_mode: "acceptEdits".into(),
+            ..AgentConfig::default()
+        };
+        let a = CodexAdapter.args(
+            &cfg,
+            &Request {
+                prompt: "do it",
+                system: "ctx",
+                resume: Some("ignored"),
+            },
+        );
+        assert_eq!(
+            a,
+            [
+                "exec",
+                "--skip-git-repo-check",
+                "--full-auto",
+                "--model",
+                "gpt-5-codex",
+                "ctx\n\ndo it",
+            ]
+        );
+    }
+
+    #[test]
+    fn codex_adapter_parses_output() {
+        let res = CodexAdapter.parse("some thinking\nDone.\n", true).unwrap();
+        assert_eq!(res.result, "some thinking\nDone.");
+        assert!(!res.is_error);
+        assert_eq!(res.total_cost_usd, 0.0);
+
+        let res = CodexAdapter.parse("boom", false).unwrap();
+        assert!(res.is_error);
+        assert_eq!(res.result, "boom");
+    }
+
+    #[test]
+    fn runs_a_fake_codex_script() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let script = d.path().join("codex");
+        std::fs::write(&script, "#!/bin/sh\necho 'All done.'\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = AgentConfig {
+            command: script.display().to_string(),
+            kind: AgentKind::Codex,
+            ..AgentConfig::default()
+        };
+        let req = Request {
+            prompt: "x",
+            system: "",
+            resume: None,
+        };
+        let res = run_limited(
+            d.path(),
+            &cfg,
+            &req,
+            &mut |_| {},
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert!(!res.is_error);
+        assert_eq!(res.result, "All done.");
+        assert_eq!(res.total_cost_usd, 0.0);
     }
 
     fn env(pairs: &[&str]) -> Vec<(String, String)> {
