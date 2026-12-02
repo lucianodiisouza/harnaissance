@@ -903,6 +903,18 @@ function Details({
           branch <code>{t.branch}</code>
         </p>
       )}
+      {t.touches.length > 0 && (
+        <section>
+          <h3>Touches</h3>
+          <ul className="touches-list">
+            {t.touches.map((p) => (
+              <li key={p}>
+                <code>{p}</code>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
 
       {t.runs.length > 0 && (
         <section>
