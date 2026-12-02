@@ -464,7 +464,7 @@ fn auto_push_sends_the_merge_to_the_remote() {
     assert!(state["run"]["error"].is_null(), "{state}");
     assert_eq!(state["state"]["ahead"], 0);
     assert_eq!(
-        sh(&bare, "git rev-parse main"),
+        sh(&bare, "git --git-dir=. rev-parse main"),
         sh(&repo, "git rev-parse HEAD")
     );
     assert!(sh(&repo, "git log -1 --format=%s").starts_with("harn:"));
@@ -473,13 +473,13 @@ fn auto_push_sends_the_merge_to_the_remote() {
 #[test]
 fn manual_push_waits_for_the_button() {
     let (_d, repo, bare, app) = pushing_repo("manual");
-    let before = sh(&bare, "git rev-parse main");
+    let before = sh(&bare, "git --git-dir=. rev-parse main");
     run_and_merge(&app);
     let state = call(&app, Method::Get, "/api/projects/demo/push", json!(null));
     assert_eq!(state["mode"], "manual");
     assert_eq!(state["state"]["ahead"], 1);
     assert!(state["run"]["at"].is_null());
-    assert_eq!(sh(&bare, "git rev-parse main"), before);
+    assert_eq!(sh(&bare, "git --git-dir=. rev-parse main"), before);
 
     call(&app, Method::Post, "/api/projects/demo/push", json!(null));
     let state = wait_until(&app, "/api/projects/demo/push", |s| {
@@ -487,7 +487,7 @@ fn manual_push_waits_for_the_button() {
     });
     assert_eq!(state["state"]["ahead"], 0, "{state}");
     assert_eq!(
-        sh(&bare, "git rev-parse main"),
+        sh(&bare, "git --git-dir=. rev-parse main"),
         sh(&repo, "git rev-parse HEAD")
     );
 }
@@ -515,7 +515,7 @@ fn a_refused_push_keeps_the_commits_and_says_why() {
     assert!(error.contains("main is protected"), "{error}");
     assert_eq!(state["state"]["ahead"], 1);
     assert_ne!(
-        sh(&bare, "git rev-parse main"),
+        sh(&bare, "git --git-dir=. rev-parse main"),
         sh(&repo, "git rev-parse HEAD")
     );
 }

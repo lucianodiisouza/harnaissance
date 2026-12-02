@@ -62,7 +62,7 @@ A role is not a persona: it is what the agent gets and may do. Profiles live in 
 - ✅ Mobile layout: one column at a time with a column switcher, full-screen card thread
 - ✅ Project chat ("harn" itself) with past sessions: create and move cards, ask what is running, what it cost; its tools are harn's API, it does not touch code
 - ⬜ Installable (PWA) and a notification when a card reaches Review
-- ⬜ Remote access, pluggable: more than one provider at a time, each with its own auth story. To evaluate: Tailscale (private network, no public URL), Cloudflare Tunnel + Access (public URL behind SSO), ngrok, the VPS mode. Criteria: who can reach it, login, cost, latency of the live feed, setup on a new machine
+- ⬜ Remote access, pluggable: more than one provider at a time, each with its own auth story. Evaluated in [docs/remote-access.md](docs/remote-access.md): default to Tailscale (`serve` mode); harn needs a shared-token check in `serve.rs::route` before any exposure beyond `localhost`
 
 ## Stage 2 · it runs on its own 🔄
 

@@ -182,7 +182,10 @@ mod tests {
     }
 
     fn remote_head(bare: &Path) -> String {
-        git(bare, &["rev-parse", "main"]).unwrap()
+        // `--git-dir` names the bare repo explicitly; newer git's
+        // `safe.bareRepository` check otherwise refuses to treat the cwd as
+        // one.
+        git(bare, &["--git-dir=.", "rev-parse", "main"]).unwrap()
     }
 
     #[test]
