@@ -274,3 +274,39 @@ fn cost_cap_stops_a_card_and_the_daily_budget_stops_the_worker() {
     let t = drive(&e.app, &url, |t| t["column"] == "failed");
     assert!(t["error"].as_str().unwrap().contains("already cost"), "{t}");
 }
+
+#[test]
+fn an_epic_moves_to_done_with_its_last_card() {
+    let e = setup("[review]\nenabled = true\n[autopilot]\nqueue = true\nland = \"merge\"");
+    let epic = call(
+        &e.app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "p", "title": "the epic", "kind": "epic" }),
+    );
+    let epic_url = format!("/api/tasks/{}", epic["id"].as_str().unwrap());
+    let child = call(
+        &e.app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "p", "title": "the file thing", "column": "ready", "parent": epic["id"] }),
+    );
+    drive(
+        &e.app,
+        &format!("/api/tasks/{}", child["id"].as_str().unwrap()),
+        |t| t["column"] == "done",
+    );
+    let epic = call(&e.app, Method::Get, &epic_url, json!(null));
+    assert_eq!(epic["column"], "done");
+    let chat = call(
+        &e.app,
+        Method::Get,
+        &format!("{epic_url}/chat"),
+        json!(null),
+    );
+    assert!(chat
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["text"] == "Every card in this epic is done."));
+}

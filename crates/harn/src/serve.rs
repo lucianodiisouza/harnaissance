@@ -14,7 +14,7 @@ use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::agent;
 use crate::assistant::{self, Action, Sessions};
-use crate::board::{Board, ChatEntry, Column, Task};
+use crate::board::{self, Board, ChatEntry, Column, Kind, Task};
 use crate::config::{self, Config};
 use crate::git;
 use crate::planner;
@@ -114,6 +114,8 @@ impl App {
         let _g = self.lock.lock().unwrap();
         for p in self.reg.list()? {
             let board = Board::open(&p.path);
+            // Cards from before card numbers get theirs.
+            board.backfill()?;
             for mut t in board.list()? {
                 if t.planning {
                     t.planning = false;
@@ -237,20 +239,22 @@ impl App {
                 let auto_plan = Config::load(&p.path)
                     .map(|c| c.autopilot.plan)
                     .unwrap_or(false);
-                for t in Board::open(&p.path).list()? {
+                let tasks = Board::open(&p.path).list()?;
+                let epics: HashSet<&str> = tasks
+                    .iter()
+                    .filter(|t| t.is_epic())
+                    .map(|t| t.id.as_str())
+                    .collect();
+                for t in tasks.iter().cloned() {
                     planning |= t.planning;
-                    if t.column == Column::Ready {
+                    if t.column == Column::Ready && !t.is_epic() {
                         ready.push((p.clone(), t));
-                    } else if auto_plan && unplanned(&t) {
+                    } else if auto_plan && unplanned(&t, &epics) {
                         backlog.push((p.clone(), t));
                     }
                 }
             }
-            ready.sort_by(|a, b| {
-                a.1.order
-                    .total_cmp(&b.1.order)
-                    .then(a.1.created_at.cmp(&b.1.created_at))
-            });
+            ready.sort_by(|a, b| board::queue_cmp(&a.1, &b.1));
             for (p, mut t) in ready.into_iter().take(free) {
                 t.column = Column::Running;
                 t.error = None;
@@ -261,11 +265,7 @@ impl App {
             // A slot is still free and Ready is empty: plan the next Backlog
             // card, one at a time, so planning keeps pace with the work.
             if picked.len() < free && !planning {
-                backlog.sort_by(|a, b| {
-                    a.1.order
-                        .total_cmp(&b.1.order)
-                        .then(a.1.created_at.cmp(&b.1.created_at))
-                });
+                backlog.sort_by(|a, b| board::queue_cmp(&a.1, &b.1));
                 if let Some((p, mut t)) = backlog.into_iter().next() {
                     t.planning = true;
                     Board::open(&p.path).save(&mut t)?;
@@ -576,6 +576,7 @@ impl App {
                     let mut st = Task::new(&p.id, &sub.title, &sub.body, col, order);
                     st.agent = valid(&sub.agent);
                     st.parent = Some(t.id.clone());
+                    st.priority = t.priority;
                     if board.save(&mut st).is_ok() {
                         let _ = board.post(
                             &st.id,
@@ -774,10 +775,11 @@ impl App {
                 body,
                 agent,
                 column,
+                priority,
             } => {
                 let column = column.unwrap_or(Column::Backlog);
                 let t = self.create_task(
-                    &json!({ "project": p.id, "title": title, "body": body, "agent": agent, "column": column })
+                    &json!({ "project": p.id, "title": title, "body": body, "agent": agent, "column": column, "priority": priority })
                         .to_string(),
                 )?;
                 let line = format!(
@@ -792,11 +794,13 @@ impl App {
                 title,
                 body,
                 agent,
+                priority,
             } => {
                 ours(&id)?;
                 let t = self.patch_task(
                     &id,
-                    &json!({ "title": title, "body": body, "agent": agent }).to_string(),
+                    &json!({ "title": title, "body": body, "agent": agent, "priority": priority })
+                        .to_string(),
                 )?;
                 Ok((
                     format!("Edited \"{}\".", t["title"].as_str().unwrap_or("")),
@@ -1024,8 +1028,11 @@ impl App {
         for p in self.reg.list()? {
             let tasks = Board::open(&p.path).list()?;
             let count = |c: Column| tasks.iter().filter(|t| t.column == c).count();
+            let prefix = Config::load(&p.path)
+                .map(|c| c.board.prefix)
+                .unwrap_or_default();
             out.push(json!({
-                "id": p.id, "name": p.name, "path": p.path,
+                "id": p.id, "name": p.name, "path": p.path, "prefix": prefix,
                 "counts": {
                     "backlog": count(Column::Backlog), "ready": count(Column::Ready),
                     "running": count(Column::Running), "review": count(Column::Review),
@@ -1063,6 +1070,7 @@ impl App {
         };
         // The repository map agents get, built now so the first card doesn't wait for it.
         crate::git::exclude_harn_dir(&p.path)?;
+        Board::open(&p.path).backfill()?;
         let (_, stats) = crate::index::update(&p.path)?;
         let mut v = json!(p);
         v["wroteToml"] = json!(wrote_toml);
@@ -1128,6 +1136,10 @@ impl App {
             body: String,
             column: Option<Column>,
             agent: Option<String>,
+            priority: Option<u8>,
+            #[serde(default)]
+            kind: Kind,
+            parent: Option<String>,
         }
         let b: B = parse(body)?;
         if b.title.trim().is_empty() {
@@ -1137,11 +1149,20 @@ impl App {
         if !column.is_manual() {
             return Err(bad("new tasks go to backlog or ready"));
         }
+        if b.kind == Kind::Epic && column != Column::Backlog {
+            return Err(bad("an epic never runs: it goes to backlog"));
+        }
         let p = self.project(&b.project)?;
         let _g = self.lock.lock().unwrap();
         let board = Board::open(&p.path);
         let mut t = Task::new(&p.id, &b.title, &b.body, column, board.next_order(column)?);
         t.agent = b.agent.filter(|a| !a.is_empty());
+        t.kind = b.kind;
+        t.priority = check_priority(b.priority)?.unwrap_or(t.priority);
+        if let Some(parent) = b.parent.filter(|x| !x.is_empty()) {
+            check_parent(&board, &t.id, &parent)?;
+            t.parent = Some(parent);
+        }
         board.save(&mut t)?;
         board.post(&t.id, &ChatEntry::new("you", "message", t.prompt()))?;
         Ok(json!(t))
@@ -1156,10 +1177,36 @@ impl App {
             order: Option<f64>,
             /// Empty string clears it.
             agent: Option<String>,
+            priority: Option<u8>,
+            kind: Option<Kind>,
+            /// The epic or card this one belongs to; empty string clears it.
+            parent: Option<String>,
         }
         let b: B = parse(body)?;
         let _g = self.lock.lock().unwrap();
         let (p, board, mut t) = self.task(id)?;
+        if let Some(pr) = check_priority(b.priority)? {
+            t.priority = pr;
+        }
+        if let Some(parent) = b.parent {
+            if parent.is_empty() {
+                t.parent = None;
+            } else {
+                check_parent(&board, &t.id, &parent)?;
+                t.parent = Some(parent);
+            }
+        }
+        if let Some(kind) = b.kind.filter(|k| *k != t.kind) {
+            if t.column != Column::Backlog || t.planning {
+                return Err(conflict("only a backlog card can become an epic or a task"));
+            }
+            t.kind = kind;
+        }
+        if t.is_epic() && b.column.is_some_and(|c| c != Column::Backlog) {
+            return Err(conflict(
+                "an epic never runs; it moves to done with its cards",
+            ));
+        }
         let editable = matches!(t.column, Column::Backlog | Column::Ready | Column::Failed);
         if t.planning && (b.column.is_some() || b.title.is_some() || b.body.is_some()) {
             return Err(conflict("the planner is still working on this card"));
@@ -1202,7 +1249,8 @@ impl App {
             t.order = o;
         }
         board.save(&mut t)?;
-        Ok(json!(t))
+        close_epics(&board);
+        Ok(json!(board.get(id)?.unwrap_or(t)))
     }
 
     fn delete_task(&self, id: &str) -> Reply {
@@ -1215,6 +1263,13 @@ impl App {
             clear_branch(&p, &mut t)?;
         }
         board.delete(id)?;
+        // Its cards stay, on their own.
+        for mut c in board.list()? {
+            if c.parent.as_deref() == Some(id) {
+                c.parent = None;
+                board.save(&mut c)?;
+            }
+        }
         Ok(json!({ "ok": true }))
     }
 
@@ -1241,6 +1296,7 @@ impl App {
             id,
             &ChatEntry::new("harn", "status", format!("Merged {branch} ({short}).")),
         )?;
+        close_epics(&board);
         Ok(json!({ "task": t, "head": head }))
     }
 
@@ -1250,6 +1306,9 @@ impl App {
             let (p, board, mut t) = self.task(id)?;
             if t.column != Column::Backlog || t.planning {
                 return Err(conflict("only backlog cards that are not being planned"));
+            }
+            if t.is_epic() {
+                return Err(conflict("an epic is not planned; plan its cards"));
             }
             t.planning = true;
             t.error = None;
@@ -1280,7 +1339,7 @@ impl App {
             Column::Backlog => {
                 let (_, board, t) = self.task(id)?;
                 board.post(id, &ChatEntry::new("you", "message", &text))?;
-                if !t.planning {
+                if !t.planning && !t.is_epic() {
                     self.start_plan(id)?;
                 }
             }
@@ -1631,17 +1690,53 @@ fn respond(app: &App, web: Option<&Path>, mut req: Request) {
     }
 }
 
-/// Runs the server until the process is stopped.
+/// Closes the epics whose cards are all done, with a note on each.
+fn close_epics(board: &Board) {
+    if let Ok(closed) = board.close_epics() {
+        for e in closed {
+            let _ = board.post(
+                &e.id,
+                &ChatEntry::new("harn", "status", "Every card in this epic is done."),
+            );
+        }
+    }
+}
+
+fn check_priority(p: Option<u8>) -> std::result::Result<Option<u8>, Fail> {
+    match p {
+        Some(p) if p > board::LOWEST_PRIORITY => Err(bad("priority goes from 0 (P0) to 3 (P3)")),
+        _ => Ok(p),
+    }
+}
+
+/// `parent` must be another card on the same board, and not one below `id`.
+fn check_parent(board: &Board, id: &str, parent: &str) -> std::result::Result<(), Fail> {
+    if parent == id {
+        return Err(bad("a card cannot be its own parent"));
+    }
+    if board.get(parent)?.is_none() {
+        return Err(bad("the parent card is not on this board"));
+    }
+    let all = board.list()?;
+    if board::descendants(&all, id).iter().any(|t| t.id == parent) {
+        return Err(bad("that card is already below this one"));
+    }
+    Ok(())
+}
+
 /// A Backlog card autopilot may plan: nobody worked on it yet (no planner or
-/// agent run, no error) and it was not split off another card.
-fn unplanned(t: &Task) -> bool {
+/// agent run, no error) and it was not split off another card (a card in an
+/// epic is fine).
+fn unplanned(t: &Task, epics: &HashSet<&str>) -> bool {
     t.column == Column::Backlog
+        && !t.is_epic()
         && !t.planning
         && t.error.is_none()
         && t.runs.is_empty()
-        && t.parent.is_none()
+        && t.parent.as_deref().is_none_or(|p| epics.contains(p))
 }
 
+/// Runs the server until the process is stopped.
 pub fn serve(addr: &str, home: PathBuf, web: Option<PathBuf>) -> Result<()> {
     // Listen first: a second server on a taken port must not "recover" the
     // work the first one is doing.
