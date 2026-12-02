@@ -20,6 +20,7 @@ pub mod planner;
 pub mod power;
 pub mod projects;
 pub mod remote;
+pub mod router;
 pub mod run;
 pub mod runlog;
 pub mod runs;
