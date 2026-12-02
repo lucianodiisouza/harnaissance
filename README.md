@@ -193,6 +193,22 @@ enabled = true                    # a reviewer reads the diff after the checks p
 max_rounds = 1
 ```
 
+A profile can also set its own environment variables, which override the
+same-named ones from `[agent.env]`. This is the supported way to route a
+profile's tasks through a different Anthropic-compatible provider or tier,
+such as a cheap OpenRouter-routed model for low-stakes work, without harn
+knowing anything about the provider:
+
+```toml
+[agents.cheap]
+description = "Cheap tasks, routed through OpenRouter"
+model = "openrouter/some-cheap-model"
+
+[agents.cheap.env]
+ANTHROPIC_BASE_URL = "https://openrouter.ai/api/v1"
+ANTHROPIC_AUTH_TOKEN = "sk-or-..."
+```
+
 Two roles are built in:
 
 - **planner**: "Plan with planner" on a Backlog card. It reads the repo (read-only), rewrites the card as a spec with a done criterion, picks a role, and splits big requests into subtasks.
