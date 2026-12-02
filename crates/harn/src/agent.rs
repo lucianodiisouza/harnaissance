@@ -15,7 +15,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::AgentConfig;
+use crate::config::{AgentConfig, AgentKind};
 
 /// What one `claude -p` call reported.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -94,75 +94,145 @@ pub struct Collector {
 }
 
 impl Collector {
-    pub fn push(&mut self, event: &Value) {
+    /// Feeds one parsed JSON line, via `adapter`'s reading of the event.
+    pub fn push(&mut self, adapter: &dyn Adapter, event: &Value) {
+        adapter.push(self, event);
+    }
+
+    /// The turn for a model message id, starting a new one the first time
+    /// `id` is seen (adapters dedupe partial/updated messages by this id).
+    pub fn turn_for_message(&mut self, id: &str) -> usize {
+        match self.turn_by_message_id.get(id) {
+            Some(&i) => i,
+            None => {
+                let i = self.turns.len();
+                self.turns.push(Turn::default());
+                self.turn_by_message_id.insert(id.to_string(), i);
+                i
+            }
+        }
+    }
+
+    /// Replaces a turn's usage (messages report their running total, not a
+    /// delta).
+    pub fn set_turn_usage(&mut self, turn: usize, usage: Usage) {
+        self.turns[turn].usage = usage;
+    }
+
+    /// Records a tool call made in `turn`, unless `tool_id` was already
+    /// recorded. Returns whether it was added.
+    pub fn add_tool(&mut self, turn: usize, tool_id: &str, name: String, detail: String) -> bool {
+        if self.tool_by_id.contains_key(tool_id) {
+            return false;
+        }
+        let idx = self.tools.len();
+        self.tools.push(ToolCall {
+            turn,
+            name,
+            detail,
+            is_error: false,
+        });
+        self.tool_by_id.insert(tool_id.to_string(), idx);
+        self.turns[turn].tool_calls += 1;
+        true
+    }
+
+    /// Marks a previously recorded tool call as having failed or succeeded.
+    pub fn mark_tool_result(&mut self, tool_id: &str, is_error: bool) {
+        if let Some(&idx) = self.tool_by_id.get(tool_id) {
+            self.tools[idx].is_error = is_error;
+        }
+    }
+
+    pub fn set_result(&mut self, result: AgentResult) {
+        self.result = Some(result);
+    }
+
+    pub fn set_rate_limit(&mut self, rate_limit: RateLimit) {
+        *RATE_LIMIT.lock().unwrap() = Some(rate_limit.clone());
+        self.rate_limit = Some(rate_limit);
+    }
+}
+
+/// How one agent CLI's call is built and its output read. `run_events`
+/// dispatches on [`AgentKind`] to pick the implementation and otherwise
+/// knows nothing CLI-specific.
+pub trait Adapter {
+    /// The argument list for the CLI, without the program name.
+    fn args(&self, cfg: &AgentConfig, req: &Request) -> Vec<String>;
+    /// Folds one parsed JSON line of the agent's output into `collector`.
+    fn push(&self, collector: &mut Collector, event: &Value);
+    /// The live feed lines worth showing for one event.
+    fn feed(&self, event: &Value) -> Vec<String>;
+}
+
+/// The adapter for this project's configured agent.
+pub fn adapter_for(kind: AgentKind) -> Box<dyn Adapter> {
+    match kind {
+        AgentKind::Claude => Box::new(ClaudeAdapter),
+        AgentKind::Codex => todo!("Codex adapter: see the dependent task"),
+    }
+}
+
+/// Today's only supported CLI: `claude -p ... --output-format stream-json`.
+pub struct ClaudeAdapter;
+
+impl Adapter for ClaudeAdapter {
+    fn args(&self, cfg: &AgentConfig, req: &Request) -> Vec<String> {
+        claude_args(cfg, req)
+    }
+
+    fn push(&self, collector: &mut Collector, event: &Value) {
         match event["type"].as_str() {
-            Some("assistant") => self.push_assistant(event),
-            Some("user") => self.push_user(event),
+            Some("assistant") => push_assistant(collector, event),
+            Some("user") => push_user(collector, event),
             Some("result") => {
                 if let Ok(r) = serde_json::from_value::<AgentResult>(event.clone()) {
-                    self.result = Some(r);
+                    collector.set_result(r);
                 }
             }
             Some("rate_limit_event") => {
                 let now = crate::runlog::now_ms() as u64;
                 if let Some(r) = RateLimit::parse(&event["rate_limit_info"], now) {
-                    *RATE_LIMIT.lock().unwrap() = Some(r.clone());
-                    self.rate_limit = Some(r);
+                    collector.set_rate_limit(r);
                 }
             }
             _ => {}
         }
     }
 
-    fn push_assistant(&mut self, event: &Value) {
-        let message = &event["message"];
-        let id = message["id"].as_str().unwrap_or_default().to_string();
-        let turn = match self.turn_by_message_id.get(&id) {
-            Some(&i) => i,
-            None => {
-                let i = self.turns.len();
-                self.turns.push(Turn::default());
-                self.turn_by_message_id.insert(id, i);
-                i
-            }
-        };
-        if !message["usage"].is_null() {
-            if let Ok(usage) = serde_json::from_value::<Usage>(message["usage"].clone()) {
-                self.turns[turn].usage = usage;
-            }
-        }
-        for block in message["content"].as_array().into_iter().flatten() {
-            if block["type"] != "tool_use" {
-                continue;
-            }
-            let tool_id = block["id"].as_str().unwrap_or_default().to_string();
-            if self.tool_by_id.contains_key(&tool_id) {
-                continue;
-            }
-            let name = block["name"].as_str().unwrap_or("tool").to_string();
-            let detail = crate::feed::tool_detail(block);
-            let idx = self.tools.len();
-            self.tools.push(ToolCall {
-                turn,
-                name,
-                detail,
-                is_error: false,
-            });
-            self.tool_by_id.insert(tool_id, idx);
-            self.turns[turn].tool_calls += 1;
+    fn feed(&self, event: &Value) -> Vec<String> {
+        crate::feed::render(event)
+    }
+}
+
+fn push_assistant(collector: &mut Collector, event: &Value) {
+    let message = &event["message"];
+    let id = message["id"].as_str().unwrap_or_default();
+    let turn = collector.turn_for_message(id);
+    if !message["usage"].is_null() {
+        if let Ok(usage) = serde_json::from_value::<Usage>(message["usage"].clone()) {
+            collector.set_turn_usage(turn, usage);
         }
     }
-
-    fn push_user(&mut self, event: &Value) {
-        for block in event["message"]["content"].as_array().into_iter().flatten() {
-            if block["type"] != "tool_result" {
-                continue;
-            }
-            let tool_id = block["tool_use_id"].as_str().unwrap_or_default();
-            if let Some(&idx) = self.tool_by_id.get(tool_id) {
-                self.tools[idx].is_error = block["is_error"] == true;
-            }
+    for block in message["content"].as_array().into_iter().flatten() {
+        if block["type"] != "tool_use" {
+            continue;
         }
+        let tool_id = block["id"].as_str().unwrap_or_default();
+        let name = block["name"].as_str().unwrap_or("tool").to_string();
+        let detail = crate::feed::tool_detail(block);
+        collector.add_tool(turn, tool_id, name, detail);
+    }
+}
+
+fn push_user(collector: &mut Collector, event: &Value) {
+    for block in event["message"]["content"].as_array().into_iter().flatten() {
+        if block["type"] != "tool_result" {
+            continue;
+        }
+        let tool_id = block["tool_use_id"].as_str().unwrap_or_default();
+        collector.mark_tool_result(tool_id, block["is_error"] == true);
     }
 }
 
@@ -206,7 +276,7 @@ pub struct Request<'a> {
 ///
 /// `--allowedTools` is variadic, so it goes first (the next `--flag` ends it),
 /// and the prompt goes last, right after `-p`.
-pub fn args(cfg: &AgentConfig, req: &Request) -> Vec<String> {
+fn claude_args(cfg: &AgentConfig, req: &Request) -> Vec<String> {
     let mut a: Vec<String> = Vec::new();
     if !cfg.allowed_tools.is_empty() {
         a.push("--allowedTools".into());
@@ -513,8 +583,9 @@ pub fn run_limited(
     total: Duration,
     idle: Duration,
 ) -> Result<AgentResult> {
+    let adapter = adapter_for(cfg.kind);
     let mut on_event = |event: &Value| {
-        for l in crate::feed::render(event) {
+        for l in adapter.feed(event) {
             on_feed(&l);
         }
     };
@@ -587,13 +658,14 @@ fn run_events(
     idle: Duration,
 ) -> Result<AgentResult> {
     let start = Instant::now();
+    let adapter = adapter_for(cfg.kind);
     let mut cmd = Command::new(&cfg.command);
     for var in inherited_session_vars(std::env::vars(), &cfg.keep_env) {
         cmd.env_remove(var);
     }
     cmd.envs(&cfg.env);
     let mut child = cmd
-        .args(args(cfg, req))
+        .args(adapter.args(cfg, req))
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -627,7 +699,7 @@ fn run_events(
                 let Ok(event) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
-                collector.push(&event);
+                collector.push(adapter.as_ref(), &event);
                 on_event(&event);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -736,7 +808,7 @@ mod tests {
 
         // The collector keeps the last one for the whole process.
         let mut c = Collector::default();
-        c.push(&ev);
+        c.push(&ClaudeAdapter, &ev);
         assert_eq!(rate_limit(1).unwrap().status, "allowed_warning");
     }
 
@@ -842,7 +914,7 @@ mod tests {
             model: Some("sonnet".into()),
             ..AgentConfig::default()
         };
-        let a = args(
+        let a = ClaudeAdapter.args(
             &cfg,
             &Request {
                 prompt: "do it",
@@ -855,7 +927,7 @@ mod tests {
             "--allowedTools Bash(cargo *) Bash(git status *) Bash(git diff *) --output-format stream-json --verbose"
         ));
         assert!(s.ends_with("--model sonnet --resume s1 --append-system-prompt ctx -p do it"));
-        let a = args(
+        let a = ClaudeAdapter.args(
             &AgentConfig::default(),
             &Request {
                 prompt: "x",
@@ -939,7 +1011,7 @@ mod tests {
 
         let mut c = Collector::default();
         for e in &events {
-            c.push(e);
+            c.push(&ClaudeAdapter, e);
         }
 
         assert_eq!(c.turns.len(), 2);
