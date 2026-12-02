@@ -16,6 +16,11 @@ model = "sonnet"
 permission_mode = "acceptEdits"
 allowed_tools = ["Bash(cargo *)", "Bash(git status *)", "Bash(git diff *)", "Bash(ls *)", "Bash(which *)", "Bash(cd *)", "Bash(export *)", "Bash(printenv *)", "Bash(echo *)", "Bash(find *)", "Read"]
 
+# Research cards: the implementer's tools plus web search and fetch.
+[agents.research]
+description = "Researches options on the web and writes up a recommendation"
+allowed_tools = ["Bash(cargo *)", "Bash(git status *)", "Bash(git diff *)", "Bash(ls *)", "Bash(which *)", "Bash(cd *)", "Bash(export *)", "Bash(printenv *)", "Bash(echo *)", "Bash(find *)", "Read", "WebSearch", "WebFetch", "Bash(printf *)"]
+
 # After the checks pass, the built-in reviewer reads the diff and approves or
 # sends comments back to the implementer (one round).
 [review]
