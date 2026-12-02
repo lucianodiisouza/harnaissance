@@ -11,9 +11,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use crate::checks::CheckResult;
-use crate::eval::EvalSummary;
+use crate::checks::{self, CheckResult};
+use crate::config::Config;
+use crate::eval::{self, EvalSummary};
+use crate::git;
 use crate::run::Status;
+use crate::update;
 
 /// What was built and should be installed on success: the `harn` binary,
 /// plus the web app's build output when the checkout builds its own.
@@ -168,6 +171,51 @@ pub fn rollback(home: &Path) -> Result<Outcome> {
         relink(&dir, "previous", &current)?;
     }
     Ok(Outcome::Swapped { version: previous })
+}
+
+/// Builds the binary checked out at `repo` (reusing
+/// [`update::build_cargo`]), plus the web app's `dist` when `build_web` is
+/// set (reusing [`update::build_web_app`], always installing its packages
+/// since a freshly built worktree has no `node_modules` of its own).
+pub fn build_artifact(repo: &Path, release: bool, build_web: bool) -> Result<Artifact> {
+    let mut step = |_: &str, _: &str| {};
+    let binary = update::build_cargo(repo, release, &mut step)?;
+    let web_dist = build_web
+        .then(|| update::build_web_app(repo, true, &mut step))
+        .transpose()?;
+    Ok(Artifact { binary, web_dist })
+}
+
+/// Builds `rev` in a fresh worktree off `repo`, runs the project's checks
+/// (`cfg.checks`) and its reference eval suite (`eval_cases`) there, and on
+/// full success installs the result as the new `current` version (see
+/// [`build_and_swap`]). The worktree is always removed afterward, whatever
+/// the outcome.
+pub fn gate_and_swap_revision(
+    repo: &Path,
+    home: &Path,
+    rev: &str,
+    release: bool,
+    build_web: bool,
+    cfg: &Config,
+    eval_cases: &[eval::Case],
+) -> Result<Outcome> {
+    let root = git::repo_root(repo)?;
+    let version = git::resolve_rev(&root, rev)?;
+    let slug = format!("upgrade-{}", &version[..12.min(version.len())]);
+    let wt = git::create_worktree(&root, &slug, &version)?;
+    let outcome = build_and_swap(
+        home,
+        &version,
+        || build_artifact(&wt.path, release, build_web),
+        || checks::run_all(&wt.path, &cfg.checks),
+        || {
+            let cases: Vec<&eval::Case> = eval_cases.iter().collect();
+            eval::run_suite(&wt.path, &cases, cfg, false)
+        },
+    );
+    git::remove_worktree(&root, &wt)?;
+    outcome
 }
 
 #[cfg(test)]
@@ -362,5 +410,69 @@ mod tests {
         );
         assert_eq!(current_version(home), Some("v1".into()));
         assert_eq!(previous_version(home), Some("v2".into()));
+    }
+
+    /// End-to-end: a real (trivial) `cargo build` of the revision checked
+    /// out in a fresh worktree, real [`checks::run_all`] and real
+    /// [`eval::run_suite`] (against a fake agent, so no network is needed),
+    /// wired through [`gate_and_swap_revision`].
+    #[test]
+    fn gate_and_swap_revision_builds_checks_evals_and_installs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = crate::git::tests::temp_repo();
+        let root = git::repo_root(repo.path()).unwrap();
+
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"harn\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+
+        let agent = root.join("fake-agent");
+        let result = r#"{"type":"result","is_error":false,"result":"ok","session_id":"s1","num_turns":1,"total_cost_usd":0.0,"usage":{"input_tokens":1,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}"#;
+        std::fs::write(&agent, format!("#!/bin/sh\necho ok\necho '{result}'\n")).unwrap();
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        git::commit_all(&root, "add a trivial cargo project and a fake agent").unwrap();
+        let rev = git::head(&root).unwrap();
+
+        let cfg = Config {
+            checks: vec!["true".into()],
+            max_attempts: 1,
+            agent: crate::config::AgentConfig {
+                command: agent.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let case = eval::Case {
+            name: "noop".into(),
+            base: rev.clone(),
+            task: "do nothing".into(),
+            checks: Some(vec!["true".into()]),
+        };
+
+        let home = tempfile::tempdir().unwrap();
+        let outcome =
+            gate_and_swap_revision(&root, home.path(), "HEAD", false, false, &cfg, &[case])
+                .unwrap();
+
+        assert_eq!(
+            outcome,
+            Outcome::Swapped {
+                version: rev.clone()
+            }
+        );
+        assert_eq!(current_version(home.path()), Some(rev.clone()));
+        assert!(install_dir(home.path(), &rev).join("harn").exists());
+
+        // The gate's own worktree is cleaned up either way.
+        assert_eq!(
+            git::git(&root, &["branch", "--list", "harn/upgrade-*"]).unwrap(),
+            ""
+        );
     }
 }
