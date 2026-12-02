@@ -206,11 +206,23 @@ pub fn builtin_profile(name: &str) -> Option<Profile> {
     }
 }
 
+/// Which agent CLI protocol `command` speaks: picks the [`crate::agent::Adapter`]
+/// that builds its arguments and parses its output.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentKind {
+    #[default]
+    Claude,
+    Codex,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentConfig {
     /// The agent CLI. It must already be installed and logged in by the user.
     pub command: String,
+    /// Which CLI protocol `command` speaks.
+    pub kind: AgentKind,
     /// Passed as `--model` when set.
     pub model: Option<String>,
     /// Passed as `--permission-mode`.
@@ -259,6 +271,7 @@ impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             command: "claude".into(),
+            kind: AgentKind::default(),
             model: None,
             permission_mode: "acceptEdits".into(),
             allowed_tools: vec![
@@ -725,6 +738,13 @@ mod tests {
         assert_eq!(c.checks[1], "cargo clippy -- -D warnings");
         assert_eq!(c.fixes, vec!["cargo fmt"]);
         assert_eq!(c.agent.command, "claude");
+        assert_eq!(c.agent.kind, AgentKind::Claude);
+    }
+
+    #[test]
+    fn agent_kind_parses_from_toml() {
+        let c = Config::parse("[agent]\nkind = \"codex\"\n").unwrap();
+        assert_eq!(c.agent.kind, AgentKind::Codex);
     }
 
     #[test]
