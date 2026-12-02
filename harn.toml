@@ -14,7 +14,7 @@ max_cost_usd = 6
 command = "claude"
 model = "sonnet"
 permission_mode = "acceptEdits"
-allowed_tools = ["Bash(cargo *)", "Bash(git status *)", "Bash(git diff *)"]
+allowed_tools = ["Bash(cargo *)", "Bash(git status *)", "Bash(git diff *)", "Bash(ls *)", "Bash(which *)", "Bash(cd *)", "Bash(export *)", "Bash(printenv *)", "Bash(echo *)", "Bash(find *)", "Read"]
 
 # After the checks pass, the built-in reviewer reads the diff and approves or
 # sends comments back to the implementer (one round).
