@@ -3,11 +3,21 @@
 //! `<home>` is `$HARN_HOME`, or `~/.harn`.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use anyhow::{bail, Context, Result};
+use postgres::{Client, NoTls};
 use serde::{Deserialize, Serialize};
 
 use crate::slug::slugify;
+
+/// The schema `Backend::Postgres` creates on every connection
+/// (`CREATE TABLE IF NOT EXISTS`), kept in sync with
+/// `packaging/postgres/schema.sql`.
+const SCHEMA: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../packaging/postgres/schema.sql"
+));
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
@@ -90,13 +100,58 @@ pub fn home() -> PathBuf {
     base.join(".harn")
 }
 
+/// Where `Registry` keeps projects, settings and spend: local JSON/JSONL
+/// files under `home`, or a Postgres database when `DATABASE_URL` is set.
+/// `paused`/`set_paused` always use `home`: that is a local worker flag, not
+/// registry state shared across a hosted deployment.
+enum Backend {
+    File,
+    Postgres(Box<Mutex<Client>>),
+}
+
 pub struct Registry {
     home: PathBuf,
+    backend: Backend,
 }
 
 impl Registry {
+    /// Local files under `home`, or Postgres when `DATABASE_URL` is set and
+    /// reachable; falls back to local files (with a message on stderr) if
+    /// the database is configured but connecting fails, so a bad
+    /// `DATABASE_URL` cannot take `harn serve` down entirely.
     pub fn new(home: PathBuf) -> Self {
-        Self { home }
+        let url = std::env::var("DATABASE_URL")
+            .ok()
+            .filter(|u| !u.trim().is_empty());
+        match Self::try_connect(home.clone(), url.as_deref()) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!(
+                    "harn: could not use DATABASE_URL, falling back to local files under {}: {e:#}",
+                    home.display()
+                );
+                Self {
+                    home,
+                    backend: Backend::File,
+                }
+            }
+        }
+    }
+
+    /// Builds a registry explicitly: Postgres when `database_url` is
+    /// `Some`, local files otherwise. Used by tests so they can pick a
+    /// backend without touching the process-wide `DATABASE_URL` env var.
+    pub fn try_connect(home: PathBuf, database_url: Option<&str>) -> Result<Self> {
+        let backend = match database_url {
+            Some(url) => {
+                let mut client =
+                    Client::connect(url, NoTls).with_context(|| format!("connecting to {url}"))?;
+                client.batch_execute(SCHEMA)?;
+                Backend::Postgres(Box::new(Mutex::new(client)))
+            }
+            None => Backend::File,
+        };
+        Ok(Self { home, backend })
     }
 
     pub fn home(&self) -> &Path {
@@ -104,7 +159,23 @@ impl Registry {
     }
 
     pub fn list(&self) -> Result<Vec<Project>> {
-        read_json(&self.home.join("projects.json"))
+        match &self.backend {
+            Backend::File => read_json(&self.home.join("projects.json")),
+            Backend::Postgres(client) => {
+                let rows = client
+                    .lock()
+                    .unwrap()
+                    .query("SELECT id, name, path FROM projects ORDER BY id", &[])?;
+                Ok(rows
+                    .into_iter()
+                    .map(|r| Project {
+                        id: r.get(0),
+                        name: r.get(1),
+                        path: PathBuf::from(r.get::<_, String>(2)),
+                    })
+                    .collect())
+            }
+        }
     }
 
     pub fn get(&self, id: &str) -> Result<Option<Project>> {
@@ -116,7 +187,7 @@ impl Registry {
     pub fn add(&self, path: &Path, name: Option<&str>) -> Result<Project> {
         let root = crate::git::repo_root(path)
             .with_context(|| format!("{} is not inside a git repository", path.display()))?;
-        let mut all = self.list()?;
+        let all = self.list()?;
         if let Some(p) = all.iter().find(|p| p.path == root) {
             bail!("{} is already registered as {}", root.display(), p.id);
         }
@@ -141,29 +212,77 @@ impl Registry {
             name,
             path: root,
         };
-        all.push(p.clone());
-        write_json(&self.home.join("projects.json"), &all)?;
+        match &self.backend {
+            Backend::File => {
+                let mut all = all;
+                all.push(p.clone());
+                write_json(&self.home.join("projects.json"), &all)?;
+            }
+            Backend::Postgres(client) => {
+                client.lock().unwrap().execute(
+                    "INSERT INTO projects (id, name, path) VALUES ($1, $2, $3)",
+                    &[&p.id, &p.name, &p.path.to_string_lossy().into_owned()],
+                )?;
+            }
+        }
         Ok(p)
     }
 
     /// Forgets a project. Its repository and `.harn/` stay as they are.
     pub fn remove(&self, id: &str) -> Result<bool> {
-        let mut all = self.list()?;
-        let before = all.len();
-        all.retain(|p| p.id != id);
-        if all.len() == before {
-            return Ok(false);
+        match &self.backend {
+            Backend::File => {
+                let mut all = self.list()?;
+                let before = all.len();
+                all.retain(|p| p.id != id);
+                if all.len() == before {
+                    return Ok(false);
+                }
+                write_json(&self.home.join("projects.json"), &all)?;
+                Ok(true)
+            }
+            Backend::Postgres(client) => {
+                let n = client
+                    .lock()
+                    .unwrap()
+                    .execute("DELETE FROM projects WHERE id = $1", &[&id])?;
+                Ok(n > 0)
+            }
         }
-        write_json(&self.home.join("projects.json"), &all)?;
-        Ok(true)
     }
 
     pub fn settings(&self) -> Result<Settings> {
-        let path = self.home.join("settings.json");
-        if !path.exists() {
-            return Ok(Settings::default());
+        match &self.backend {
+            Backend::File => {
+                let path = self.home.join("settings.json");
+                if !path.exists() {
+                    return Ok(Settings::default());
+                }
+                read_json(&path)
+            }
+            Backend::Postgres(client) => {
+                let row = client.lock().unwrap().query_opt(
+                    "SELECT max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours \
+                     FROM settings WHERE id = 1",
+                    &[],
+                )?;
+                Ok(match row {
+                    Some(r) => Settings {
+                        max_parallel: r.get::<_, i32>(0) as u32,
+                        daily_budget_usd: r.get(1),
+                        auth: AuthSettings {
+                            mode: match r.get::<_, String>(2).as_str() {
+                                "password" => AuthMode::Password,
+                                _ => AuthMode::Off,
+                            },
+                            require_totp: r.get(3),
+                            session_hours: r.get::<_, i64>(4) as u64,
+                        },
+                    },
+                    None => Settings::default(),
+                })
+            }
         }
-        read_json(&path)
     }
 
     pub fn save_settings(&self, s: &Settings) -> Result<()> {
@@ -178,11 +297,33 @@ impl Registry {
         if s.daily_budget_usd.is_nan() || s.daily_budget_usd < 0.0 {
             bail!("dailyBudgetUsd cannot be negative");
         }
-        write_json(&self.home.join("settings.json"), s)
+        match &self.backend {
+            Backend::File => write_json(&self.home.join("settings.json"), s),
+            Backend::Postgres(client) => {
+                let mode = match s.auth.mode {
+                    AuthMode::Off => "off",
+                    AuthMode::Password => "password",
+                };
+                client.lock().unwrap().execute(
+                    "INSERT INTO settings (id, max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours) \
+                     VALUES (1, $1, $2, $3, $4, $5) \
+                     ON CONFLICT (id) DO UPDATE SET max_parallel = $1, daily_budget_usd = $2, \
+                     auth_mode = $3, require_totp = $4, session_hours = $5",
+                    &[
+                        &(s.max_parallel as i32),
+                        &s.daily_budget_usd,
+                        &mode,
+                        &s.auth.require_totp,
+                        &(s.auth.session_hours as i64),
+                    ],
+                )?;
+                Ok(())
+            }
+        }
     }
 
     /// Paused from the board: the worker starts nothing new. Kept across
-    /// restarts.
+    /// restarts. Always local: a worker-process flag, not registry state.
     pub fn paused(&self) -> bool {
         self.home.join("paused").exists()
     }
@@ -200,38 +341,75 @@ impl Registry {
 
     /// Records what an agent call cost.
     pub fn spend(&self, project: &str, what: &str, usd: f64) -> Result<()> {
-        use std::io::Write;
         if usd <= 0.0 {
             return Ok(());
         }
-        std::fs::create_dir_all(&self.home)?;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.home.join("spend.jsonl"))?;
-        let s = Spend {
-            ts: crate::runlog::now_ms() as u64,
-            project: project.into(),
-            what: what.into(),
-            usd,
-        };
-        writeln!(f, "{}", serde_json::to_string(&s)?)?;
-        Ok(())
+        let ts = crate::runlog::now_ms() as u64;
+        match &self.backend {
+            Backend::File => {
+                use std::io::Write;
+                std::fs::create_dir_all(&self.home)?;
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(self.home.join("spend.jsonl"))?;
+                let s = Spend {
+                    ts,
+                    project: project.into(),
+                    what: what.into(),
+                    usd,
+                };
+                writeln!(f, "{}", serde_json::to_string(&s)?)?;
+                Ok(())
+            }
+            Backend::Postgres(client) => {
+                client.lock().unwrap().execute(
+                    "INSERT INTO spend (ts, project, what, usd) VALUES ($1, $2, $3, $4)",
+                    &[&(ts as i64), &project, &what, &usd],
+                )?;
+                Ok(())
+            }
+        }
     }
 
     /// What agents cost in the 24 hours before `now` (epoch ms).
     pub fn spent_since_day_before(&self, now: u64) -> Result<f64> {
-        let text = match std::fs::read_to_string(self.home.join("spend.jsonl")) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0.0),
-            Err(e) => return Err(e.into()),
-        };
-        Ok(text
-            .lines()
-            .filter_map(|l| serde_json::from_str::<Spend>(l).ok())
-            .filter(|s| s.ts + DAY_MS > now)
-            .map(|s| s.usd)
-            .sum())
+        match &self.backend {
+            Backend::File => {
+                let text = match std::fs::read_to_string(self.home.join("spend.jsonl")) {
+                    Ok(t) => t,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0.0),
+                    Err(e) => return Err(e.into()),
+                };
+                Ok(text
+                    .lines()
+                    .filter_map(|l| serde_json::from_str::<Spend>(l).ok())
+                    .filter(|s| s.ts + DAY_MS > now)
+                    .map(|s| s.usd)
+                    .sum())
+            }
+            Backend::Postgres(client) => {
+                let since = now.saturating_sub(DAY_MS) as i64;
+                let row = client.lock().unwrap().query_one(
+                    "SELECT COALESCE(SUM(usd), 0) FROM spend WHERE ts > $1",
+                    &[&since],
+                )?;
+                Ok(row.get(0))
+            }
+        }
+    }
+
+    /// Test-only: clears every row so a run starts from a clean slate in a
+    /// test database that persists data between `cargo test` invocations.
+    #[cfg(test)]
+    fn clear_postgres_for_test(&self) -> Result<()> {
+        if let Backend::Postgres(client) = &self.backend {
+            client
+                .lock()
+                .unwrap()
+                .batch_execute("TRUNCATE projects, settings, spend")?;
+        }
+        Ok(())
     }
 }
 
@@ -297,6 +475,79 @@ mod tests {
     fn sums_the_last_day_of_spend() {
         let home = tempfile::tempdir().unwrap();
         let reg = Registry::new(home.path().to_path_buf());
+        reg.spend("a", "run", 1.5).unwrap();
+        reg.spend("b", "chat", 0.25).unwrap();
+        reg.spend("b", "chat", 0.0).unwrap();
+        let now = crate::runlog::now_ms() as u64;
+        assert!((reg.spent_since_day_before(now).unwrap() - 1.75).abs() < 1e-9);
+        assert_eq!(
+            reg.spent_since_day_before(now + DAY_MS + 1000).unwrap(),
+            0.0
+        );
+    }
+
+    /// Mirrors the three tests above against a real Postgres database, so
+    /// the Postgres backend is checked for the same behavior as the file
+    /// one. Needs a reachable database: run with
+    /// `DATABASE_URL=postgres://... cargo test -- --ignored`. Skips (rather
+    /// than panicking) when `DATABASE_URL` is unset, so plain `cargo test
+    /// --ignored` runs still pass without a database around.
+    fn postgres_registry() -> Option<(tempfile::TempDir, Registry)> {
+        let url = std::env::var("DATABASE_URL").ok()?;
+        let home = tempfile::tempdir().unwrap();
+        let reg = Registry::try_connect(home.path().to_path_buf(), Some(&url)).unwrap();
+        reg.clear_postgres_for_test().unwrap();
+        Some((home, reg))
+    }
+
+    #[test]
+    #[ignore]
+    fn adds_lists_and_removes_projects_postgres() {
+        let Some((_home, reg)) = postgres_registry() else {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        };
+        let repo = crate::git::tests::temp_repo();
+        assert!(reg.list().unwrap().is_empty());
+        let p = reg.add(repo.path(), Some("My App")).unwrap();
+        assert_eq!(p.id, "my-app");
+        assert_eq!(p.path, crate::git::repo_root(repo.path()).unwrap());
+        assert!(reg.add(repo.path(), None).is_err(), "same repo twice");
+        assert_eq!(reg.get("my-app").unwrap(), Some(p));
+        assert!(reg.remove("my-app").unwrap());
+        assert!(!reg.remove("my-app").unwrap());
+    }
+
+    #[test]
+    #[ignore]
+    fn settings_default_and_validate_postgres() {
+        let Some((_home, reg)) = postgres_registry() else {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        };
+        assert_eq!(reg.settings().unwrap().max_parallel, 2);
+        let s = |n| Settings {
+            max_parallel: n,
+            ..Settings::default()
+        };
+        reg.save_settings(&s(4)).unwrap();
+        assert_eq!(reg.settings().unwrap().max_parallel, 4);
+        assert!(reg.save_settings(&s(0)).is_err());
+        assert!(reg
+            .save_settings(&Settings {
+                daily_budget_usd: -1.0,
+                ..s(2)
+            })
+            .is_err());
+    }
+
+    #[test]
+    #[ignore]
+    fn sums_the_last_day_of_spend_postgres() {
+        let Some((_home, reg)) = postgres_registry() else {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        };
         reg.spend("a", "run", 1.5).unwrap();
         reg.spend("b", "chat", 0.25).unwrap();
         reg.spend("b", "chat", 0.0).unwrap();

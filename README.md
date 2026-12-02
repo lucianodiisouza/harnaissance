@@ -204,6 +204,59 @@ systemctl --user status harn
 
 Either way `harn serve`'s output goes to `~/.harn/serve.log` (override the data directory with `HARN_HOME`, which moves the log with it); on Linux you can also use `journalctl --user -u harn`. `harn service install` uses whichever `harn` binary is currently running and a `PATH` wide enough to find `claude` (your shell's `PATH` plus the common install locations), so install it by running the same `harn` you use from the terminal. `harn service uninstall` stops the process and removes the unit file; it leaves `~/.harn` and your projects untouched.
 
+## VPS mode: Docker Compose and Postgres
+
+For a hosted `harn serve` on a VPS, `Registry` (projects, settings, spend — everything else in `~/.harn`) can live in Postgres instead of flat files: set `DATABASE_URL` and it connects there, creating its tables itself (`CREATE TABLE IF NOT EXISTS`) on every connection. Unset, it behaves exactly as described above, local files under `HARN_HOME`. Per-project boards and chat (`harn.toml`, `.harn/board/`, `.harn/chat/`) always stay on the filesystem next to each repository — only the cross-project registry moves.
+
+The schema is also kept as a plain file, `packaging/postgres/schema.sql`, for applying by hand or for tools that expect a migration file:
+
+```sh
+psql "$DATABASE_URL" -f packaging/postgres/schema.sql
+```
+
+### Running with Docker Compose
+
+```sh
+docker compose up -d --build
+```
+
+This builds the web app and `harn` (`Dockerfile`), and starts two services (`docker-compose.yml`):
+
+- `postgres`: Postgres 16, with a named volume (`harn-postgres`) so projects/settings/spend survive a restart.
+- `harn`: `harn serve --web /app/web/dist`, on `0.0.0.0:7778` (published to the host as `7778:7778`), with `DATABASE_URL` already pointing at the `postgres` service and `HARN_HOME=/data` (a second named volume, `harn-data`, for the local `paused` flag and logs).
+
+Open `http://<vps-address>:7778` for the board. Before anything can run, Claude Code itself needs to be logged in **inside the container** — `harn` only starts the `claude` CLI it finds, same as a local install:
+
+```sh
+docker compose run --rm harn claude auth login
+```
+
+`docker-compose.yml` bind-mounts `~/.claude` into the container so that login persists across restarts without repeating it.
+
+The worker also needs to reach the git repositories it manages. Bind-mount the folder holding them (`HARN_PROJECTS_DIR`, default `./projects`, mounted at `/projects`) — one mount for a folder of repos, or add more mounts for repositories that live elsewhere — then add each one from the board's "Add project" dialog using its path *inside the container* (e.g. `/projects/my-app`), not the path on the host.
+
+Environment variables the `harn` service reads:
+
+| Variable | Default (in `docker-compose.yml`) | Purpose |
+|---|---|---|
+| `DATABASE_URL` | `postgres://harn:harn@postgres:5432/harn` | Selects the Postgres registry backend. |
+| `HARN_HOME` | `/data` | Where the local `paused` flag and `serve.log` live. |
+| `HARN_PROJECTS_DIR` | `./projects` (host) | Folder bind-mounted at `/projects`, holding the repositories to register. |
+
+Change the Postgres credentials and `DATABASE_URL` together if you edit `docker-compose.yml`; the default `harn`/`harn` pair is meant for a VPS where the database is not reachable from outside the Compose network.
+
+### Testing the Postgres backend
+
+`crates/harn/src/projects.rs` mirrors its three `Registry` unit tests against Postgres, `#[ignore]`d so a plain `cargo test` never needs a database. Run them against a real one with:
+
+```sh
+docker run --rm -d --name harn-test-pg -p 55432:5432 -e POSTGRES_PASSWORD=harn -e POSTGRES_DB=harn postgres:16-alpine
+DATABASE_URL=postgres://postgres:harn@localhost:55432/harn cargo test -p harn --lib projects:: -- --ignored
+docker stop harn-test-pg
+```
+
+Each test truncates the registry's tables first, so the same database can be reused between runs.
+
 ## Agents
 
 A card can be given a role. Roles are profiles in `harn.toml`; each one changes what the agent gets and may do, not how it talks:
