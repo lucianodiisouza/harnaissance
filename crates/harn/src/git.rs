@@ -228,6 +228,12 @@ pub fn diff(root: &Path, base: &str, branch: &str) -> Result<(String, String)> {
     Ok((stat, patch))
 }
 
+/// Pushes `branch` to `origin`, creating or updating the remote branch.
+pub fn push(dir: &Path, branch: &str) -> Result<()> {
+    git(dir, &["push", "-u", "origin", branch])?;
+    Ok(())
+}
+
 /// Merges `branch` into the branch checked out at `root`: fast-forward when
 /// possible, a merge commit otherwise. On a conflict the merge is aborted and
 /// the checkout is left as it was. Returns the new HEAD.
@@ -391,6 +397,28 @@ pub(crate) mod tests {
             .collect();
         let branches: HashSet<_> = worktrees.iter().map(|w| w.branch.clone()).collect();
         assert_eq!(branches.len(), 16, "every branch is distinct");
+    }
+
+    #[test]
+    fn push_sends_the_branch_to_origin() {
+        let repo = temp_repo();
+        let root = repo_root(repo.path()).unwrap();
+        let origin = tempfile::tempdir().unwrap();
+        git(origin.path(), &["init", "-q", "--bare"]).unwrap();
+        git(
+            &root,
+            &["remote", "add", "origin", &origin.path().to_string_lossy()],
+        )
+        .unwrap();
+        let base = head(&root).unwrap();
+        let wt = create_worktree(&root, "ship", &base).unwrap();
+        std::fs::write(wt.path.join("new.txt"), "x\n").unwrap();
+        commit_all(&wt.path, "add new").unwrap();
+
+        push(&wt.path, &wt.branch).unwrap();
+
+        let remote_branches = git(&root, &["ls-remote", "--heads", "origin"]).unwrap();
+        assert!(remote_branches.contains(&wt.branch));
     }
 
     #[test]

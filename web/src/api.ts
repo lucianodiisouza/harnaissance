@@ -90,6 +90,8 @@ export type Task = {
   branch: string | null;
   worktree: string | null;
   base: string | null;
+  /** The GitHub pull request opened for this branch, when autopilot landed it that way. */
+  prUrl: string | null;
   runs: string[];
   error: string | null;
   attempts: number;
@@ -138,7 +140,7 @@ export type AgentProfile = {
 export type AgentsInfo = {
   agents: AgentProfile[];
   review: { enabled: boolean; agent: string; maxRounds: number };
-  autopilot: { queue: boolean; plan?: boolean; land: "review" | "merge" };
+  autopilot: { queue: boolean; plan?: boolean; land: "review" | "merge" | "pr" };
   maxCostUsd: number;
 };
 

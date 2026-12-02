@@ -173,8 +173,8 @@ pub struct Autopilot {
     /// The worker plans Backlog cards itself, one at a time and only when the
     /// queue runs dry, top of the Backlog first. Needs `queue`.
     pub plan: bool,
-    /// What happens when a card passes: wait in Review for a person, or
-    /// merge on its own when the reviewer approved.
+    /// What happens when a card passes: wait in Review for a person, merge
+    /// on its own when the reviewer approved, or open a GitHub pull request.
     pub land: Land,
     /// After a merge, push the branch to the remote (`auto`), only when
     /// someone presses Push (`manual`), or never show it (`off`).
@@ -201,6 +201,9 @@ pub enum Land {
     #[default]
     Review,
     Merge,
+    /// Pushes the branch and opens a pull request with `gh`, instead of
+    /// merging locally.
+    Pr,
 }
 
 /// Read-only tools for roles that look but do not edit.
@@ -355,8 +358,8 @@ impl Config {
             "autopilot.plan = true needs autopilot.queue = true: planned cards would pile up in Backlog"
         );
         anyhow::ensure!(
-            config.autopilot.land != Land::Merge || config.review.enabled,
-            "autopilot.land = \"merge\" needs [review] enabled: harn merges only what the reviewer approved"
+            !matches!(config.autopilot.land, Land::Merge | Land::Pr) || config.review.enabled,
+            "autopilot.land = \"merge\" or \"pr\" needs [review] enabled: harn lands only what the reviewer approved"
         );
         anyhow::ensure!(
             valid_prefix(&config.board.prefix),
@@ -547,6 +550,7 @@ pub fn set_knobs(text: &str, k: &Knobs) -> Result<String> {
     let land = match k.land {
         Land::Review => "review",
         Land::Merge => "merge",
+        Land::Pr => "pr",
     };
     put(
         &mut doc,

@@ -18,6 +18,7 @@ use crate::assistant::{self, Action, Sessions};
 use crate::board::{self, Board, ChatEntry, Column, Kind, Source, Task};
 use crate::config::{self, Config};
 use crate::errlog;
+use crate::gh;
 use crate::git;
 use crate::inbox;
 use crate::land;
@@ -88,6 +89,9 @@ pub struct App {
     cf_jwks: Mutex<Option<CfJwks>>,
     /// OIDC logins sent to the provider and not yet back, by `state`.
     oidc_pending: Mutex<HashMap<String, OidcPending>>,
+    /// When `check_prs` last ran: it shells out to `gh`, so it does not run
+    /// on every tick.
+    pr_checked: Mutex<std::time::Instant>,
 }
 
 /// What `oidc_login` remembers until the provider redirects back.
@@ -184,6 +188,9 @@ pub struct PushRun {
     /// Epoch ms the last push ended.
     pub at: Option<u64>,
 }
+
+/// How long `check_prs` waits between runs.
+const PR_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Default)]
 struct Pause {
@@ -296,6 +303,11 @@ impl App {
             pending_logins: Mutex::new(HashMap::new()),
             cf_jwks: Mutex::new(None),
             oidc_pending: Mutex::new(HashMap::new()),
+            pr_checked: Mutex::new(
+                std::time::Instant::now()
+                    .checked_sub(PR_CHECK_INTERVAL)
+                    .unwrap_or_else(std::time::Instant::now),
+            ),
         });
         let _ = app.this.set(Arc::downgrade(&app));
         app
@@ -316,7 +328,13 @@ impl App {
                 }
                 if t.column == Column::Running {
                     let auto = Config::load(&p.path)
-                        .map(|c| c.autopilot.queue || c.autopilot.land == config::Land::Merge)
+                        .map(|c| {
+                            c.autopilot.queue
+                                || matches!(
+                                    c.autopilot.land,
+                                    config::Land::Merge | config::Land::Pr
+                                )
+                        })
                         .unwrap_or(false);
                     if auto && t.feedback.is_none() {
                         // On autopilot nobody may be around to press Retry.
@@ -515,6 +533,7 @@ impl App {
         if let Err(e) = self.file_errors() {
             eprintln!("harn serve: filing error cards: {e:#}");
         }
+        self.check_prs()?;
         if self.hold()?.is_some() {
             return Ok(0);
         }
@@ -651,6 +670,42 @@ impl App {
                 let app = Arc::clone(self);
                 let (p2, id, text) = (p.clone(), s.id.clone(), goal_text);
                 std::thread::spawn(move || app.answer(&p2, &id, &text));
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks every Review card with an open pull request and lands the
+    /// ones GitHub has merged, the same way a local merge does.
+    fn check_prs(&self) -> Result<()> {
+        {
+            let mut last = self.pr_checked.lock().unwrap();
+            if last.elapsed() < PR_CHECK_INTERVAL {
+                return Ok(());
+            }
+            *last = std::time::Instant::now();
+        }
+        let _g = self.lock.lock().unwrap();
+        for p in self.reg.list()? {
+            let board = Board::open(&p.path);
+            let mut changed = false;
+            for mut t in board.list()? {
+                if t.column != Column::Review {
+                    continue;
+                }
+                let Some(url) = t.pr_url.clone() else {
+                    continue;
+                };
+                let Ok(state) = gh::pr_state(&p.path, &url) else {
+                    continue;
+                };
+                if state == "MERGED" {
+                    complete_via_pr(&p, &board, &mut t)?;
+                    changed = true;
+                }
+            }
+            if changed {
+                close_epics(&board);
             }
         }
         Ok(())
@@ -1137,6 +1192,19 @@ impl App {
         }
         if approved && !resent && autopilot.land == config::Land::Merge {
             self.land_or_requeue(p, &task.id);
+        } else if approved && !resent && autopilot.land == config::Land::Pr {
+            if let Err(Fail(_, msg)) = self.open_pr(&task.id) {
+                let _ = board.post(
+                    &task.id,
+                    &ChatEntry::new(
+                        "harn",
+                        "error",
+                        format!(
+                            "Autopilot could not open a pull request, so it waits in Review: {msg}"
+                        ),
+                    ),
+                );
+            }
         }
         self.running.lock().unwrap().remove(&task.id);
     }
@@ -3256,6 +3324,30 @@ impl App {
         Ok(())
     }
 
+    /// Pushes the card's branch and opens a pull request for it, instead of
+    /// merging locally.
+    fn open_pr(&self, id: &str) -> Reply {
+        let _g = self.lock.lock().unwrap();
+        let (p, board, mut t) = self.task(id)?;
+        if t.column != Column::Review {
+            return Err(conflict("only tasks in review can get a pull request"));
+        }
+        if t.pr_url.is_some() {
+            return Err(conflict("this task already has a pull request"));
+        }
+        let branch = t.branch.clone().ok_or_else(|| conflict("no branch"))?;
+        git::push(&p.path, &branch).map_err(|e| conflict(format!("{e:#}")))?;
+        let url = gh::create_pr(&p.path, &branch, &t.title, &t.body)
+            .map_err(|e| conflict(format!("{e:#}")))?;
+        t.pr_url = Some(url.clone());
+        board.save(&mut t)?;
+        board.post(
+            id,
+            &ChatEntry::new("harn", "status", format!("Opened a pull request: {url}")),
+        )?;
+        Ok(json!({ "task": t, "url": url }))
+    }
+
     fn start_plan(&self, id: &str) -> Reply {
         let (p, t) = {
             let _g = self.lock.lock().unwrap();
@@ -3553,6 +3645,21 @@ fn clear_branch(p: &Project, t: &mut Task) -> Result<()> {
     }
     t.base = None;
     t.error = None;
+    Ok(())
+}
+
+/// Lands a card whose pull request GitHub has merged: clears the branch and
+/// worktree, moves it to Done, and tells the conversation.
+fn complete_via_pr(p: &Project, board: &Board, t: &mut Task) -> Result<()> {
+    let url = t.pr_url.clone().unwrap_or_default();
+    clear_branch(p, t)?;
+    t.column = Column::Done;
+    t.order = board.next_order(Column::Done)?;
+    board.save(t)?;
+    board.post(
+        &t.id,
+        &ChatEntry::new("harn", "status", format!("Merged on GitHub: {url}")),
+    )?;
     Ok(())
 }
 
@@ -4996,5 +5103,29 @@ mod tests {
         let err = fail(app.patch_task(&b.id, &json!({ "dependsOn": [a.id] }).to_string()));
         assert_eq!(err.0, 400);
         assert!(err.1.contains("cycle"), "{}", err.1);
+    }
+
+    #[test]
+    fn completing_via_pr_moves_the_card_to_done_and_clears_its_branch() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Project {
+            id: "p".into(),
+            name: "p".into(),
+            path: d.path().to_path_buf(),
+        };
+        let board = Board::open(&p.path);
+        let mut t = Task::new(&p.id, "ship it", "", Column::Review, 1.0);
+        t.branch = Some("harn/ship-it".into());
+        t.pr_url = Some("https://github.com/acme/widgets/pull/1".into());
+        board.save(&mut t).unwrap();
+
+        complete_via_pr(&p, &board, &mut t).unwrap();
+
+        assert_eq!(t.column, Column::Done);
+        assert_eq!(t.branch, None);
+        let saved = board.get(&t.id).unwrap().unwrap();
+        assert_eq!(saved.column, Column::Done);
+        let chat = board.chat(&t.id).unwrap();
+        assert!(chat.last().unwrap().text.contains("pull/1"));
     }
 }

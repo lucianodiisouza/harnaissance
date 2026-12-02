@@ -113,7 +113,7 @@ max_rounds = 1`}</CodeBlock>
 type Knobs = {
   queue: boolean;
   plan: boolean;
-  land: "review" | "merge";
+  land: "review" | "merge" | "pr";
   push: "auto" | "manual" | "off";
   review: boolean;
   maxCostUsd: number;
@@ -194,13 +194,18 @@ function KnobsForm({ project, tomlDirty, onSaved }: { project: string; tomlDirty
         <Choice
           label="When a card passes"
           value={k.land}
-          onChange={(v) => set({ land: v, review: v === "merge" ? true : k.review })}
+          onChange={(v) => set({ land: v, review: v === "merge" || v === "pr" ? true : k.review })}
           options={[
             { value: "review", label: "Wait in Review", hint: "A person merges or sends it back." },
             {
               value: "merge",
               label: "Merge when approved",
               hint: "Merges into the branch checked out in the repo once the reviewer approves. Needs the reviewer.",
+            },
+            {
+              value: "pr",
+              label: "Open a pull request",
+              hint: "Pushes the branch and opens a GitHub pull request once the reviewer approves. Needs the reviewer and the gh CLI.",
             },
           ]}
         />

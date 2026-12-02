@@ -588,12 +588,17 @@ function Card({
       )}
       {running && <LiveLine t={t} />}
       {t.column === "failed" && t.error && <p className="card-err">{t.error}</p>}
-      {(t.attempts > 0 || t.branch) && (
+      {(t.attempts > 0 || t.branch || t.prUrl) && (
         <footer>
           {t.attempts > 0 && <span>{t.attempts} att</span>}
           {t.tokens > 0 && <span>{tokens(t.tokens)}</span>}
           {t.costUsd > 0 && <span>{usd(t.costUsd)}</span>}
-          {t.column === "review" && t.branch && <code>{t.branch.replace(/^harn\//, "")}</code>}
+          {t.column === "review" && t.prUrl && (
+            <a href={t.prUrl} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>
+              Pull request
+            </a>
+          )}
+          {t.column === "review" && !t.prUrl && t.branch && <code>{t.branch.replace(/^harn\//, "")}</code>}
         </footer>
       )}
     </article>
@@ -678,7 +683,14 @@ function WorkerStatus({ project }: { project: string }) {
   const agents = useAgents(project === "all" ? null : project);
   const ap = agents?.autopilot;
   const money = (n: number) => `$${n.toFixed(n < 10 ? 2 : 0)}`;
-  const does = ap ? [ap.plan && "plans the backlog", ap.queue && "queues planned cards", ap.land === "merge" && "merges approved ones"].filter(Boolean) : [];
+  const does = ap
+    ? [
+        ap.plan && "plans the backlog",
+        ap.queue && "queues planned cards",
+        ap.land === "merge" && "merges approved ones",
+        ap.land === "pr" && "opens pull requests for approved ones",
+      ].filter(Boolean)
+    : [];
   return (
     <>
       {does.length > 0 && (
