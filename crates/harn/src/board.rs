@@ -32,6 +32,24 @@ impl Column {
     }
 }
 
+/// What a card is. An epic groups other cards (through their `parent`) and
+/// never runs: it waits in Backlog and moves to Done once all of its cards are.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    #[default]
+    Task,
+    Epic,
+}
+
+/// P0 (urgent) to P3 (low). New cards are P2.
+pub const DEFAULT_PRIORITY: u8 = 2;
+pub const LOWEST_PRIORITY: u8 = 3;
+
+fn default_priority() -> u8 {
+    DEFAULT_PRIORITY
+}
+
 /// Where a task came from. `local` for tasks made on the board; later
 /// `linear`, `jira`… with the item's id and link.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58,6 +76,10 @@ impl Default for Source {
 #[serde(rename_all = "camelCase")]
 pub struct Task {
     pub id: String,
+    /// Short number within the project (`#12`), given once and never reused.
+    /// 0 only on cards written before numbers existed, until backfilled.
+    #[serde(default)]
+    pub number: u64,
     pub project: String,
     pub title: String,
     #[serde(default)]
@@ -99,9 +121,14 @@ pub struct Task {
     /// A change request from a person; the next run continues on the branch.
     #[serde(default)]
     pub feedback: Option<String>,
-    /// The card this one was split from by the planner.
+    /// The card this one belongs to: the epic, or the card the planner
+    /// split it from.
     #[serde(default)]
     pub parent: Option<String>,
+    #[serde(default = "default_priority")]
+    pub priority: u8,
+    #[serde(default)]
+    pub kind: Kind,
 }
 
 impl Task {
@@ -109,6 +136,7 @@ impl Task {
         let now = now_ms() as u64;
         Self {
             id: new_id(),
+            number: 0,
             project: project.into(),
             title: title.trim().into(),
             body: body.trim().into(),
@@ -130,7 +158,13 @@ impl Task {
             review: None,
             feedback: None,
             parent: None,
+            priority: DEFAULT_PRIORITY,
+            kind: Kind::Task,
         }
+    }
+
+    pub fn is_epic(&self) -> bool {
+        self.kind == Kind::Epic
     }
 
     /// What the agent gets: the title, then the body if there is one.
@@ -143,7 +177,40 @@ impl Task {
     }
 }
 
-/// Short, sortable, unique within this process: base-36 millis + a counter.
+/// The order the worker takes cards in, in Ready and (for autopilot planning)
+/// in Backlog: priority first, then the board's order, then age.
+pub fn queue_cmp(a: &Task, b: &Task) -> std::cmp::Ordering {
+    a.priority
+        .cmp(&b.priority)
+        .then(a.order.total_cmp(&b.order))
+        .then(a.created_at.cmp(&b.created_at))
+}
+
+/// `id`'s cards below it, at any depth (an epic's tasks and their subtasks).
+pub fn descendants<'a>(all: &'a [Task], id: &str) -> Vec<&'a Task> {
+    let mut out: Vec<&Task> = Vec::new();
+    let mut frontier = vec![id.to_string()];
+    while let Some(p) = frontier.pop() {
+        for t in all.iter().filter(|t| t.parent.as_deref() == Some(p.as_str())) {
+            if t.id != id && !out.iter().any(|o| o.id == t.id) {
+                out.push(t);
+                frontier.push(t.id.clone());
+            }
+        }
+    }
+    out
+}
+
+/// An epic's work: (done, total) over the cards below it that are not epics.
+pub fn progress(all: &[Task], id: &str) -> (usize, usize) {
+    let work: Vec<&Task> = descendants(all, id)
+        .into_iter()
+        .filter(|t| !t.is_epic())
+        .collect();
+    let done = work.iter().filter(|t| t.column == Column::Done).count();
+    (done, work.len())
+}
+
 /// How a card's body is written, by the planner and by the chat: the coding
 /// agent gets the body as its task, and a person reads it to decide.
 pub const SPEC_FORMAT: &str = "Write the body in markdown, with these sections:\n\
@@ -157,6 +224,7 @@ A checklist (`- [ ] ...`) of observable, testable outcomes: behaviour, API or UI
 What not to touch or build in this card.\n\
 Be concrete: name the files and functions you saw in the code, not a roadmap heading. Read the code before you write the card.";
 
+/// Short, sortable, unique within this process: base-36 millis + a counter.
 pub fn new_id() -> String {
     static N: AtomicU64 = AtomicU64::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
@@ -254,13 +322,21 @@ impl Board {
         }
     }
 
-    /// Writes the task atomically (temp file + rename), stamping `updated_at`.
+    /// Writes the task atomically (temp file + rename), stamping `updated_at`
+    /// and giving a new card its number.
     pub fn save(&self, task: &mut Task) -> Result<()> {
         if !valid_id(&task.id) {
             bail!("invalid task id: {}", task.id);
         }
-        std::fs::create_dir_all(&self.dir)?;
+        if task.number == 0 {
+            task.number = self.next_number()?;
+        }
         task.updated_at = now_ms() as u64;
+        self.write(task)
+    }
+
+    fn write(&self, task: &Task) -> Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
         let tmp = self.dir.join(format!(".{}.tmp", task.id));
         std::fs::write(&tmp, serde_json::to_vec_pretty(task)?)?;
         std::fs::rename(&tmp, self.path(&task.id))?;
@@ -287,6 +363,71 @@ impl Board {
             .map(|t| t.order)
             .fold(0.0, f64::max)
             + 1.0)
+    }
+
+    /// The last number given, kept in `.seq` so a deleted card's number is
+    /// never given again. Without the file, numbers the cards that have none.
+    fn seq(&self) -> Result<u64> {
+        match std::fs::read_to_string(self.dir.join(".seq")) {
+            Ok(text) => Ok(text.trim().parse().unwrap_or(0)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.backfill(),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn next_number(&self) -> Result<u64> {
+        let n = self.seq()? + 1;
+        self.set_seq(n)?;
+        Ok(n)
+    }
+
+    fn set_seq(&self, n: u64) -> Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        let tmp = self.dir.join(".seq.tmp");
+        std::fs::write(&tmp, n.to_string())?;
+        std::fs::rename(&tmp, self.dir.join(".seq"))?;
+        Ok(())
+    }
+
+    /// Numbers the cards that have none, oldest first, after the highest
+    /// number given so far. Leaves `updated_at` alone. Returns that highest number.
+    pub fn backfill(&self) -> Result<u64> {
+        let mut all = self.list()?;
+        let given = match std::fs::read_to_string(self.dir.join(".seq")) {
+            Ok(text) => text.trim().parse().unwrap_or(0),
+            Err(_) => 0,
+        };
+        let mut max = all.iter().map(|t| t.number).fold(given, u64::max);
+        all.sort_by_key(|t| (t.created_at, t.id.clone()));
+        let mut changed = false;
+        for t in all.iter_mut().filter(|t| t.number == 0) {
+            max += 1;
+            t.number = max;
+            self.write(t)?;
+            changed = true;
+        }
+        if changed || max != given {
+            self.set_seq(max)?;
+        }
+        Ok(max)
+    }
+
+    /// Moves to Done every open epic whose cards are all done (at least one).
+    /// Returns the epics it closed.
+    pub fn close_epics(&self) -> Result<Vec<Task>> {
+        let all = self.list()?;
+        let mut closed = Vec::new();
+        for e in all.iter().filter(|t| t.is_epic() && t.column != Column::Done) {
+            let (done, total) = progress(&all, &e.id);
+            if total > 0 && done == total {
+                let mut e = e.clone();
+                e.column = Column::Done;
+                e.order = self.next_order(Column::Done)?;
+                self.save(&mut e)?;
+                closed.push(e);
+            }
+        }
+        Ok(closed)
     }
 
     fn path(&self, id: &str) -> PathBuf {
@@ -380,6 +521,97 @@ mod tests {
         let ids: std::collections::HashSet<String> = (0..500).map(|_| new_id()).collect();
         assert_eq!(ids.len(), 500);
         assert!(ids.iter().all(|i| valid_id(i)));
+    }
+
+    #[test]
+    fn numbers_cards_once_and_never_reuses_a_number() {
+        let d = tempfile::tempdir().unwrap();
+        let board = Board::open(d.path());
+        let mut a = Task::new("p", "a", "", Column::Backlog, 1.0);
+        let mut b = Task::new("p", "b", "", Column::Backlog, 2.0);
+        board.save(&mut a).unwrap();
+        board.save(&mut b).unwrap();
+        assert_eq!((a.number, b.number), (1, 2));
+        board.save(&mut a).unwrap();
+        assert_eq!(a.number, 1, "a number never changes");
+        board.delete(&b.id).unwrap();
+        let mut c = Task::new("p", "c", "", Column::Backlog, 3.0);
+        board.save(&mut c).unwrap();
+        assert_eq!(c.number, 3, "a deleted card's number is not given again");
+    }
+
+    #[test]
+    fn backfills_numbers_oldest_first() {
+        let d = tempfile::tempdir().unwrap();
+        let board = Board::open(d.path());
+        // Cards from before numbers: written without one, and no `.seq`.
+        let mut ts = Vec::new();
+        for (i, title) in ["old", "older", "new"].iter().enumerate() {
+            let mut t = Task::new("p", title, "", Column::Backlog, i as f64);
+            t.created_at = [20, 10, 30][i];
+            board.write(&t).unwrap();
+            ts.push(t);
+        }
+        let raw = std::fs::read_to_string(board.path(&ts[0].id)).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        v.as_object_mut().unwrap().remove("number");
+        v.as_object_mut().unwrap().remove("priority");
+        std::fs::write(board.path(&ts[0].id), v.to_string()).unwrap();
+        let old = board.get(&ts[0].id).unwrap().unwrap();
+        assert_eq!((old.number, old.priority), (0, DEFAULT_PRIORITY));
+
+        assert_eq!(board.backfill().unwrap(), 3);
+        let n = |id: &str| board.get(id).unwrap().unwrap().number;
+        assert_eq!((n(&ts[1].id), n(&ts[0].id), n(&ts[2].id)), (1, 2, 3));
+        assert_eq!(board.get(&ts[0].id).unwrap().unwrap().updated_at, ts[0].updated_at);
+        assert_eq!(board.backfill().unwrap(), 3, "idempotent");
+        let mut t = Task::new("p", "next", "", Column::Backlog, 9.0);
+        board.save(&mut t).unwrap();
+        assert_eq!(t.number, 4);
+    }
+
+    #[test]
+    fn the_queue_takes_priority_then_order() {
+        let mut a = Task::new("p", "a", "", Column::Ready, 1.0);
+        let mut b = Task::new("p", "b", "", Column::Ready, 2.0);
+        let c = Task::new("p", "c", "", Column::Ready, 3.0);
+        a.priority = 3;
+        b.priority = 0;
+        let mut q = [a, c, b];
+        q.sort_by(queue_cmp);
+        let titles: Vec<&str> = q.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, ["b", "c", "a"]);
+    }
+
+    #[test]
+    fn epics_count_their_cards_and_close_when_all_are_done() {
+        let d = tempfile::tempdir().unwrap();
+        let board = Board::open(d.path());
+        let mut epic = Task::new("p", "epic", "", Column::Backlog, 1.0);
+        epic.kind = Kind::Epic;
+        board.save(&mut epic).unwrap();
+        let mut task = Task::new("p", "task", "", Column::Done, 1.0);
+        task.parent = Some(epic.id.clone());
+        board.save(&mut task).unwrap();
+        let mut sub = Task::new("p", "sub", "", Column::Review, 2.0);
+        sub.parent = Some(task.id.clone());
+        board.save(&mut sub).unwrap();
+
+        let all = board.list().unwrap();
+        assert_eq!(progress(&all, &epic.id), (1, 2), "subtasks count too");
+        assert!(board.close_epics().unwrap().is_empty());
+
+        sub.column = Column::Done;
+        board.save(&mut sub).unwrap();
+        let closed = board.close_epics().unwrap();
+        assert_eq!(closed.len(), 1);
+        assert_eq!(board.get(&epic.id).unwrap().unwrap().column, Column::Done);
+
+        // An empty epic stays open.
+        let mut empty = Task::new("p", "empty", "", Column::Backlog, 2.0);
+        empty.kind = Kind::Epic;
+        board.save(&mut empty).unwrap();
+        assert!(board.close_epics().unwrap().is_empty());
     }
 
     #[test]
