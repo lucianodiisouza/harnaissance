@@ -159,8 +159,22 @@ fn not_found() -> Fail {
     Fail(404, "not found".into())
 }
 
+/// A marker so [`merge_task`] can tell "the task is gone" (404) apart from
+/// every other failure of [`App::try_land`] (409), which only it sees as a
+/// plain [`anyhow::Error`].
+#[derive(Debug)]
+struct NotFoundErr;
+
+impl std::fmt::Display for NotFoundErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "not found")
+    }
+}
+
+impl std::error::Error for NotFoundErr {}
+
 fn not_found_err() -> anyhow::Error {
-    anyhow!("not found")
+    NotFoundErr.into()
 }
 
 type Reply = std::result::Result<Value, Fail>;
@@ -2003,7 +2017,13 @@ impl App {
     }
 
     fn merge_task(&self, id: &str) -> Reply {
-        self.try_land(id).map_err(|e| conflict(format!("{e:#}")))
+        self.try_land(id).map_err(|e| {
+            if e.downcast_ref::<NotFoundErr>().is_some() {
+                not_found()
+            } else {
+                conflict(format!("{e:#}"))
+            }
+        })
     }
 
     /// The merge itself, as a plain `anyhow::Result` so a caller (autopilot)
@@ -2080,16 +2100,17 @@ impl App {
         };
         t.land_attempts += 1;
         if t.land_attempts > MAX_LAND_ATTEMPTS {
+            let attempts = t.land_attempts - 1;
+            let _ = board.save(&mut t);
             let _ = board.post(
                 id,
                 &ChatEntry::new(
                     "harn",
                     "error",
                     format!(
-                        "Still conflicts with {base} in {}; after {} automatic rebases, \
-                         this needs a person.",
+                        "Still conflicts with {base} in {}; after {attempts} automatic \
+                         rebases, this needs a person.",
                         files.join(", "),
-                        t.land_attempts - 1
                     ),
                 ),
             );
@@ -2937,6 +2958,13 @@ mod tests {
 
     fn fail(reply: Reply) -> Fail {
         reply.expect_err("expected an error reply")
+    }
+
+    #[test]
+    fn merging_a_missing_task_is_a_404_not_a_409() {
+        let (_home, app) = test_app();
+        let Fail(code, _) = fail(app.merge_task("nope"));
+        assert_eq!(code, 404);
     }
 
     #[test]
