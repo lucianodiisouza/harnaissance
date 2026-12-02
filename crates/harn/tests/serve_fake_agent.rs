@@ -317,3 +317,74 @@ fn planner_implementer_reviewer_and_change_request() {
     assert_eq!(r["task"]["column"], "ready");
     assert_eq!(r["task"]["feedback"], "one more thing");
 }
+
+#[test]
+fn a_missing_check_program_fails_the_card_and_is_named_before_denials() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let agent = d.path().join("fake-agent");
+    std::fs::write(
+        &agent,
+        "#!/bin/sh\necho x >> \"$(dirname \"$0\")/calls\"\n\
+         echo '{\"type\":\"result\",\"is_error\":false,\"result\":\"ok\",\"session_id\":\"s1\",\"usage\":{},\
+         \"permission_denials\":[{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"which cargo\"}}]}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = [\"harn-no-such-tool --check\"]\nfixes = []\n[review]\nenabled = false\n\
+             [agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    let t = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "demo", "title": "anything" }),
+    );
+    let url = format!("/api/tasks/{}", t["id"].as_str().unwrap());
+    call(&app, Method::Patch, &url, json!({ "column": "ready" }));
+    assert_eq!(app.tick().unwrap(), 1);
+    let task = wait_until(&app, &url, |t| t["column"] != "running");
+
+    assert_eq!(task["column"], "failed");
+    let error = task["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("check command not found: harn-no-such-tool."),
+        "{error}"
+    );
+    assert_eq!(task["attempts"], 1);
+    assert_eq!(
+        std::fs::read_to_string(d.path().join("calls")).unwrap(),
+        "x\n"
+    );
+
+    // The conversation says why, not "checks still failing".
+    let chat = call(&app, Method::Get, &format!("{url}/chat"), json!(null)).to_string();
+    assert!(
+        chat.contains("Check command not found: harn-no-such-tool."),
+        "{chat}"
+    );
+
+    let denials = call(&app, Method::Get, &format!("{url}/denials"), json!(null));
+    assert_eq!(denials["missing"]["name"], "harn-no-such-tool");
+    assert_eq!(denials["missing"]["command"], "harn-no-such-tool --check");
+    assert_eq!(denials["denials"].as_array().unwrap().len(), 1);
+}

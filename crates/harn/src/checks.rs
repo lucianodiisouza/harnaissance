@@ -9,7 +9,7 @@ use serde::Serialize;
 
 use crate::compress::compress;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct CheckResult {
     pub command: String,
     pub ok: bool,
@@ -68,10 +68,9 @@ pub fn run_fixes(dir: &Path, commands: &[String]) -> Result<Vec<CheckResult>> {
 /// The shell's exit code for a command it could not find.
 const NOT_FOUND: i32 = 127;
 
-/// "check command not found: cargo" when a check failed because a program it
-/// runs is missing. That is the machine's setup, not the agent's work, so no
-/// further attempt can fix it.
-pub fn missing_command(results: &[CheckResult]) -> Option<String> {
+/// The program a failed check could not find (exit 127) and that check's
+/// command: `("cargo", "cargo fmt --check")`.
+pub fn missing_program(results: &[CheckResult]) -> Option<(String, String)> {
     let r = results
         .iter()
         .find(|r| !r.ok && r.exit_code == Some(NOT_FOUND))?;
@@ -87,9 +86,16 @@ pub fn missing_command(results: &[CheckResult]) -> Option<String> {
             .filter(|n| !n.is_empty())
     });
     let name = named.or_else(|| r.command.split_whitespace().next())?;
+    Some((name.to_string(), r.command.clone()))
+}
+
+/// "check command not found: cargo" when a check failed because a program it
+/// runs is missing. That is the machine's setup, not the agent's work, so no
+/// further attempt can fix it.
+pub fn missing_command(results: &[CheckResult]) -> Option<String> {
+    let (name, command) = missing_program(results)?;
     Some(format!(
-        "check command not found: {name} (`{}` exited 127). Install it or put it on the PATH harn runs with, then retry.",
-        r.command
+        "check command not found: {name}. The server's PATH doesn't have it (`{command}` exited 127). Install it or start harn with it on PATH, then retry."
     ))
 }
 
@@ -157,7 +163,7 @@ mod tests {
         assert_eq!(rs[1].exit_code, Some(127));
         let msg = missing_command(&rs).unwrap();
         assert!(
-            msg.starts_with("check command not found: harn-no-such-tool "),
+            msg.starts_with("check command not found: harn-no-such-tool."),
             "{msg}"
         );
 

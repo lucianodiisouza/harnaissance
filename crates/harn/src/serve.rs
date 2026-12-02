@@ -529,9 +529,20 @@ impl App {
                 post_run(&board, &task.id, &author, &s.log, log.as_deref());
                 let text = match s.status {
                     Status::Passed => "Checks passed. Waiting for your review.".to_string(),
-                    Status::Failed => {
-                        format!("Checks still failing after {} attempts.", s.attempts)
-                    }
+                    // A cost cap or a missing program says more than the count.
+                    Status::Failed => match s.error.as_deref() {
+                        Some(e) => {
+                            let mut c = e.chars();
+                            c.next()
+                                .map(|f| f.to_uppercase().chain(c).collect())
+                                .unwrap_or_default()
+                        }
+                        None => format!(
+                            "Checks still failing after {} attempt{}.",
+                            s.attempts,
+                            if s.attempts == 1 { "" } else { "s" }
+                        ),
+                    },
                     Status::AgentError => format!(
                         "The agent stopped with an error: {}",
                         s.error.clone().unwrap_or_default()
@@ -1589,7 +1600,15 @@ impl App {
                 out.push(json!({ "tool": tool, "what": what, "rule": rule, "allowed": has }));
             }
         }
-        Ok(json!({ "agent": t.agent, "denials": out }))
+        // A missing program explains the failure better than the refusals,
+        // which are usually the agent looking for it.
+        let missing = attempts.iter().rev().find_map(|e| {
+            let checks: Vec<crate::checks::CheckResult> =
+                serde_json::from_value(e["checks"].clone()).ok()?;
+            crate::checks::missing_program(&checks)
+        });
+        let missing = missing.map(|(name, command)| json!({ "name": name, "command": command }));
+        Ok(json!({ "agent": t.agent, "denials": out, "missing": missing }))
     }
 
     /// Adds a rule to the `allowed_tools` of the card's agent in harn.toml.
