@@ -227,13 +227,22 @@ impl App {
             return Ok(0);
         }
         let mut picked = Vec::new();
+        let mut to_plan = None;
         {
             let _g = self.lock.lock().unwrap();
             let mut ready = Vec::new();
+            let mut backlog = Vec::new();
+            let mut planning = false;
             for p in self.reg.list()? {
+                let auto_plan = Config::load(&p.path)
+                    .map(|c| c.autopilot.plan)
+                    .unwrap_or(false);
                 for t in Board::open(&p.path).list()? {
+                    planning |= t.planning;
                     if t.column == Column::Ready {
                         ready.push((p.clone(), t));
+                    } else if auto_plan && unplanned(&t) {
+                        backlog.push((p.clone(), t));
                     }
                 }
             }
@@ -249,11 +258,37 @@ impl App {
                 self.running.lock().unwrap().insert(t.id.clone());
                 picked.push((p, t));
             }
+            // A slot is still free and Ready is empty: plan the next Backlog
+            // card, one at a time, so planning keeps pace with the work.
+            if picked.len() < free && !planning {
+                backlog.sort_by(|a, b| {
+                    a.1.order
+                        .total_cmp(&b.1.order)
+                        .then(a.1.created_at.cmp(&b.1.created_at))
+                });
+                if let Some((p, mut t)) = backlog.into_iter().next() {
+                    t.planning = true;
+                    Board::open(&p.path).save(&mut t)?;
+                    let _ = Board::open(&p.path).post(
+                        &t.id,
+                        &ChatEntry::new(
+                            "harn",
+                            "status",
+                            "Autopilot is planning it: the queue ran dry.",
+                        ),
+                    );
+                    to_plan = Some((p, t));
+                }
+            }
         }
         let n = picked.len();
         for (p, t) in picked {
             let app = Arc::clone(self);
             std::thread::spawn(move || app.run_task(&p, &t));
+        }
+        if let Some((p, t)) = to_plan {
+            let app = Arc::clone(self);
+            std::thread::spawn(move || app.plan_task(&p, &t));
         }
         Ok(n)
     }
@@ -935,7 +970,7 @@ impl App {
                     })
                     .collect();
                 Ok(
-                    json!({ "agents": list, "review": { "enabled": cfg.review.enabled, "agent": cfg.review.agent, "maxRounds": cfg.review.max_rounds }, "autopilot": { "queue": cfg.autopilot.queue, "land": cfg.autopilot.land }, "maxCostUsd": cfg.max_cost_usd }),
+                    json!({ "agents": list, "review": { "enabled": cfg.review.enabled, "agent": cfg.review.agent, "maxRounds": cfg.review.max_rounds }, "autopilot": { "queue": cfg.autopilot.queue, "plan": cfg.autopilot.plan, "land": cfg.autopilot.land }, "maxCostUsd": cfg.max_cost_usd }),
                 )
             }
             (Post, ["api", "tasks", id, "discard"]) => self.discard_task(id),
@@ -1597,6 +1632,16 @@ fn respond(app: &App, web: Option<&Path>, mut req: Request) {
 }
 
 /// Runs the server until the process is stopped.
+/// A Backlog card autopilot may plan: nobody worked on it yet (no planner or
+/// agent run, no error) and it was not split off another card.
+fn unplanned(t: &Task) -> bool {
+    t.column == Column::Backlog
+        && !t.planning
+        && t.error.is_none()
+        && t.runs.is_empty()
+        && t.parent.is_none()
+}
+
 pub fn serve(addr: &str, home: PathBuf, web: Option<PathBuf>) -> Result<()> {
     // Listen first: a second server on a taken port must not "recover" the
     // work the first one is doing.

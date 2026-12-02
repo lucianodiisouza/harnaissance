@@ -112,6 +112,7 @@ max_rounds = 1`}</CodeBlock>
 
 type Knobs = {
   queue: boolean;
+  plan: boolean;
   land: "review" | "merge";
   review: boolean;
   maxCostUsd: number;
@@ -164,10 +165,23 @@ function KnobsForm({ project, tomlDirty, onSaved }: { project: string; tomlDirty
         <Choice
           label="New cards from the planner"
           value={k.queue ? "on" : "off"}
-          onChange={(v) => set({ queue: v === "on" })}
+          onChange={(v) => set({ queue: v === "on", plan: v === "off" ? false : k.plan })}
           options={[
             { value: "off", label: "Stay in Backlog", hint: "You read the spec and queue it." },
             { value: "on", label: "Go to Ready", hint: "Planned cards, and the ones split off, start on their own." },
+          ]}
+        />
+        <Choice
+          label="Backlog cards"
+          value={k.plan ? "on" : "off"}
+          onChange={(v) => set({ plan: v === "on", queue: v === "on" ? true : k.queue })}
+          options={[
+            { value: "off", label: "Wait for you", hint: "A card is planned when you write to it." },
+            {
+              value: "on",
+              label: "Planned as needed",
+              hint: "When Ready runs dry, the planner takes the top Backlog card, one at a time. Planned cards go to Ready.",
+            },
           ]}
         />
         <Choice

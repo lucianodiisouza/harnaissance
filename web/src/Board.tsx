@@ -314,7 +314,7 @@ function WorkerStatus({ project }: { project: string }) {
   const agents = useAgents(project === "all" ? null : project);
   const ap = agents?.autopilot;
   const money = (n: number) => `$${n.toFixed(n < 10 ? 2 : 0)}`;
-  const does = ap ? [ap.queue && "queues planned cards", ap.land === "merge" && "merges approved ones"].filter(Boolean) : [];
+  const does = ap ? [ap.plan && "plans the backlog", ap.queue && "queues planned cards", ap.land === "merge" && "merges approved ones"].filter(Boolean) : [];
   return (
     <>
       {does.length > 0 && (
