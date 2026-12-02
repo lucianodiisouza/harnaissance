@@ -93,6 +93,7 @@ pub struct Hold {
 }
 
 /// An HTTP error: status code and message.
+#[derive(Debug)]
 struct Fail(u16, String);
 
 impl From<anyhow::Error> for Fail {
@@ -1382,6 +1383,7 @@ impl App {
 
     fn patch_task(&self, id: &str, body: &str) -> Reply {
         #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
         struct B {
             title: Option<String>,
             body: Option<String>,
@@ -1393,6 +1395,8 @@ impl App {
             kind: Option<Kind>,
             /// The epic or card this one belongs to; empty string clears it.
             parent: Option<String>,
+            /// Other cards that must be Done before this one runs.
+            depends_on: Option<Vec<String>>,
         }
         let b: B = parse(body)?;
         let _g = self.lock.lock().unwrap();
@@ -1407,6 +1411,15 @@ impl App {
                 check_parent(&board, &t.id, &parent)?;
                 t.parent = Some(parent);
             }
+        }
+        if let Some(deps) = b.depends_on {
+            if matches!(t.column, Column::Running | Column::Done) {
+                return Err(conflict(
+                    "a running or done card's dependencies cannot be edited",
+                ));
+            }
+            check_depends_on(&board, &t.id, &deps)?;
+            t.depends_on = deps;
         }
         if let Some(kind) = b.kind.filter(|k| *k != t.kind) {
             if t.column != Column::Backlog || t.planning {
@@ -2051,6 +2064,32 @@ fn check_parent(board: &Board, id: &str, parent: &str) -> std::result::Result<()
     Ok(())
 }
 
+/// `deps` must be other cards on the same board, not `id` itself, not an
+/// epic, and must not create a cycle once set.
+fn check_depends_on(board: &Board, id: &str, deps: &[String]) -> std::result::Result<(), Fail> {
+    for d in deps {
+        if d == id {
+            return Err(bad("a card cannot depend on itself"));
+        }
+        let dep = board
+            .get(d)?
+            .ok_or_else(|| bad("a dependency is not on this board"))?;
+        if dep.is_epic() {
+            return Err(bad("a card cannot depend on an epic"));
+        }
+    }
+    let all = board.list()?;
+    if let Some(cycle) = board::depends_on_cycle(&all, id, deps) {
+        let path = cycle
+            .iter()
+            .map(|t| format!("#{} {}", t.number, t.title))
+            .collect::<Vec<_>>()
+            .join(" -> ");
+        return Err(bad(format!("that would create a cycle: {path}")));
+    }
+    Ok(())
+}
+
 /// A line in the project's latest chat when the plan's usage limit stops the
 /// work, so it is there to read later too.
 fn note_limit_in_chat(p: &Project, until: u64) {
@@ -2192,5 +2231,80 @@ mod tests {
         done.insert(dep.id.clone());
         let picked = pick_ready(vec![((), t.clone())], &done, 1);
         assert_eq!(picked.len(), 1);
+    }
+
+    /// A server with one project (`p`) backed by a fresh board, under a
+    /// throwaway home dir.
+    fn test_app() -> (tempfile::TempDir, Arc<App>) {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("repo");
+        std::fs::create_dir_all(&path).unwrap();
+        let project = Project {
+            id: "p".into(),
+            name: "p".into(),
+            path,
+        };
+        std::fs::write(
+            home.path().join("projects.json"),
+            serde_json::to_vec(&vec![project]).unwrap(),
+        )
+        .unwrap();
+        let app = App::new(home.path().to_path_buf());
+        (home, app)
+    }
+
+    fn fail(reply: Reply) -> Fail {
+        reply.expect_err("expected an error reply")
+    }
+
+    #[test]
+    fn patch_task_sets_a_valid_depends_on() {
+        let (_home, app) = test_app();
+        let board = Board::open(&app.reg.get("p").unwrap().unwrap().path);
+        let mut dep = Task::new("p", "dep", "", Column::Backlog, 1.0);
+        board.save(&mut dep).unwrap();
+        let mut t = Task::new("p", "t", "", Column::Backlog, 2.0);
+        board.save(&mut t).unwrap();
+
+        let out = app
+            .patch_task(&t.id, &json!({ "dependsOn": [dep.id] }).to_string())
+            .unwrap();
+        assert_eq!(out["dependsOn"], json!([dep.id]));
+    }
+
+    #[test]
+    fn patch_task_rejects_bad_depends_on() {
+        let (_home, app) = test_app();
+        let board = Board::open(&app.reg.get("p").unwrap().unwrap().path);
+        let mut t = Task::new("p", "t", "", Column::Backlog, 1.0);
+        board.save(&mut t).unwrap();
+        let mut other = Task::new("p", "other", "", Column::Backlog, 2.0);
+        board.save(&mut other).unwrap();
+        let mut epic = Task::new("p", "epic", "", Column::Backlog, 3.0);
+        epic.kind = Kind::Epic;
+        board.save(&mut epic).unwrap();
+        let mut dep = Task::new("p", "dep", "", Column::Backlog, 4.0);
+        dep.depends_on = vec![t.id.clone()];
+        board.save(&mut dep).unwrap();
+
+        let patch =
+            |deps: Vec<String>| app.patch_task(&t.id, &json!({ "dependsOn": deps }).to_string());
+        assert_eq!(fail(patch(vec![t.id.clone()])).0, 400, "self-reference");
+        assert_eq!(fail(patch(vec!["nope".into()])).0, 400, "non-existent id");
+        assert_eq!(fail(patch(vec![epic.id.clone()])).0, 400, "an epic");
+        assert_eq!(fail(patch(vec![dep.id.clone()])).0, 400, "a cycle");
+    }
+
+    #[test]
+    fn patch_task_cannot_change_a_running_card_s_depends_on() {
+        let (_home, app) = test_app();
+        let board = Board::open(&app.reg.get("p").unwrap().unwrap().path);
+        let mut dep = Task::new("p", "dep", "", Column::Backlog, 1.0);
+        board.save(&mut dep).unwrap();
+        let mut t = Task::new("p", "t", "", Column::Running, 2.0);
+        board.save(&mut t).unwrap();
+
+        let out = app.patch_task(&t.id, &json!({ "dependsOn": [dep.id] }).to_string());
+        assert_eq!(fail(out).0, 409);
     }
 }
