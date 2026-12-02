@@ -52,7 +52,7 @@ pub fn build_with(dir: &Path, task: &str, extra: &[String]) -> Context {
         .map(PathBuf::from)
         .filter(|p| !p.is_absolute() && !p.components().any(|c| c.as_os_str() == ".."));
     let mentioned = mentioned_files(dir, task);
-    let mentioned: HashSet<PathBuf> = mentioned.into_iter().collect();
+    let mentioned_set: HashSet<&PathBuf> = mentioned.iter().collect();
     for p in extra.chain(mentioned.iter().cloned()) {
         if !paths.contains(&p) {
             paths.push(p);
@@ -72,7 +72,7 @@ pub fn build_with(dir: &Path, task: &str, extra: &[String]) -> Context {
             MAX_FILE_BYTES
         };
         let content = String::from_utf8_lossy(&bytes).into_owned();
-        let sliced = mentioned.contains(&rel).then(|| {
+        let sliced = mentioned_set.contains(&rel).then(|| {
             index
                 .files
                 .iter()
