@@ -1,0 +1,13 @@
+/* Picker: a button with its current value, opening a menu of options. */
+.picker { display: inline-flex; align-items: center; gap: var(--sp-6); min-height: 30px; padding: var(--sp-4) var(--sp-10); border: 1px solid var(--border); border-radius: var(--radius-chip); background: var(--bg); color: var(--text); font: var(--weight-medium) var(--text-sm) var(--sans); cursor: pointer; max-width: 240px; }
+.picker:hover { border-color: var(--border-strong); }
+.picker.on { border-color: var(--accent-border); background: var(--accent-bg); }
+.picker-label { color: var(--muted); font-weight: var(--weight-regular); }
+.picker-value { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.picker-caret { color: var(--muted); font-size: var(--text-3xs); }
+.picker-menu { display: flex; flex-direction: column; gap: 1px; }
+.picker-item { display: flex; flex-direction: column; align-items: flex-start; gap: 1px; width: 100%; text-align: left; padding: var(--sp-6) var(--sp-10); border-radius: var(--radius-sm); background: none; border: 0; color: var(--text); font: var(--text-md) var(--sans); cursor: pointer; }
+.picker-item:hover, .picker-item:focus-visible { background: var(--surface-2); outline: none; }
+.picker-item.on { background: var(--accent-bg); color: var(--accent-soft); }
+.picker-item small { color: var(--muted); font-size: var(--text-xs); }
+@media (max-width: 760px) { .picker { min-height: var(--touch); } .picker-item { min-height: var(--touch); justify-content: center; } }
