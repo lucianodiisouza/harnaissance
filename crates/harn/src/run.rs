@@ -275,6 +275,11 @@ pub fn run_observed(
         if let Some(c) = commit {
             summary.commits.push(c);
         }
+        if let Some(missing) = checks::missing_command(&results) {
+            summary.status = Status::Failed;
+            summary.error = Some(missing);
+            break;
+        }
         if passed {
             summary.status = Status::Passed;
             let Some(rcfg) = &review_cfg else { break };

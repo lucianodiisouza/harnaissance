@@ -65,6 +65,34 @@ pub fn run_fixes(dir: &Path, commands: &[String]) -> Result<Vec<CheckResult>> {
     commands.iter().map(|c| run_one(dir, c)).collect()
 }
 
+/// The shell's exit code for a command it could not find.
+const NOT_FOUND: i32 = 127;
+
+/// "check command not found: cargo" when a check failed because a program it
+/// runs is missing. That is the machine's setup, not the agent's work, so no
+/// further attempt can fix it.
+pub fn missing_command(results: &[CheckResult]) -> Option<String> {
+    let r = results
+        .iter()
+        .find(|r| !r.ok && r.exit_code == Some(NOT_FOUND))?;
+    // sh: cargo: command not found · sh: 1: cargo: not found (dash)
+    let named = r.errors.lines().find_map(|l| {
+        let l = l.trim();
+        let head = l
+            .strip_suffix(": command not found")
+            .or_else(|| l.strip_suffix(": not found"))?;
+        head.rsplit(": ")
+            .next()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+    });
+    let name = named.or_else(|| r.command.split_whitespace().next())?;
+    Some(format!(
+        "check command not found: {name} (`{}` exited 127). Install it or put it on the PATH harn runs with, then retry.",
+        r.command
+    ))
+}
+
 /// The feedback sent back to the agent after a failed attempt.
 pub fn feedback(results: &[CheckResult]) -> String {
     results
@@ -116,5 +144,24 @@ mod tests {
         let rs = run_all(d.path(), &["touch here".to_string()]).unwrap();
         assert!(rs[0].ok);
         assert!(d.path().join("here").exists());
+    }
+
+    #[test]
+    fn a_missing_program_is_named() {
+        let d = tempfile::tempdir().unwrap();
+        let rs = run_all(
+            d.path(),
+            &["true".into(), "harn-no-such-tool --check".into()],
+        )
+        .unwrap();
+        assert_eq!(rs[1].exit_code, Some(127));
+        let msg = missing_command(&rs).unwrap();
+        assert!(
+            msg.starts_with("check command not found: harn-no-such-tool "),
+            "{msg}"
+        );
+
+        let rs = run_all(d.path(), &["exit 1".into()]).unwrap();
+        assert_eq!(missing_command(&rs), None);
     }
 }

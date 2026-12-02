@@ -172,3 +172,34 @@ fn agent_does_not_inherit_parent_claude_code_session() {
     assert!(!seen.contains("CLAUDE"), "{seen}");
     assert!(seen.contains("ANTHROPIC_BASE_URL=http://proxy.test"));
 }
+
+#[test]
+fn a_missing_check_command_fails_at_once() {
+    let d = setup(&format!(
+        "#!/bin/sh\necho x >> \"$FAKE_LOG\"\necho fixed > done.txt\necho '{RESULT}'\n"
+    ));
+    let repo = d.path().join("repo");
+    let toml = std::fs::read_to_string(repo.join("harn.toml")).unwrap();
+    let toml = toml.replace(
+        &toml[..toml.find('\n').unwrap()],
+        "checks = [\"harn-no-such-tool build\"]",
+    );
+    std::fs::write(repo.join("harn.toml"), toml).unwrap();
+    sh(&repo, "git commit -qam 'missing tool'");
+    let log = d.path().join("agent.log");
+    let out = Command::new(env!("CARGO_BIN_EXE_harn"))
+        .args(["run", "anything"])
+        .current_dir(&repo)
+        .env("FAKE_LOG", &log)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success());
+    assert!(stdout.contains("status:   failed"), "{stdout}");
+    assert!(
+        stdout.contains("check command not found: harn-no-such-tool"),
+        "{stdout}"
+    );
+    // One agent call: the other attempts would hit the same missing program.
+    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+}
