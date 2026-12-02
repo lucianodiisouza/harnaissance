@@ -102,9 +102,15 @@ pub fn push(root: &Path, remote: &str, checks_: &[String]) -> Result<String> {
     let ours = git(root, &["rev-parse", "HEAD"])?;
     // Next to the cards' worktrees, which git and the index already skip.
     crate::git::exclude_harn_dir(root)?;
-    let wt = root.join(crate::git::HARN_DIR).join("worktrees").join("push-merge");
+    let wt = root
+        .join(crate::git::HARN_DIR)
+        .join("worktrees")
+        .join("push-merge");
     if wt.exists() {
-        let _ = git(root, &["worktree", "remove", "--force", &wt.to_string_lossy()]);
+        let _ = git(
+            root,
+            &["worktree", "remove", "--force", &wt.to_string_lossy()],
+        );
         let _ = std::fs::remove_dir_all(&wt);
     }
     let wt_s = wt.to_string_lossy().into_owned();
