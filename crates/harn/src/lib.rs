@@ -5,6 +5,7 @@ pub mod assistant;
 pub mod auth;
 pub mod board;
 pub mod browse;
+pub mod cfaccess;
 pub mod checks;
 pub mod compress;
 pub mod config;

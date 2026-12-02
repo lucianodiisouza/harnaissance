@@ -4,6 +4,8 @@
 
 This doc evaluates four options, recommends a default, and sketches how harn would make the choice pluggable. No provider is wired in by this card — see [ROADMAP.md](../ROADMAP.md) under "Conversation and mobile".
 
+**Update**: `AuthMode::Proxy` (`crates/harn/src/projects.rs`) now exists for operators who already run `harn serve` behind an authenticating reverse proxy (Tailscale `serve`, Cloudflare Access): it trusts a configurable identity header (`[auth].proxy.header`, e.g. `Tailscale-User-Login`), but only from an IP/CIDR on `[auth].proxy.trustedProxies` — `serve.rs::route` checks this before anything else. For Cloudflare Access specifically, setting `cloudflareTeamDomain` and `cloudflareAudience` also verifies the `Cf-Access-Jwt-Assertion` header's JWT (signature against Cloudflare's published JWKS, audience, expiry) rather than trusting the header's claims unchecked, per Cloudflare's own guidance that the JWT is the real credential. Full per-provider setup instructions (which header name, how to find the team domain and audience) are a separate follow-up; this card only adds the mechanism.
+
 ## The common problem: harn has zero auth today
 
 Every option below changes *who can reach the socket*. None of them, except Cloudflare Access, provide a login *inside the HTTP response* that harn's own API would see — Tailscale and ngrok (free plan) make reachability itself the access control, trusting the network layer completely. That means for any option that broadens reachability beyond "my own machine", harn needs **at minimum one of**:

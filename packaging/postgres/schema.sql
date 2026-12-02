@@ -24,7 +24,10 @@ CREATE TABLE IF NOT EXISTS settings (
     daily_budget_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
     auth_mode        TEXT NOT NULL DEFAULT 'off',
     require_totp     BOOLEAN NOT NULL DEFAULT FALSE,
-    session_hours    BIGINT NOT NULL DEFAULT 168
+    session_hours    BIGINT NOT NULL DEFAULT 168,
+    -- `ProxySettings` (header, trusted_proxies, Cloudflare team domain and
+    -- audience), serialized as JSON; only meaningful when auth_mode='proxy'.
+    proxy_settings   TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE TABLE IF NOT EXISTS spend (

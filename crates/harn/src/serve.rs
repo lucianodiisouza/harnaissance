@@ -71,7 +71,20 @@ pub struct App {
     sessions: Mutex<HashMap<String, Session>>,
     /// Consecutive failed logins, by lowercased username, for backoff.
     login_attempts: Mutex<HashMap<String, LoginAttempts>>,
+    /// Cloudflare Access's JWKS for `AuthMode::Proxy`, cached by team
+    /// domain for [`CF_JWKS_TTL`] so every request does not refetch it.
+    cf_jwks: Mutex<Option<CfJwks>>,
 }
+
+/// A cached Cloudflare Access JWKS, keyed by the team domain it came from.
+struct CfJwks {
+    team_domain: String,
+    json: String,
+    fetched_at: std::time::Instant,
+}
+
+/// How long a fetched Cloudflare Access JWKS is trusted before refetching.
+const CF_JWKS_TTL: Duration = Duration::from_secs(3600);
 
 /// A logged-in session: who, its CSRF value (double-submit), and when it
 /// expires (epoch ms).
@@ -99,14 +112,30 @@ fn login_backoff_secs(failures: u32) -> u64 {
     1u64 << (failures - LOGIN_BACKOFF_THRESHOLD).min(6)
 }
 
-/// The request's `Cookie`, `X-CSRF-Token` and `Authorization` headers, as
-/// seen by `respond()`.
-#[derive(Debug, Default, Clone, Copy)]
+/// The request's `Cookie`, `X-CSRF-Token` and `Authorization` headers, plus
+/// what `AuthMode::Proxy` needs, as seen by `respond()`.
+#[derive(Debug, Default, Clone)]
 pub struct Auth<'a> {
     pub cookie: Option<&'a str>,
     pub csrf: Option<&'a str>,
     /// The token after `Bearer `, not the whole header.
     pub bearer: Option<&'a str>,
+    /// Every request header, lowercased by name. `AuthMode::Proxy`'s
+    /// identity header name is configurable (per project settings), and
+    /// Cloudflare Access's `Cf-Access-Jwt-Assertion` is only read in that
+    /// mode, so both are looked up here rather than pulled out eagerly.
+    pub headers: HashMap<String, String>,
+    /// The connecting peer's address, for `AuthMode::Proxy`'s trusted-proxy
+    /// check. `None` for a caller that does not go through a real socket
+    /// (tests, `App::handle`).
+    pub peer: Option<std::net::IpAddr>,
+}
+
+impl Auth<'_> {
+    /// A request header's value, by name, case-insensitively.
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(&name.to_lowercase()).map(String::as_str)
+    }
 }
 
 /// A project's push to its remote: running now, or how the last one ended.
@@ -209,6 +238,7 @@ impl App {
             inbox: inbox::Cache::default(),
             sessions: Mutex::new(HashMap::new()),
             login_attempts: Mutex::new(HashMap::new()),
+            cf_jwks: Mutex::new(None),
         });
         let _ = app.this.set(Arc::downgrade(&app));
         app
@@ -1281,6 +1311,12 @@ impl App {
                 }
             }
         }
+        if settings.auth.mode == AuthMode::Proxy
+            && !open_route
+            && self.proxy_identity(auth, &settings.auth.proxy).is_none()
+        {
+            return Err(Fail(401, "login required".into()));
+        }
 
         match (method, seg.as_slice()) {
             (Post, ["api", "auth", "setup"]) => self.auth_setup(body),
@@ -1488,6 +1524,51 @@ impl App {
             }
             None => None,
         }
+    }
+
+    /// `AuthMode::Proxy`'s login: the identity header, but only from a
+    /// trusted proxy IP, and (when a Cloudflare team domain is configured)
+    /// only once `Cf-Access-Jwt-Assertion` verifies. `None` means
+    /// unauthenticated, regardless of why.
+    fn proxy_identity(&self, auth: &Auth, cfg: &crate::projects::ProxySettings) -> Option<String> {
+        let trusted = auth
+            .peer
+            .is_some_and(|ip| trusted_proxy(ip, &cfg.trusted_proxies));
+        if !trusted {
+            return None;
+        }
+        if let (Some(domain), Some(aud)) = (&cfg.cloudflare_team_domain, &cfg.cloudflare_audience) {
+            // The header's claims are not trusted by themselves: Cloudflare's
+            // own docs warn the JWT is the real credential, even from a
+            // trusted proxy IP with a plausible-looking header.
+            let jwt = auth.header("Cf-Access-Jwt-Assertion")?;
+            let jwks = self.cloudflare_jwks(domain).ok()?;
+            return crate::cfaccess::verify(jwt, &jwks, aud).ok();
+        }
+        auth.header(&cfg.header)
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(String::from)
+    }
+
+    /// Cloudflare Access's JWKS for `team_domain`, from the cache if fresh,
+    /// fetched and cached otherwise.
+    fn cloudflare_jwks(&self, team_domain: &str) -> Result<String> {
+        {
+            let cache = self.cf_jwks.lock().unwrap();
+            if let Some(c) = cache.as_ref() {
+                if c.team_domain == team_domain && c.fetched_at.elapsed() < CF_JWKS_TTL {
+                    return Ok(c.json.clone());
+                }
+            }
+        }
+        let json = crate::cfaccess::fetch_jwks(team_domain)?;
+        *self.cf_jwks.lock().unwrap() = Some(CfJwks {
+            team_domain: team_domain.to_string(),
+            json: json.clone(),
+            fetched_at: std::time::Instant::now(),
+        });
+        Ok(json)
     }
 
     fn auth_setup(&self, body: &str) -> Reply {
@@ -2613,6 +2694,45 @@ fn cookie_value(cookie_header: &str, name: &str) -> Option<String> {
     })
 }
 
+/// Whether `ip` is in any of `trusted`'s entries, each a single IP
+/// (`127.0.0.1`) or a CIDR (`100.64.0.0/10`); used by `AuthMode::Proxy` to
+/// decide whether to trust the identity header a request carries.
+fn trusted_proxy(ip: std::net::IpAddr, trusted: &[String]) -> bool {
+    trusted.iter().any(|entry| ip_in_cidr(ip, entry))
+}
+
+fn ip_in_cidr(ip: std::net::IpAddr, entry: &str) -> bool {
+    use std::net::IpAddr;
+    let (base, bits) = match entry.split_once('/') {
+        Some((b, p)) => (b, p.parse::<u32>().ok()),
+        None => (entry, None),
+    };
+    let Ok(base) = base.trim().parse::<IpAddr>() else {
+        return false;
+    };
+    match (ip, base) {
+        (IpAddr::V4(ip), IpAddr::V4(base)) => {
+            let bits = bits.unwrap_or(32).min(32);
+            let mask = if bits == 0 {
+                0
+            } else {
+                u32::MAX << (32 - bits)
+            };
+            (u32::from(ip) & mask) == (u32::from(base) & mask)
+        }
+        (IpAddr::V6(ip), IpAddr::V6(base)) => {
+            let bits = bits.unwrap_or(128).min(128);
+            let mask = if bits == 0 {
+                0u128
+            } else {
+                u128::MAX << (128 - bits)
+            };
+            (u128::from(ip) & mask) == (u128::from(base) & mask)
+        }
+        _ => false,
+    }
+}
+
 fn respond(app: &App, web: Option<&Path>, mut req: Request) {
     let url = req.url().to_string();
     if url.starts_with("/api/") {
@@ -2622,6 +2742,17 @@ fn respond(app: &App, web: Option<&Path>, mut req: Request) {
             cookie: req_header(&req, "Cookie"),
             csrf: req_header(&req, "X-CSRF-Token"),
             bearer: req_header(&req, "Authorization").and_then(|h| h.strip_prefix("Bearer ")),
+            headers: req
+                .headers()
+                .iter()
+                .map(|h| {
+                    (
+                        h.field.as_str().as_str().to_lowercase(),
+                        h.value.as_str().to_string(),
+                    )
+                })
+                .collect(),
+            peer: req.remote_addr().map(|a| a.ip()),
         };
         let (code, value, extra) = app.handle_authed(req.method(), &url, &body, auth);
         let mut res = Response::from_string(value.to_string())
@@ -2909,6 +3040,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn trusted_proxy_matches_single_ips_and_cidrs() {
+        let ip = |s: &str| s.parse().unwrap();
+        assert!(trusted_proxy(ip("127.0.0.1"), &["127.0.0.1".into()]));
+        assert!(!trusted_proxy(ip("127.0.0.2"), &["127.0.0.1".into()]));
+        assert!(trusted_proxy(ip("100.64.1.2"), &["100.64.0.0/10".into()]));
+        assert!(!trusted_proxy(ip("100.128.0.1"), &["100.64.0.0/10".into()]));
+        assert!(trusted_proxy(ip("::1"), &["::1/128".into()]));
+        assert!(trusted_proxy(
+            ip("10.0.0.5"),
+            &["192.168.0.0/16".into(), "10.0.0.0/8".into()]
+        ));
+        assert!(!trusted_proxy(ip("10.0.0.5"), &[]));
+        assert!(!trusted_proxy(ip("10.0.0.5"), &["not-an-ip".into()]));
+    }
+
+    #[test]
     fn decodes_percent_escapes_and_query() {
         assert_eq!(percent_decode("a%20b"), "a b");
         assert_eq!(percent_decode("100%"), "100%");
@@ -3047,6 +3194,176 @@ mod tests {
 
     fn fail(reply: Reply) -> Fail {
         reply.expect_err("expected an error reply")
+    }
+
+    fn proxy_settings(cfg: crate::projects::ProxySettings) -> crate::projects::Settings {
+        crate::projects::Settings {
+            auth: crate::projects::AuthSettings {
+                mode: AuthMode::Proxy,
+                proxy: cfg,
+                ..crate::projects::AuthSettings::default()
+            },
+            ..crate::projects::Settings::default()
+        }
+    }
+
+    #[test]
+    fn a_header_from_an_untrusted_ip_is_unauthenticated() {
+        let (_home, app) = test_app();
+        app.reg
+            .save_settings(&proxy_settings(crate::projects::ProxySettings {
+                header: "X-Forwarded-User".into(),
+                trusted_proxies: vec!["127.0.0.1".into()],
+                ..Default::default()
+            }))
+            .unwrap();
+        let (code, _, _) = app.handle_authed(
+            &Method::Get,
+            "/api/projects",
+            "",
+            Auth {
+                headers: [("x-forwarded-user".to_string(), "alice".to_string())].into(),
+                peer: Some("10.0.0.9".parse().unwrap()),
+                ..Auth::default()
+            },
+        );
+        assert_eq!(code, 401, "10.0.0.9 is not a trusted proxy");
+    }
+
+    #[test]
+    fn a_header_from_a_trusted_ip_logs_the_user_in() {
+        let (_home, app) = test_app();
+        app.reg
+            .save_settings(&proxy_settings(crate::projects::ProxySettings {
+                header: "X-Forwarded-User".into(),
+                trusted_proxies: vec!["127.0.0.1".into()],
+                ..Default::default()
+            }))
+            .unwrap();
+        let (code, _, _) = app.handle_authed(
+            &Method::Get,
+            "/api/projects",
+            "",
+            Auth {
+                headers: [("x-forwarded-user".to_string(), "alice".to_string())].into(),
+                peer: Some("127.0.0.1".parse().unwrap()),
+                ..Auth::default()
+            },
+        );
+        assert_eq!(code, 200);
+    }
+
+    #[test]
+    fn a_missing_header_from_a_trusted_ip_is_still_unauthenticated() {
+        let (_home, app) = test_app();
+        app.reg
+            .save_settings(&proxy_settings(crate::projects::ProxySettings {
+                header: "X-Forwarded-User".into(),
+                trusted_proxies: vec!["127.0.0.1".into()],
+                ..Default::default()
+            }))
+            .unwrap();
+        let (code, _, _) = app.handle_authed(
+            &Method::Get,
+            "/api/projects",
+            "",
+            Auth {
+                peer: Some("127.0.0.1".parse().unwrap()),
+                ..Auth::default()
+            },
+        );
+        assert_eq!(code, 401, "no identity header at all");
+    }
+
+    #[test]
+    fn a_forged_cloudflare_jwt_is_rejected_even_from_a_trusted_ip() {
+        use crate::cfaccess::support::{keypair, sign};
+        let (_home, app) = test_app();
+        // The team's real JWKS, as if already fetched and cached.
+        let (_real_pem, real_jwks, real_kid) = keypair();
+        *app.cf_jwks.lock().unwrap() = Some(CfJwks {
+            team_domain: "myteam.cloudflareaccess.com".into(),
+            json: real_jwks,
+            fetched_at: std::time::Instant::now(),
+        });
+        app.reg
+            .save_settings(&proxy_settings(crate::projects::ProxySettings {
+                header: "Cf-Access-Authenticated-User-Email".into(),
+                trusted_proxies: vec!["127.0.0.1".into()],
+                cloudflare_team_domain: Some("myteam.cloudflareaccess.com".into()),
+                cloudflare_audience: Some("my-aud".into()),
+            }))
+            .unwrap();
+        // Forged: signed with a different key, reusing the real `kid`, with
+        // a plausible-looking identity header alongside it.
+        let (forged_pem, _unused_jwks, _) = keypair();
+        let forged = sign(
+            &forged_pem,
+            &real_kid,
+            &serde_json::json!({
+                "email": "mallory@example.com",
+                "aud": "my-aud",
+                "exp": 9_999_999_999u64,
+            }),
+        );
+        let (code, _, _) = app.handle_authed(
+            &Method::Get,
+            "/api/projects",
+            "",
+            Auth {
+                headers: [
+                    (
+                        "cf-access-authenticated-user-email".to_string(),
+                        "mallory@example.com".to_string(),
+                    ),
+                    ("cf-access-jwt-assertion".to_string(), forged),
+                ]
+                .into(),
+                peer: Some("127.0.0.1".parse().unwrap()),
+                ..Auth::default()
+            },
+        );
+        assert_eq!(code, 401, "the JWT was not signed by the team's real key");
+    }
+
+    #[test]
+    fn a_genuine_cloudflare_jwt_from_a_trusted_ip_logs_the_user_in() {
+        use crate::cfaccess::support::{keypair, sign};
+        let (_home, app) = test_app();
+        let (private_pem, jwks, kid) = keypair();
+        *app.cf_jwks.lock().unwrap() = Some(CfJwks {
+            team_domain: "myteam.cloudflareaccess.com".into(),
+            json: jwks,
+            fetched_at: std::time::Instant::now(),
+        });
+        app.reg
+            .save_settings(&proxy_settings(crate::projects::ProxySettings {
+                header: "Cf-Access-Authenticated-User-Email".into(),
+                trusted_proxies: vec!["127.0.0.1".into()],
+                cloudflare_team_domain: Some("myteam.cloudflareaccess.com".into()),
+                cloudflare_audience: Some("my-aud".into()),
+            }))
+            .unwrap();
+        let jwt = sign(
+            &private_pem,
+            &kid,
+            &serde_json::json!({
+                "email": "alice@example.com",
+                "aud": "my-aud",
+                "exp": 9_999_999_999u64,
+            }),
+        );
+        let (code, _, _) = app.handle_authed(
+            &Method::Get,
+            "/api/projects",
+            "",
+            Auth {
+                headers: [("cf-access-jwt-assertion".to_string(), jwt)].into(),
+                peer: Some("127.0.0.1".parse().unwrap()),
+                ..Auth::default()
+            },
+        );
+        assert_eq!(code, 200);
     }
 
     #[test]

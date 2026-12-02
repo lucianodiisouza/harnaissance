@@ -56,9 +56,46 @@ pub enum AuthMode {
     Off,
     /// A single admin username/password, with server-side sessions.
     Password,
+    /// Trusts an authenticating reverse proxy (Tailscale, Cloudflare
+    /// Access) in front of `harn serve`: an identity header is accepted
+    /// only from a trusted proxy IP, per [`ProxySettings`].
+    Proxy,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// Config for `AuthMode::Proxy`: which header carries the authenticated
+/// user, which proxy IPs may set it, and (for Cloudflare Access) how to
+/// verify its JWT rather than trusting the header's claims unchecked.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProxySettings {
+    /// The header the proxy sets with the authenticated user's identity,
+    /// e.g. `Tailscale-User-Login` or `X-Forwarded-User`.
+    pub header: String,
+    /// IPs or CIDRs (e.g. `100.64.0.0/10`, `127.0.0.1`) allowed to set
+    /// `header`; a request from any other address is unauthenticated.
+    pub trusted_proxies: Vec<String>,
+    /// Cloudflare Access team domain (e.g. `myteam.cloudflareaccess.com`).
+    /// Set together with `cloudflare_audience` to also verify the
+    /// `Cf-Access-Jwt-Assertion` header's JWT against Cloudflare's
+    /// published JWKS, instead of trusting `header` alone.
+    pub cloudflare_team_domain: Option<String>,
+    /// The Access application's audience (AUD) tag, required to verify the
+    /// JWT once `cloudflare_team_domain` is set.
+    pub cloudflare_audience: Option<String>,
+}
+
+impl Default for ProxySettings {
+    fn default() -> Self {
+        Self {
+            header: "X-Forwarded-User".into(),
+            trusted_proxies: Vec::new(),
+            cloudflare_team_domain: None,
+            cloudflare_audience: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AuthSettings {
     pub mode: AuthMode,
@@ -66,6 +103,8 @@ pub struct AuthSettings {
     pub require_totp: bool,
     /// How long a session cookie lasts after login.
     pub session_hours: u64,
+    /// Config for `AuthMode::Proxy`.
+    pub proxy: ProxySettings,
 }
 
 impl Default for AuthSettings {
@@ -74,6 +113,7 @@ impl Default for AuthSettings {
             mode: AuthMode::Off,
             require_totp: false,
             session_hours: 24 * 7,
+            proxy: ProxySettings::default(),
         }
     }
 }
@@ -262,7 +302,7 @@ impl Registry {
             }
             Backend::Postgres(client) => {
                 let row = client.lock().unwrap().query_opt(
-                    "SELECT max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours \
+                    "SELECT max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings \
                      FROM settings WHERE id = 1",
                     &[],
                 )?;
@@ -273,10 +313,12 @@ impl Registry {
                         auth: AuthSettings {
                             mode: match r.get::<_, String>(2).as_str() {
                                 "password" => AuthMode::Password,
+                                "proxy" => AuthMode::Proxy,
                                 _ => AuthMode::Off,
                             },
                             require_totp: r.get(3),
                             session_hours: r.get::<_, i64>(4) as u64,
+                            proxy: serde_json::from_str(&r.get::<_, String>(5)).unwrap_or_default(),
                         },
                     },
                     None => Settings::default(),
@@ -303,18 +345,21 @@ impl Registry {
                 let mode = match s.auth.mode {
                     AuthMode::Off => "off",
                     AuthMode::Password => "password",
+                    AuthMode::Proxy => "proxy",
                 };
+                let proxy = serde_json::to_string(&s.auth.proxy)?;
                 client.lock().unwrap().execute(
-                    "INSERT INTO settings (id, max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours) \
-                     VALUES (1, $1, $2, $3, $4, $5) \
+                    "INSERT INTO settings (id, max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings) \
+                     VALUES (1, $1, $2, $3, $4, $5, $6) \
                      ON CONFLICT (id) DO UPDATE SET max_parallel = $1, daily_budget_usd = $2, \
-                     auth_mode = $3, require_totp = $4, session_hours = $5",
+                     auth_mode = $3, require_totp = $4, session_hours = $5, proxy_settings = $6",
                     &[
                         &(s.max_parallel as i32),
                         &s.daily_budget_usd,
                         &mode,
                         &s.auth.require_totp,
                         &(s.auth.session_hours as i64),
+                        &proxy,
                     ],
                 )?;
                 Ok(())
@@ -469,6 +514,30 @@ mod tests {
                 ..s(2)
             })
             .is_err());
+    }
+
+    #[test]
+    fn proxy_auth_settings_round_trip() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Registry::new(home.path().to_path_buf());
+        let proxy = ProxySettings {
+            header: "Tailscale-User-Login".into(),
+            trusted_proxies: vec!["100.64.0.0/10".into(), "127.0.0.1".into()],
+            cloudflare_team_domain: Some("myteam.cloudflareaccess.com".into()),
+            cloudflare_audience: Some("my-aud".into()),
+        };
+        reg.save_settings(&Settings {
+            auth: AuthSettings {
+                mode: AuthMode::Proxy,
+                proxy: proxy.clone(),
+                ..AuthSettings::default()
+            },
+            ..Settings::default()
+        })
+        .unwrap();
+        let loaded = reg.settings().unwrap();
+        assert_eq!(loaded.auth.mode, AuthMode::Proxy);
+        assert_eq!(loaded.auth.proxy, proxy);
     }
 
     #[test]
