@@ -160,6 +160,15 @@ pub fn plan(
         "run_end",
         &json!({ "status": status, "attempts": 1, "commits": [], "plan": plan, "error": if plan.is_none() { Some(&res.result) } else { None } }),
     )?;
+    if plan.is_none() {
+        if let Some(reset) = agent::limit_hit(&res, crate::runlog::now_ms() as u64) {
+            return Err(agent::LimitHit {
+                reset,
+                message: res.result.clone(),
+            }
+            .into());
+        }
+    }
     match plan {
         Some(plan) => Ok(Outcome {
             plan,

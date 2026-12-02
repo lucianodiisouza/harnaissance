@@ -798,6 +798,22 @@ impl App {
                     );
                 }
             }
+            // The plan's limit is a wait: no error on the card, so autopilot
+            // plans it again once the worker resumes after the reset.
+            Err(e) if e.downcast_ref::<agent::LimitHit>().is_some() => {
+                let hit = e.downcast_ref::<agent::LimitHit>().unwrap();
+                let until = self.pause_for(hit.reset.unwrap_or(0), hit.message.clone());
+                note_limit_in_chat(p, until);
+                let _ = board.post(
+                    &t.id,
+                    &ChatEntry::new(
+                        "harn",
+                        "status",
+                        "Hit the Claude usage limit while planning. harn plans it again after the reset.",
+                    )
+                    .with_meta(json!({ "resumeAt": until })),
+                );
+            }
             Err(e) => {
                 t.error = Some(format!("planner: {e:#}"));
                 let _ = board.post(&t.id, &ChatEntry::new("planner", "error", format!("{e:#}")));

@@ -328,6 +328,23 @@ pub fn rate_limit(now: u64) -> Option<RateLimit> {
         .filter(|r| r.worth_showing(now))
 }
 
+/// An agent call stopped by the plan's limit, as an error a caller can tell
+/// apart: it is a wait, not a failure of the work.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LimitHit {
+    /// Epoch ms, when known.
+    pub reset: Option<u64>,
+    pub message: String,
+}
+
+impl std::fmt::Display for LimitHit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for LimitHit {}
+
 /// When a call was stopped by the plan's usage or rate limit, when it
 /// resets: `Some(Some(epoch_ms))` when known, `Some(None)` when not. The
 /// CLI's `rate_limit_event` with status "rejected" decides on its own; the

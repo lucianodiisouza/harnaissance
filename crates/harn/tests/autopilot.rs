@@ -21,6 +21,7 @@ emit() { printf '{"type":"result","is_error":%s,"result":"%s","session_id":"s1",
 if [ -f "$D/limit" ]; then r=$(cat "$D/limit"); rm "$D/limit"; printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":%s,"rateLimitType":"five_hour"}}\n' "$r"; emit true "Claude AI usage limit reached|$r"; exit 0; fi
 case "$*" in
   *"Plan this request"*)
+    if [ -f "$D/session" ]; then rm "$D/session"; emit true "You've hit your session limit · resets 12am (America/Sao_Paulo)"; exit 0; fi
     emit false 'PLAN: {\"title\": \"Make done.txt say fixed\", \"body\": \"Write done.txt.\", \"subtasks\": [{\"title\": \"Check done.txt again\"}]}' ;;
   *"You are the reviewer"*)
     emit false 'VERDICT: {\"verdict\": \"approve\"}' ;;
@@ -346,4 +347,39 @@ fn an_epic_moves_to_done_with_its_last_card() {
         .unwrap()
         .iter()
         .any(|c| c["text"] == "Every card in this epic is done."));
+}
+
+#[test]
+fn the_session_limit_while_planning_is_a_wait_not_an_error() {
+    let e = setup("[autopilot]\nqueue = true\nplan = true");
+    std::fs::write(e.root.join("session"), "").unwrap();
+    let id = new_card(&e.app, "backlog");
+    let url = format!("/api/tasks/{id}");
+    e.app.tick().unwrap();
+    let t = drive(&e.app, &url, |t| t["planning"] == false);
+
+    // Still in Backlog, with no error, so autopilot plans it again.
+    assert_eq!(t["column"], "backlog", "{t}");
+    assert!(t["error"].is_null(), "{t}");
+    let s = call(&e.app, Method::Get, "/api/status", json!(null));
+    assert_eq!(s["hold"]["kind"], "usage_limit", "{s}");
+    let until = s["hold"]["until"].as_u64().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert!(
+        until > now && until <= now + 86_400_000 + 60_000,
+        "waits for the next midnight in São Paulo: {until}"
+    );
+    assert_eq!(e.app.tick().unwrap(), 0, "paused");
+    assert_eq!(
+        call(&e.app, Method::Get, &url, json!(null))["planning"],
+        false
+    );
+
+    // After the reset (here: resume) the planner runs again and queues it.
+    call(&e.app, Method::Post, "/api/status/resume", json!(null));
+    let t = drive(&e.app, &url, |t| t["column"] != "backlog");
+    assert_eq!(t["title"], "Make done.txt say fixed");
 }
