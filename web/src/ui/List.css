@@ -1,0 +1,24 @@
+/* List: a bordered box of rows. `menu` scrolls and holds Rows to pick from; `divided` holds plain items between hairlines. */
+.list { list-style: none; margin: 0; border: 1px solid var(--border); border-radius: var(--radius-input); }
+.list--menu { display: flex; flex-direction: column; overflow-y: auto; padding: var(--sp-4); }
+.list--divided { padding: 0; overflow: hidden; }
+.list--divided > * { padding: 9px var(--sp-12); font-size: var(--text-md); border-top: 1px solid var(--divider); }
+.list--divided > :first-child { border-top: 0; }
+.list-empty { margin: 0; padding: var(--sp-18) var(--sp-12); color: var(--muted); font-size: var(--text-md); text-align: center; }
+
+/* Row: one pickable line, at least a touch target high. */
+.row { display: flex; align-items: center; gap: var(--sp-10); width: 100%; text-align: left; background: transparent; border: 0; border-radius: var(--radius-row); padding: var(--sp-8) var(--sp-10); min-height: var(--touch); color: var(--text); font: inherit; cursor: pointer; }
+.row:hover:not(:disabled), .row.sel { background: var(--surface-2); }
+.row:disabled { opacity: 0.6; cursor: default; }
+.row-icon { width: 14px; flex: none; text-align: center; font-size: var(--text-3xs); color: var(--faint); }
+.row.sel .row-icon { color: var(--accent); }
+.row-main { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.row-title { font-weight: var(--weight-medium); font-size: var(--text-base); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+.row-main .row-title { flex: none; }
+.row-sub { font-size: var(--text-2xs); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* LinkRow: a link to another card, title then an arrow. */
+.link-row { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-10); padding: var(--sp-6) var(--sp-10); border-radius: var(--radius-sm); background: var(--bg); border: 1px solid var(--border); font-size: var(--text-md); color: var(--text); }
+.link-row:hover { border-color: var(--border-strong); }
+.link-row span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.link-row .arrow { color: var(--muted); flex: none; }

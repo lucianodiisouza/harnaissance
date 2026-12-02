@@ -1,0 +1,8 @@
+/* BackLink: the phone's way back to a list. Hidden on wider screens, where the list is beside it. */
+.back { display: none; color: var(--muted); margin-bottom: var(--sp-14); }
+.back:hover { color: var(--text); }
+
+@media (max-width: 760px) {
+  .back { display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; margin-left: -8px; border-radius: var(--radius-button); font-size: var(--text-6xl); line-height: 1; color: var(--muted); }
+  .back:hover { color: var(--text); background: var(--surface-2); }
+}

@@ -1,0 +1,11 @@
+/* Form: fields stacked. Field: a label over its control, then a hint or an error. */
+.form { display: flex; flex-direction: column; gap: var(--sp-14); }
+.form-sep { height: 1px; background: var(--divider); margin: var(--sp-4) 0; }
+
+.field { display: flex; flex-direction: column; gap: 7px; }
+label.field { font-size: var(--text-sm); font-weight: var(--weight-medium); color: var(--muted); }
+.form label.field { gap: var(--sp-6); }
+.form label.field .field-opt { font-weight: var(--weight-regular); color: var(--subtle); }
+.field-label { font-size: var(--text-sm); font-weight: var(--weight-medium); color: var(--muted); }
+.field-hint { font-size: var(--text-sm); color: var(--muted); }
+.field-error { color: var(--bad); font-size: var(--text-md); margin: 0; white-space: pre-wrap; }

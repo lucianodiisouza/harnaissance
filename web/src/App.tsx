@@ -6,6 +6,7 @@ import { Evals } from "./Evals";
 import { Chat } from "./Chat";
 import { ConfigPage } from "./Config";
 import { AddProject, SettingsDialog } from "./Dialogs";
+import { Badge, Button, Card, Hint, Tabs, Toast } from "./ui";
 
 function useHash() {
   const [hash, setHash] = useState(window.location.hash || "#/");
@@ -52,24 +53,21 @@ export function App() {
           <Badge n={list.reduce((s, p) => s + p.counts.running, 0)} live />
         </a>
         {list.map((p) => (
-          <a
-            key={p.id}
-            className={`side-item ${route.project === p.id ? "on" : ""}`}
-            href={`#/p/${encodeURIComponent(p.id)}`}
-            title={p.path}
-          >
-            <span>{p.name}</span>
-            <Badge n={p.counts.running} live />
-            <Badge n={p.counts.review} />
-          </a>
+          <Hint key={p.id} text={p.path}>
+            <a className={`side-item ${route.project === p.id ? "on" : ""}`} href={`#/p/${encodeURIComponent(p.id)}`}>
+              <span>{p.name}</span>
+              <Badge n={p.counts.running} live />
+              <Badge n={p.counts.review} />
+            </a>
+          </Hint>
         ))}
-        <button className="side-add" onClick={() => setDialog("project")}>
+        <Button className="side-add" onClick={() => setDialog("project")}>
           + Add project
-        </button>
+        </Button>
         <div className="side-foot">
-          <button className="side-item" onClick={() => setDialog("settings")}>
+          <Button className="side-item" onClick={() => setDialog("settings")}>
             Settings
-          </button>
+          </Button>
         </div>
       </aside>
 
@@ -84,20 +82,16 @@ export function App() {
               <h1>{route.project === "all" ? "All projects" : current?.name ?? route.project}</h1>
               {current && <code className="muted">{current.path}</code>}
               {route.project !== "all" && (
-                <nav className="tabs">
-                  <a className={route.view === "board" || route.view === "t" ? "on" : ""} href={base}>
-                    Board
-                  </a>
-                  <a className={route.view === "chat" ? "on" : ""} href={`${base}/chat`}>
-                    Chat
-                  </a>
-                  <a className={route.view === "config" ? "on" : ""} href={`${base}/config`}>
-                    Config
-                  </a>
-                  <a className={route.view === "evals" ? "on" : ""} href={`${base}/evals`}>
-                    Evals
-                  </a>
-                </nav>
+                <Tabs
+                  variant="pill"
+                  value={route.view === "t" ? "board" : route.view}
+                  items={[
+                    { id: "board", label: "Board", href: base },
+                    { id: "chat", label: "Chat", href: `${base}/chat` },
+                    { id: "config", label: "Config", href: `${base}/config` },
+                    { id: "evals", label: "Evals", href: `${base}/evals` },
+                  ]}
+                />
               )}
             </header>
             {route.view === "chat" && route.project !== "all" ? (
@@ -134,32 +128,22 @@ export function App() {
         />
       )}
       {notice && (
-        <div className="toast ok" role="status" onClick={() => setNotice(null)}>
+        <Toast ok onClick={() => setNotice(null)}>
           {notice}
-        </div>
+        </Toast>
       )}
       {dialog === "settings" && <SettingsDialog onClose={() => setDialog(null)} />}
     </div>
   );
 }
 
-function Badge({ n, live }: { n: number; live?: boolean }) {
-  if (!n) return null;
-  return (
-    <span className={`badge ${live ? "live" : ""}`} title={live ? "running" : "in review"}>
-      {live && <i className="pulse" />}
-      {n}
-    </span>
-  );
-}
-
 function Offline({ error }: { error: string }) {
   return (
-    <div className="offline card">
+    <Card as="div" className="offline">
       <h2>harn serve is not reachable</h2>
       <p className="muted">The board needs the harn server running. Start it in the repo you build harn from:</p>
       <pre>cargo run -q -- serve</pre>
       <p className="muted small">{error}</p>
-    </div>
+    </Card>
   );
 }

@@ -1,4 +1,5 @@
 import type { Status as S } from "./api";
+import { Pill, type Tone } from "./ui";
 
 const LABEL: Record<S, string> = {
   passed: "passed",
@@ -8,11 +9,19 @@ const LABEL: Record<S, string> = {
   interrupted: "interrupted",
 };
 
+const TONE: Record<S, Tone> = {
+  passed: "ok",
+  failed: "bad",
+  agent_error: "bad",
+  running: "info",
+  interrupted: "warn",
+};
+
+/** A run's status as a Pill. */
 export function Status({ status }: { status: S }) {
   return (
-    <span className={`pill ${status}`}>
-      {status === "running" && <i className="pulse" />}
+    <Pill tone={TONE[status]} pulse={status === "running"}>
       {LABEL[status] ?? status}
-    </span>
+    </Pill>
   );
 }

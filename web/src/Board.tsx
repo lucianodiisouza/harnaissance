@@ -4,6 +4,8 @@ import { tokens, usd } from "./format";
 import { go } from "./App";
 import { NewTask } from "./Dialogs";
 import { TaskPanel } from "./TaskPanel";
+import { Button, Dot, EmptyState, Hint, Pill, Pulse, Tabs, Tag, Toast } from "./ui";
+import "./Board.css";
 
 export const COLUMNS: { id: Column; label: string; hint: string }[] = [
   { id: "backlog", label: "Backlog", hint: "Drafts. Nothing runs from here." },
@@ -47,13 +49,16 @@ export function Board({
 
   if (projects.length === 0 && data) {
     return (
-      <div className="empty-state card">
-        <h2>No projects yet</h2>
+      <EmptyState
+        title="No projects yet"
+        action={
+          <Button variant="primary" onClick={onAddProject}>
+            Add a project
+          </Button>
+        }
+      >
         <p className="muted">A project is a git repository harn works on. Each one gets its own board.</p>
-        <button className="primary" onClick={onAddProject}>
-          Add a project
-        </button>
-      </div>
+      </EmptyState>
     );
   }
   if (!data) return <p className="muted">{error ?? "Loading…"}</p>;
@@ -100,31 +105,27 @@ export function Board({
         </span>
         <WorkerStatus project={project} />
         <span className="spacer" />
-        <button className="primary" onClick={() => setCreating(true)}>
+        <Button variant="primary" onClick={() => setCreating(true)}>
           + New task
-        </button>
+        </Button>
       </div>
-      <nav className="col-switch" role="tablist" aria-label="Columns">
-        {COLUMNS.map((c) => {
-          const n = byCol(c.id).length;
-          return (
-            <button
-              key={c.id}
-              role="tab"
-              aria-selected={shownCol === c.id}
-              className={shownCol === c.id ? "on" : ""}
-              ref={(el) => {
-                if (el && shownCol === c.id) el.scrollIntoView({ inline: "nearest", block: "nearest" });
-              }}
-              onClick={() => setPhoneCol(c.id)}
-            >
-              <i className={`dot ${c.id}`} />
+      <Tabs
+        variant="chips"
+        className="col-switch"
+        label="Columns"
+        value={shownCol}
+        onChange={setPhoneCol}
+        items={COLUMNS.map((c) => ({
+          id: c.id,
+          label: (
+            <>
+              <Dot col={c.id} />
               {c.label}
-              <span className="count">{n}</span>
-            </button>
-          );
-        })}
-      </nav>
+              <span className="count">{byCol(c.id).length}</span>
+            </>
+          ),
+        }))}
+      />
       <div className="board">
         {COLUMNS.map((c) => {
           const cards = byCol(c.id);
@@ -145,11 +146,13 @@ export function Board({
                 drop(c.id, over?.col === c.id ? over.before : null);
               }}
             >
-              <header title={c.hint}>
-                <i className={`dot ${c.id}`} />
+              <Hint text={c.hint}>
+              <header>
+                <Dot col={c.id} />
                 <h2>{c.label}</h2>
                 <span className="count">{cards.length}</span>
               </header>
+              </Hint>
               <div className="cards">
                 {cards.map((t) => (
                   <div key={t.id}>
@@ -205,7 +208,7 @@ export function Board({
           onChange={refresh}
         />
       )}
-      {toast && <div className="toast">{toast}</div>}
+      {toast && <Toast>{toast}</Toast>}
     </>
   );
 }
@@ -244,14 +247,18 @@ function Card({
     >
       {(project || t.agent) && (
         <div className="chips-row">
-          {project && <span className="proj">{project}</span>}
-          {t.agent && <span className="role">{t.agent}</span>}
+          {project && (
+            <Tag tone="neutral" className="proj">
+              {project}
+            </Tag>
+          )}
+          {t.agent && <Tag>{t.agent}</Tag>}
         </div>
       )}
       <h3>{t.title}</h3>
       {t.planning && (
         <div className="status-line planning">
-          <i className="pulse" />
+          <Pulse />
           planner is writing the spec
         </div>
       )}
@@ -292,7 +299,7 @@ function LiveLine({ t }: { t: Task }) {
   const who = last?.round ? `reviewer · round ${last.round}` : data ? `attempt ${(attempt ?? 0) + 1}` : null;
   return (
     <div className="live-line">
-      <i className="pulse" />
+      <Pulse />
       <code>{line.replace(/^[→✗│]\s?/, "")}</code>
       {who ? <small>{who}</small> : null}
     </div>
@@ -311,15 +318,18 @@ function WorkerStatus({ project }: { project: string }) {
   return (
     <>
       {does.length > 0 && (
-        <span className="ap-chip" title={`Autopilot ${does.join(" and ")}. Set in harn.toml under [autopilot].`}>
-          <i className="pulse" />
+        <Hint text={`Autopilot ${does.join(" and ")}. Set in harn.toml under [autopilot].`}>
+        <Pill tone="accent" outline compact className="ap-chip">
+          <Pulse />
           Autopilot
-        </span>
+        </Pill>
+        </Hint>
       )}
       {st?.hold?.kind === "usage_limit" && (
-        <span className="hold-chip" title={st.hold.reason}>
+        <Hint text={st.hold.reason}>
+        <Pill tone="warn" outline compact className="hold-chip">
           Paused by the usage limit{st.hold.until ? ` · resumes ${hhmm(st.hold.until)}` : ""}
-          <button
+          <Button
             className="hold-act"
             onClick={async () => {
               await api("POST", "/api/status/resume");
@@ -327,18 +337,23 @@ function WorkerStatus({ project }: { project: string }) {
             }}
           >
             Resume now
-          </button>
-        </span>
+          </Button>
+        </Pill>
+        </Hint>
       )}
       {st?.hold?.kind === "budget" && (
-        <span className="hold-chip" title="Change it in Settings">
+        <Hint text="Change it in Settings">
+        <Pill tone="warn" outline compact className="hold-chip">
           Budget reached · {money(st.spent24h)} of {money(st.dailyBudgetUsd)} in 24 h
-        </span>
+        </Pill>
+        </Hint>
       )}
       {st && !st.hold && st.dailyBudgetUsd > 0 && (
-        <span className="muted small num" title="Agent spending in the last 24 hours, against the budget in Settings">
+        <Hint text="Agent spending in the last 24 hours, against the budget in Settings">
+        <span className="muted small num">
           {money(st.spent24h)} of {money(st.dailyBudgetUsd)} in 24 h
         </span>
+        </Hint>
       )}
     </>
   );

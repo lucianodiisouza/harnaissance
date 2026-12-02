@@ -10,6 +10,8 @@ import {
 } from "./api";
 import { clock, duration, tokens, usd } from "./format";
 import { Status } from "./Status";
+import { BackLink, Card, Chip, Comments, ErrorBlock, Hint, Metric, Metrics, Pulse } from "./ui";
+import "./Run.css";
 
 export function Run({ project, log }: { project: string; log: string }) {
   const { data, error } = usePoll<RunDetail>(
@@ -25,19 +27,22 @@ export function Run({ project, log }: { project: string; log: string }) {
 
   return (
     <>
-      <a className="back" href={`#/p/${encodeURIComponent(project)}`} onClick={(e) => {
-        if (window.history.length > 1) {
-          e.preventDefault();
-          window.history.back();
-        }
-      }}>
+      <BackLink
+        href={`#/p/${encodeURIComponent(project)}`}
+        onClick={(e) => {
+          if (window.history.length > 1) {
+            e.preventDefault();
+            window.history.back();
+          }
+        }}
+      >
         ← Back
-      </a>
-      <section className="head card">
+      </BackLink>
+      <Card className="head">
         <div className="head-top">
           <Status status={s.status} />
           <code>{s.branch}</code>
-          {s.model && <span className="tag">{s.model}</span>}
+          {s.model && <Chip muted>{s.model}</Chip>}
         </div>
         <p className="task-full">{s.task}</p>
         {start?.context_files && (
@@ -48,31 +53,35 @@ export function Run({ project, log }: { project: string; log: string }) {
             ))}
           </p>
         )}
-        {end?.error && <pre className="errors">{end.error}</pre>}
-      </section>
+        {end?.error && <ErrorBlock boxed className="head-errors">{end.error}</ErrorBlock>}
+      </Card>
 
-      <section className="stats">
-        <Stat
+      <Metrics>
+        <Metric
           label="Attempts"
           value={s.maxAttempts ? `${s.attempts}/${s.maxAttempts}` : String(s.attempts)}
         />
-        <Stat label="Turns" value={String(s.turns || "–")} />
-        <Stat
+        <Metric label="Turns" value={String(s.turns || "–")} />
+        <Metric
           label="Tokens"
           value={tokens(totalTokens(s.usage))}
           sub={`out ${tokens(s.usage.output_tokens)} · cache write ${tokens(s.usage.cache_creation_input_tokens)}`}
         />
-        <Stat label="Cost (API eq.)" value={usd(s.costUsd)} />
-        <Stat label="Time" value={duration((s.endedAt ?? s.updatedAt) - s.startedAt)} />
-      </section>
+        <Metric label="Cost (API eq.)" value={usd(s.costUsd)} />
+        <Metric label="Time" value={duration((s.endedAt ?? s.updatedAt) - s.startedAt)} />
+      </Metrics>
 
       <div className={feed.length || s.status === "running" ? "split" : ""}>
         {(feed.length > 0 || s.status === "running") && <Feed feed={feed} live={s.status === "running"} />}
-        <div className="col">
+        <div className="run-col">
           {events
             .filter((e) => e.event === "attempt" || e.event === "review")
             .map((e) => (e.event === "review" ? <ReviewCard key={`r${e.round}`} r={e} /> : <Attempt key={e.n} a={e} />))}
-          {attempts.length === 0 && <p className="muted card">First attempt in progress…</p>}
+          {attempts.length === 0 && (
+            <Card as="p" className="muted">
+              First attempt in progress…
+            </Card>
+          )}
         </div>
       </div>
     </>
@@ -86,9 +95,9 @@ export function Feed({ feed, live }: { feed: RunEvent[]; live: boolean }) {
     if (follow && box.current) box.current.scrollTop = box.current.scrollHeight;
   }, [feed.length, follow]);
   return (
-    <section className="card feed-card">
+    <Card className="feed-card">
       <h2>
-        Feed {live && <i className="pulse" />}
+        Feed {live && <Pulse />}
         <span className="muted">{feed.length} lines</span>
       </h2>
       <div
@@ -117,30 +126,24 @@ export function Feed({ feed, live }: { feed: RunEvent[]; live: boolean }) {
           );
         })}
       </div>
-    </section>
+    </Card>
   );
 }
 
 function ReviewCard({ r }: { r: RunEvent }) {
   const comments: string[] = r.comments ?? [];
   return (
-    <section className="card">
+    <Card>
       <h2>
         Review {r.round}
         <span className={r.verdict === "approve" ? "ok" : "bad"}>
           {r.verdict === "approve" ? "approved" : r.verdict === "changes" ? "changes requested" : "no verdict"}
         </span>
-        <span className="tag">{r.role}</span>
+        <Chip muted>{r.role}</Chip>
         <span className="muted">{usd(r.agent?.total_cost_usd ?? 0)}</span>
       </h2>
-      {comments.length > 0 && (
-        <ul className="comments">
-          {comments.map((c, i) => (
-            <li key={i}>{c}</li>
-          ))}
-        </ul>
-      )}
-    </section>
+      {comments.length > 0 && <Comments items={comments} />}
+    </Card>
   );
 }
 
@@ -153,7 +156,7 @@ function Attempt({ a }: { a: RunEvent }) {
   const maxCtx = Math.max(1, ...turns.map((t) => t.input_tokens + t.cache_read_input_tokens + t.cache_creation_input_tokens));
 
   return (
-    <section className="card">
+    <Card>
       <h2>
         Attempt {a.n}
         <span className={a.passed ? "ok" : "bad"}>{a.passed ? "checks passed" : a.agent?.is_error ? "agent error" : "checks failed"}</span>
@@ -168,7 +171,7 @@ function Attempt({ a }: { a: RunEvent }) {
               <code>{c.command}</code>
               <small>{duration(c.duration_ms)}</small>
             </summary>
-            {c.errors && <pre className="errors">{c.errors}</pre>}
+            {c.errors && <ErrorBlock>{c.errors}</ErrorBlock>}
           </details>
         ))}
       </div>
@@ -180,9 +183,9 @@ function Attempt({ a }: { a: RunEvent }) {
             {[...counts.entries()]
               .sort((x, y) => y[1] - x[1])
               .map(([name, n]) => (
-                <span key={name} className="chip">
+                <Chip key={name} size="md">
                   {name} <b>{n}</b>
-                </span>
+                </Chip>
               ))}
           </div>
         </>
@@ -196,7 +199,8 @@ function Attempt({ a }: { a: RunEvent }) {
               const ctx = t.input_tokens + t.cache_read_input_tokens + t.cache_creation_input_tokens;
               const calls = tools.filter((c) => c.turn === i);
               return (
-                <div key={i} className="turn" title={calls.map((c) => c.detail).join("\n") || "no tool call"}>
+                <Hint key={i} text={calls.map((c) => c.detail).join("\n") || "no tool call"}>
+                <div className="turn">
                   <span className="n">{i + 1}</span>
                   <span className="bar">
                     <i style={{ width: `${(ctx / maxCtx) * 100}%` }} />
@@ -204,21 +208,12 @@ function Attempt({ a }: { a: RunEvent }) {
                   <span className="calls">{calls.map((c) => c.name).join(", ") || "—"}</span>
                   <span className="num">{tokens(ctx)}</span>
                 </div>
+                </Hint>
               );
             })}
           </div>
         </>
       )}
-    </section>
-  );
-}
-
-export function Stat({ label, value, sub }: { label: string; value: string; sub?: string }) {
-  return (
-    <div className="stat">
-      <span>{label}</span>
-      <strong>{value}</strong>
-      {sub && <small>{sub}</small>}
-    </div>
+    </Card>
   );
 }

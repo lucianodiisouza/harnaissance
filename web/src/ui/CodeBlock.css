@@ -1,0 +1,5 @@
+/* CodeBlock: TOML, a command, a snippet to copy. ErrorBlock: a check's or a run's errors. */
+.code-block { background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-button); padding: var(--sp-12) var(--sp-14); font-size: var(--text-sm); line-height: 1.6; color: var(--text-soft); margin: 0; overflow-x: auto; }
+
+.errors { margin: 0; padding: var(--sp-10) var(--sp-12); border-top: 1px solid var(--border); font-size: var(--text-xs); line-height: 1.5; color: var(--bad-soft); white-space: pre-wrap; word-break: break-word; max-height: 320px; overflow: auto; }
+.errors--boxed { border: 1px solid var(--bad-border); border-radius: var(--radius-button); background: var(--bad-bg); }

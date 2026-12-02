@@ -1,10 +1,43 @@
 import { useEffect, useRef, useState } from "react";
 import { useReveal } from "./reveal";
 import { api, useAgents, usePoll, type RunDetail, type Task } from "./api";
-import { AgentPicker, ConfirmButton } from "./Dialogs";
+import { AgentPicker } from "./Dialogs";
 import { ago, clock, tokens, usd } from "./format";
 import { COLUMNS } from "./Board";
 import { Markdown } from "./Markdown";
+import {
+  Actions,
+  BoardActions,
+  Bubble,
+  Button,
+  CloseButton,
+  Comments,
+  Composer,
+  ComposerClosed,
+  ConfirmButton,
+  Dot,
+  Drawer,
+  ErrorBlock,
+  Field,
+  FieldError,
+  Hint,
+  Form,
+  Input,
+  Kind,
+  LinkRow,
+  Message,
+  MessageHead,
+  Pill,
+  SystemNote,
+  Tabs,
+  Tag,
+  Textarea,
+  Thread,
+  Typing,
+  Verdict,
+  who as tone,
+} from "./ui";
+import "./TaskPanel.css";
 
 type Diff = { stat: string; patch: string };
 
@@ -36,22 +69,14 @@ export function TaskPanel({
   onClose: () => void;
   onChange: () => void;
 }) {
-  useEffect(() => {
-    const on = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    window.addEventListener("keydown", on);
-    return () => window.removeEventListener("keydown", on);
-  }, [onClose]);
-
   return (
-    <div className="scrim" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <aside className="drawer" role="dialog" aria-modal="true">
-        {task ? (
-          <Body key={task.id} t={task} projectName={projectName} onClose={onClose} onChange={onChange} />
-        ) : (
-          <p className="muted pad">Task not found.</p>
-        )}
-      </aside>
-    </div>
+    <Drawer title={task?.title ?? "Card"} onClose={onClose}>
+      {task ? (
+        <Body key={task.id} t={task} projectName={projectName} onClose={onClose} onChange={onChange} />
+      ) : (
+        <p className="muted pad">Task not found.</p>
+      )}
+    </Drawer>
   );
 }
 
@@ -99,66 +124,61 @@ function Body({
   return (
     <>
       <header className="drawer-head">
-        <span className={`col-pill ${t.column}`}>
-          <i className={`dot ${t.column}`} />
+        <Pill tone="neutral" outline className="col-pill">
+          <Dot col={t.column} />
           {col.label}
-        </span>
+        </Pill>
         {projectName && <span className="muted small ellip">{projectName}</span>}
-        {t.agent && <span className="role-chip">{t.agent}</span>}
+        {t.agent && (
+          <Tag size="sm" className="role-chip">
+            {t.agent}
+          </Tag>
+        )}
         {agents?.review.enabled && (
-          <span
-            className="meta-chip"
-            title={`After the checks pass, the ${agents.review.agent} agent reads the diff (up to ${agents.review.maxRounds} rounds).`}
-          >
-            review on
-          </span>
+          <Hint text={`After the checks pass, the ${agents.review.agent} agent reads the diff (up to ${agents.review.maxRounds} rounds).`}>
+            <Pill tone="ghost" outline compact className="meta-chip">
+              review on
+            </Pill>
+          </Hint>
         )}
         <span className="spacer" />
-        <button className="icon" onClick={onClose} aria-label="Close">
-          ×
-        </button>
+        <CloseButton onClick={onClose} />
       </header>
 
       <div className="drawer-top">
         <h2 className="title">{t.title}</h2>
-        <div className="actions left">
+        <Actions start>
           {t.column === "backlog" && (
-            <button
-              className="primary"
-              disabled={busy || t.planning}
-              onClick={() => act("PATCH", "", { column: "ready" })}
-            >
+            <Button variant="primary" disabled={busy || t.planning} onClick={() => act("PATCH", "", { column: "ready" })}>
               Queue it
-            </button>
+            </Button>
           )}
           {t.column === "backlog" && (
-            <button
-              disabled={busy || t.planning}
-              onClick={() => act("POST", "/plan")}
-              title="The planner reads the repo and rewrites this card as a spec; big requests become several cards."
-            >
-              {t.planning ? "Planning…" : "Plan with planner"}
-            </button>
+            <Hint text="The planner reads the repo and rewrites this card as a spec; big requests become several cards.">
+              <Button disabled={busy || t.planning} onClick={() => act("POST", "/plan")}>
+                {t.planning ? "Planning…" : "Plan with planner"}
+              </Button>
+            </Hint>
           )}
           {t.column === "ready" && (
-            <button disabled={busy} onClick={() => act("PATCH", "", { column: "backlog" })}>
+            <Button disabled={busy} onClick={() => act("PATCH", "", { column: "backlog" })}>
               Back to backlog
-            </button>
+            </Button>
           )}
           {t.column === "failed" && (
-            <button className="primary" disabled={busy} onClick={() => act("PATCH", "", { column: "ready" })}>
+            <Button variant="primary" disabled={busy} onClick={() => act("PATCH", "", { column: "ready" })}>
               Retry
-            </button>
+            </Button>
           )}
           {t.column === "review" && (
-            <button className="primary" disabled={busy} onClick={() => act("POST", "/merge", undefined, true)}>
+            <Button variant="primary" disabled={busy} onClick={() => act("POST", "/merge", undefined, true)}>
               Merge
-            </button>
+            </Button>
           )}
           {(t.column === "review" || t.column === "failed") && (
-            <button disabled={busy} onClick={() => act("POST", "/discard")}>
+            <Button disabled={busy} onClick={() => act("POST", "/discard")}>
               Discard to backlog
-            </button>
+            </Button>
           )}
           <span className="spacer" />
           {t.column !== "running" && (
@@ -169,21 +189,9 @@ function Body({
               onConfirm={() => act("DELETE", "", undefined, true)}
             />
           )}
-        </div>
-        {error && <p className="form-err">{error}</p>}
-        <nav className="dtabs" role="tablist">
-          {tabs.map((x) => (
-            <button
-              key={x.id}
-              role="tab"
-              aria-selected={shown === x.id}
-              className={shown === x.id ? "on" : ""}
-              onClick={() => setTab(x.id)}
-            >
-              {x.label}
-            </button>
-          ))}
-        </nav>
+        </Actions>
+        {error && <FieldError>{error}</FieldError>}
+        <Tabs variant="line" items={tabs} value={shown} onChange={setTab} />
       </div>
 
       {shown === "conversation" && (
@@ -265,7 +273,7 @@ function Conversation({ t, entries, onSent }: { t: Task; entries: ChatEntry[] | 
 
   return (
     <>
-      <div className="thread" ref={box}>
+      <Thread ref={box}>
         {entries === null && <p className="muted small">Loading…</p>}
         {entries?.length === 0 && (
           <p className="muted small thread-empty">
@@ -278,51 +286,24 @@ function Conversation({ t, entries, onSent }: { t: Task; entries: ChatEntry[] | 
         {t.planning && <PlannerWorking id={t.id} />}
         {t.column === "running" && <LiveWorking t={t} />}
         {t.runs.length > 0 && <Blocked t={t} />}
-      </div>
+      </Thread>
       {composer ? (
-        <form
-          className="composer"
-          onSubmit={(e) => {
-            e.preventDefault();
-            send();
-          }}
-        >
-          <div className="composer-box">
-            <textarea
-              rows={Math.min(6, Math.max(1, text.split("\n").length))}
-              value={text}
-              placeholder={composer.placeholder}
-              onChange={(e) => setText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-                  e.preventDefault();
-                  send();
-                }
-              }}
-            />
-            <button type="submit" className="primary" disabled={busy || !text.trim() || t.planning}>
-              {composer.send}
-            </button>
-          </div>
-          <p className="composer-hint">{error ? <span className="form-err">{error}</span> : composer.hint}</p>
-        </form>
+        <Composer
+          text={text}
+          setText={setText}
+          onSend={send}
+          placeholder={composer.placeholder}
+          hint={composer.hint}
+          error={error}
+          send={composer.send}
+          canSend={!busy && !!text.trim() && !t.planning}
+        />
       ) : (
-        <p className="composer-done">Merged. The conversation is closed.</p>
+        <ComposerClosed>Merged. The conversation is closed.</ComposerClosed>
       )}
     </>
   );
 }
-
-const tone = (author: string) =>
-  author === "you"
-    ? "you"
-    : author === "planner"
-      ? "planner"
-      : author === "reviewer"
-        ? "reviewer"
-        : author === "harn"
-          ? "harn"
-          : "agent";
 
 export function Entry({
   e,
@@ -341,73 +322,44 @@ export function Entry({
 }) {
   const text = useReveal(e.text, reveal);
   if (e.kind === "status" && e.meta?.cards) {
-    const cards = e.meta.cards;
     return (
-      <div className="acts">
-        <div className="acts-head">
-          <span>Board</span>
-          <time>{clock(e.ts)}</time>
-        </div>
-        {e.text.split("\n").map((line, i) => (
-          <div key={i} className={`act ${line.startsWith("Could not") ? "bad" : ""}`}>
-            {line}
-          </div>
-        ))}
-        {cards.length > 0 && (
-          <div className="act-cards">
-            {cards.map((c) => (
-              <a key={c.id} className="sub-link" href={`#/p/${proj}/t/${c.id}`}>
-                <span>{c.title}</span>
-                <span className="arrow">→</span>
-              </a>
-            ))}
-          </div>
-        )}
-      </div>
+      <BoardActions
+        time={clock(e.ts)}
+        lines={e.text.split("\n")}
+        cards={e.meta.cards.map((c) => ({ title: c.title, href: `#/p/${proj}/t/${c.id}` }))}
+      />
     );
   }
   if (e.kind === "status" || e.kind === "error") {
     return (
-      <div className={`sys ${e.kind}`}>
-        <span>{e.text}</span>
-        <time>{clock(e.ts)}</time>
-      </div>
+      <SystemNote error={e.kind === "error"} time={clock(e.ts)}>
+        {e.text}
+      </SystemNote>
     );
   }
-  const who = tone(e.author);
-  const mine = who === "you";
+  const w = tone(e.author);
+  const mine = w === "you";
   const grouped =
     prev && prev.author === e.author && prev.kind !== "status" && prev.kind !== "error" && e.ts - prev.ts < 5 * 60_000;
   const label = e.kind === "spec" ? "spec" : e.kind === "summary" ? "summary" : e.kind === "review" ? "review" : "";
   const approved = e.kind === "review" && e.meta?.verdict === "approve";
   return (
-    <div className={`msg ${mine ? "mine" : ""} ${grouped ? "grouped" : ""}`}>
+    <Message mine={mine} grouped={!!grouped}>
       {!grouped && (
-        <div className="msg-head">
-          {!mine && <i className={`av ${who}`} />}
-          <b className={who}>{mine ? "You" : e.author}</b>
-          {label && <span className="msg-kind">{label}</span>}
-          {streaming ? <span className="msg-kind">writing</span> : <time>{clock(e.ts)}</time>}
+        <MessageHead who={w} name={mine ? "You" : e.author}>
+          {label && <Kind>{label}</Kind>}
+          {streaming ? <Kind>writing</Kind> : <time>{clock(e.ts)}</time>}
           {e.meta?.run && (
             <a className="run-link" href={`#/p/${proj}/runs/${encodeURIComponent(e.meta.run)}`}>
               run →
             </a>
           )}
-        </div>
+        </MessageHead>
       )}
-      <div className={`bubble ${who} ${streaming || text.length < e.text.length ? "streaming" : ""}`}>
-        {e.kind === "review" && e.meta?.verdict && (
-          <span className={`verdict ${e.meta.verdict}`}>
-            {approved ? "Approved" : e.meta.verdict === "changes" ? "Changes requested" : "No verdict"}
-            {e.meta.round ? <span className="verdict-round"> · round {e.meta.round}</span> : null}
-          </span>
-        )}
+      <Bubble who={w} streaming={streaming || text.length < e.text.length}>
+        {e.kind === "review" && e.meta?.verdict && <Verdict verdict={e.meta.verdict} round={e.meta.round} />}
         {e.kind === "review" && e.meta?.comments?.length ? (
-          <ul className="comments">
-            {e.meta.comments.map((c, i) => (
-              <li key={i}>{c}</li>
-            ))}
-          </ul>
+          <Comments items={e.meta.comments} />
         ) : approved ? null : (
           text && <Markdown text={text} />
         )}
@@ -415,15 +367,14 @@ export function Entry({
           <div className="subtasks">
             <span className="subtasks-label">Split off {e.meta.subtasks.length} more</span>
             {e.meta.subtasks.map((s) => (
-              <a key={s.id} className="sub-link" href={`#/p/${proj}/t/${s.id}`}>
-                <span>{s.title}</span>
-                <span className="arrow">→</span>
-              </a>
+              <LinkRow key={s.id} href={`#/p/${proj}/t/${s.id}`}>
+                {s.title}
+              </LinkRow>
             ))}
           </div>
         )}
-      </div>
-    </div>
+      </Bubble>
+    </Message>
   );
 }
 
@@ -469,13 +420,11 @@ export function Working({ who, line, sub, live }: { who: string; line: string; s
   const now = steps.length ? step(steps[steps.length - 1]) : { kind: "tool" as const, text: line };
   const hidden = (live?.count ?? 0) - steps.length;
   return (
-    <div className="msg">
-      <div className="msg-head">
-        <i className={`av ${w}`} />
-        <b className={w}>{who}</b>
-        <span className="msg-kind">working{meta.length ? ` · ${meta.join(" · ")}` : ""}</span>
-      </div>
-      <div className={`bubble ${w} working ${steps.length > 1 ? "has-steps" : ""}`}>
+    <Message>
+      <MessageHead who={w} name={who}>
+        <Kind>working{meta.length ? ` · ${meta.join(" · ")}` : ""}</Kind>
+      </MessageHead>
+      <Bubble who={w} working className={steps.length > 1 ? "has-steps" : undefined}>
         {steps.length > 1 && (
           <ol className="steps">
             {hidden > 0 && <li className="step more">{hidden} earlier</li>}
@@ -493,15 +442,11 @@ export function Working({ who, line, sub, live }: { who: string; line: string; s
           </ol>
         )}
         <div className="step-now">
-          <span className="typing" aria-hidden>
-            <i />
-            <i />
-            <i />
-          </span>
+          <Typing />
           {now.kind === "note" ? <span className="step-note">{now.text}</span> : <code>{now.text}</code>}
         </div>
-      </div>
-    </div>
+      </Bubble>
+    </Message>
   );
 }
 
@@ -565,8 +510,7 @@ function Blocked({ t }: { t: Task }) {
                 <code>;</code>) is not.
               </span>
             ) : d.rule ? (
-              <button
-                type="button"
+              <Button
                 className="allow-btn"
                 aria-label={`Allow ${d.rule}`}
                 disabled={busy !== null}
@@ -579,7 +523,7 @@ function Blocked({ t }: { t: Task }) {
                     Allow <code>{d.rule}</code>
                   </>
                 )}
-              </button>
+              </Button>
             ) : (
               <span className="blocked-note">
                 Runs any command, so it is not offered. Add a narrower rule in Config.
@@ -588,7 +532,7 @@ function Blocked({ t }: { t: Task }) {
           </li>
         ))}
       </ul>
-      {err && <p className="form-err">{err}</p>}
+      {err && <FieldError>{err}</FieldError>}
       <p className="blocked-foot">Allowing adds the rule to harn.toml, under the {who}'s allowed tools.</p>
     </section>
   );
@@ -658,39 +602,37 @@ function Details({
           <div className="spec-head">
             <span className="field-label">Spec</span>
             <span className="spacer" />
-            <button className="ghost small-btn" onClick={() => setEditing(true)}>
+            <Button variant="ghost" size="sm" onClick={() => setEditing(true)}>
               Edit
-            </button>
+            </Button>
           </div>
           <Markdown text={t.body} />
           <AgentPicker agents={agents} value={t.agent ?? ""} onChange={(v) => act("PATCH", "", { agent: v })} />
         </section>
       ) : editable ? (
-        <section className="form">
-          <label>
-            Title
-            <input value={title} onChange={(e) => setTitle(e.target.value)} />
-          </label>
-          <label>
-            Details
-            <textarea
+        <Form as="section">
+          <Field label="Title">
+            <Input value={title} onChange={(e) => setTitle(e.target.value)} />
+          </Field>
+          <Field label="Details">
+            <Textarea
               rows={Math.min(14, Math.max(4, body.split("\n").length + 1))}
               value={body}
               placeholder={"## Goal\n\n## Context\n\n## Acceptance criteria\n- [ ] \n\n## Out of scope"}
               onChange={(e) => setBody(e.target.value)}
             />
-          </label>
+          </Field>
           {dirty && (
-            <div className="actions left">
-              <button
-                className="primary"
+            <Actions start>
+              <Button
+                variant="primary"
                 disabled={busy || !title.trim()}
                 onClick={() => act("PATCH", "", { title, body }).then(() => body.trim() && setEditing(false))}
               >
                 Save
-              </button>
-              <button
-                className="ghost"
+              </Button>
+              <Button
+                variant="ghost"
                 onClick={() => {
                   setTitle(t.title);
                   setBody(t.body);
@@ -698,18 +640,18 @@ function Details({
                 }}
               >
                 Revert
-              </button>
-            </div>
+              </Button>
+            </Actions>
           )}
           {!dirty && t.body.trim() && (
-            <div className="actions left">
-              <button className="ghost" onClick={() => setEditing(false)}>
+            <Actions start>
+              <Button variant="ghost" onClick={() => setEditing(false)}>
                 Done
-              </button>
-            </div>
+              </Button>
+            </Actions>
           )}
           <AgentPicker agents={agents} value={t.agent ?? ""} onChange={(v) => act("PATCH", "", { agent: v })} />
-        </section>
+        </Form>
       ) : t.body ? (
         <section className="spec">
           <Markdown text={t.body} />
@@ -727,7 +669,7 @@ function Details({
           by the planner.
         </p>
       )}
-      {t.error && <pre className="errors boxed">{t.error}</pre>}
+      {t.error && <ErrorBlock boxed>{t.error}</ErrorBlock>}
 
       <dl className="facts">
         <div>
@@ -785,11 +727,11 @@ function DiffView({ id }: { id: string }) {
   useEffect(() => {
     api<Diff>("GET", `/api/tasks/${id}/diff`).then(setDiff, (e) => setError(e.message));
   }, [id]);
-  if (error) return <p className="form-err">{error}</p>;
+  if (error) return <FieldError>{error}</FieldError>;
   if (!diff) return <p className="muted">Loading diff…</p>;
   return (
     <section>
-      <pre className="stat">{diff.stat || "No changes yet."}</pre>
+      <pre className="diff-stat">{diff.stat || "No changes yet."}</pre>
       {diff.patch && (
         <div className="diff">
           {diff.patch.split("\n").map((l, i) => (

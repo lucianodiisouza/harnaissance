@@ -1,0 +1,8 @@
+/* Add project, step two: what harn found in the repository. */
+.found-head { display: flex; align-items: baseline; gap: var(--sp-12); min-width: 0; }
+.found-root { flex: 1; min-width: 0; font-size: var(--text-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.found > li { display: grid; grid-template-columns: 64px minmax(0, 1fr); align-items: baseline; gap: var(--sp-10); }
+.found > li.found-none { display: block; color: var(--warn); }
+.found li code { font-size: var(--text-xs); }
+.found-kind { font-weight: var(--weight-semibold); color: var(--text); }
+.found-toml { max-height: 260px; overflow: auto; }

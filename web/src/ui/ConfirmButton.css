@@ -1,0 +1,4 @@
+/* ConfirmButton: asks inline, never with a browser dialog. */
+.confirm { display: inline-flex; align-items: center; gap: var(--sp-6); animation: fade var(--dur-base) var(--ease-out); }
+.confirm-q { font-size: var(--text-sm); color: var(--muted); margin-right: var(--sp-4); }
+.actions .confirm { margin-left: auto; }
