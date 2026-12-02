@@ -121,6 +121,10 @@ type Knobs = {
   idleMinutes: number;
   /** Shown before card numbers: "HARN" makes HARN-12. Empty shows #12. */
   prefix: string;
+  /** A standing goal the chat pursues on its own; empty for none. */
+  goal: string;
+  /** How often the goal fires, in minutes. 0 means off. */
+  goalEveryMinutes: number;
 };
 
 /** Autopilot and limits as a form; it writes the same keys into harn.toml. */
@@ -241,6 +245,19 @@ function KnobsForm({ project, tomlDirty, onSaved }: { project: string; tomlDirty
             placeholder="none"
             onChange={(e) => set({ prefix: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "") })}
           />
+        </Field>
+      </div>
+      <div className="knob-row">
+        <Field label="Standing goal" optional="none">
+          <Textarea
+            rows={2}
+            placeholder='e.g. "Keep the eval suite's cost going down"'
+            value={k.goal}
+            onChange={(e) => set({ goal: e.target.value })}
+          />
+        </Field>
+        <Field label="Goal runs every" optional="0 for off">
+          <MoneyInput unit="min" min={0} value={k.goalEveryMinutes} onChange={(e) => set({ goalEveryMinutes: num(e.target.value) })} />
         </Field>
       </div>
       <p className="muted small">

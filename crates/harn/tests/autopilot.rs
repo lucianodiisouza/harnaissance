@@ -25,6 +25,8 @@ case "$*" in
     emit false 'PLAN: {\"title\": \"Make done.txt say fixed\", \"body\": \"Write done.txt.\", \"subtasks\": [{\"title\": \"Check done.txt again\"}]}' ;;
   *"You are the reviewer"*)
     emit false 'VERDICT: {\"verdict\": \"approve\"}' ;;
+  *"Add more tests for the eval suite"*)
+    emit false 'On it. ACTIONS: [{\"do\": \"create\", \"title\": \"Add more tests for the eval suite\"}]' ;;
   *)
     [ -f "$D/broken" ] || echo fixed > done.txt; emit false ok ;;
 esac
@@ -110,6 +112,45 @@ fn drive(app: &Arc<App>, url: &str, done: impl Fn(&Value) -> bool) -> Value {
 
 fn idle(app: &Arc<App>) {
     drive(app, "/api/status", |s| s["running"] == 0);
+}
+
+/// Pushes a chat session's `updatedAt` back in time, so a schedule check
+/// sees it as overdue without waiting for real minutes to pass.
+fn rewind(repo: &Path, id: &str, by_ms: u64) {
+    let path = repo.join(".harn/chat").join(format!("{id}.json"));
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let t = v["updatedAt"].as_u64().unwrap();
+    v["updatedAt"] = json!(t.saturating_sub(by_ms));
+    std::fs::write(&path, v.to_string()).unwrap();
+}
+
+fn scheduled_runs(app: &App, sid: &str) -> Value {
+    call(
+        app,
+        Method::Get,
+        &format!("/api/projects/p/sessions/{sid}"),
+        json!(null),
+    )
+}
+
+/// Runs the worker until the goal session shows `n` automatic runs and has
+/// finished answering.
+fn wait_scheduled_runs(app: &Arc<App>, sid: &str, n: usize) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let v = scheduled_runs(app, sid);
+        let count = v["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["text"] == "Running the standing goal.")
+            .count();
+        if count >= n && v["session"]["busy"] == false {
+            return v;
+        }
+        assert!(Instant::now() < deadline, "timed out: {v}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn new_card(app: &App, column: &str) -> String {
@@ -382,4 +423,70 @@ fn the_session_limit_while_planning_is_a_wait_not_an_error() {
     call(&e.app, Method::Post, "/api/status/resume", json!(null));
     let t = drive(&e.app, &url, |t| t["column"] != "backlog");
     assert_eq!(t["title"], "Make done.txt say fixed");
+}
+
+#[test]
+fn a_standing_goal_fires_on_schedule_and_refills_the_backlog() {
+    const GOAL: &str = "Add more tests for the eval suite";
+    let e = setup(&format!(
+        "[autopilot]\nqueue = true\ngoal = \"{GOAL}\"\ngoal_every_minutes = 1"
+    ));
+
+    // The first tick creates the goal session, but the interval has not
+    // elapsed yet, so it does not fire.
+    e.app.tick().unwrap();
+    let sessions = call(&e.app, Method::Get, "/api/projects/p/sessions", json!(null));
+    let sessions = sessions.as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    let sid = sessions[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(sessions[0]["busy"], false);
+    e.app.tick().unwrap();
+    assert_eq!(
+        call(&e.app, Method::Get, "/api/projects/p/sessions", json!(null))
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "still just the one goal session"
+    );
+
+    // Wind the clock back: the goal is overdue, so the next tick fires it.
+    rewind(&e.repo, &sid, 2 * 60_000);
+    e.app.tick().unwrap();
+    let detail = wait_scheduled_runs(&e.app, &sid, 1);
+    assert!(
+        detail["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["text"] == "On it."),
+        "{detail}"
+    );
+    let tasks = call(&e.app, Method::Get, "/api/tasks?project=p", json!(null));
+    assert_eq!(tasks.as_array().unwrap().len(), 1, "{tasks}");
+    assert_eq!(tasks[0]["title"], GOAL, "{tasks}");
+    assert_eq!(tasks[0]["column"], "backlog");
+
+    // Ticking right away does not fire it a second time.
+    e.app.tick().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    e.app.tick().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        scheduled_runs(&e.app, &sid)["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["text"] == "Running the standing goal.")
+            .count(),
+        1,
+        "not due again yet"
+    );
+
+    // After another interval, it fires once more.
+    rewind(&e.repo, &sid, 2 * 60_000);
+    e.app.tick().unwrap();
+    wait_scheduled_runs(&e.app, &sid, 2);
+    let tasks = call(&e.app, Method::Get, "/api/tasks?project=p", json!(null));
+    assert_eq!(tasks.as_array().unwrap().len(), 2, "{tasks}");
 }

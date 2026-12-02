@@ -36,6 +36,9 @@ pub struct Session {
     pub tokens: u64,
     #[serde(default)]
     pub cost_usd: f64,
+    /// The one persistent session that carries the project's standing goal.
+    #[serde(default)]
+    pub is_goal: bool,
 }
 
 /// Something the assistant asks harn to do on the board.
@@ -97,6 +100,25 @@ impl Sessions {
             title,
             created_at: now,
             updated_at: now,
+            ..Session::default()
+        };
+        self.save(&mut s)?;
+        Ok(s)
+    }
+
+    /// The project's one standing-goal session, creating it if none exists yet.
+    pub fn goal(&self, project: &str) -> Result<Session> {
+        if let Some(s) = self.list()?.into_iter().find(|s| s.is_goal) {
+            return Ok(s);
+        }
+        let now = now_ms() as u64;
+        let mut s = Session {
+            id: new_id(),
+            project: project.into(),
+            title: "Standing goal".into(),
+            created_at: now,
+            updated_at: now,
+            is_goal: true,
             ..Session::default()
         };
         self.save(&mut s)?;

@@ -319,6 +319,7 @@ impl App {
         if self.hold()?.is_some() {
             return Ok(0);
         }
+        self.check_goals()?;
         let max = self.reg.settings()?.max_parallel as usize;
         let free = max.saturating_sub(self.running.lock().unwrap().len());
         if free == 0 {
@@ -397,6 +398,48 @@ impl App {
     pub fn power_tick(&self) {
         let running = self.running.lock().unwrap().len();
         self.power.lock().unwrap().update(running);
+    }
+
+    /// For each project with a standing goal due to fire, posts a message to
+    /// its goal session and answers it in the background, same as a person's
+    /// chat message, so the goal's `Action::Create`s refill the backlog.
+    fn check_goals(self: &Arc<Self>) -> Result<()> {
+        let now = crate::runlog::now_ms() as u64;
+        for p in self.reg.list()? {
+            let Ok(cfg) = Config::load(&p.path) else {
+                continue;
+            };
+            let goal_text = cfg.autopilot.goal.trim().to_string();
+            if goal_text.is_empty() || cfg.autopilot.goal_every_minutes == 0 {
+                continue;
+            }
+            let sessions = Sessions::open(&p.path);
+            let fired = {
+                let _g = self.lock.lock().unwrap();
+                let mut s = sessions.goal(&p.id)?;
+                let due = !s.busy
+                    && now.saturating_sub(s.updated_at)
+                        >= cfg.autopilot.goal_every_minutes * 60_000;
+                if due {
+                    s.busy = true;
+                    sessions.save(&mut s)?;
+                    sessions.post(
+                        &s.id,
+                        &ChatEntry::new("harn", "message", "Running the standing goal.")
+                            .with_meta(json!({ "scheduled": true })),
+                    )?;
+                    Some(s)
+                } else {
+                    None
+                }
+            };
+            if let Some(s) = fired {
+                let app = Arc::clone(self);
+                let (p2, id, text) = (p.clone(), s.id.clone(), goal_text);
+                std::thread::spawn(move || app.answer(&p2, &id, &text));
+            }
+        }
+        Ok(())
     }
 
     /// A restart waits for every agent, planner and chat reply to finish, so

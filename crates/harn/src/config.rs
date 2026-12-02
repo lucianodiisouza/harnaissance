@@ -146,6 +146,11 @@ pub struct Autopilot {
     /// After a merge, push the branch to the remote (`auto`), only when
     /// someone presses Push (`manual`), or never show it (`off`).
     pub push: Push,
+    /// A standing goal the chat pursues on its own, refilling the backlog.
+    /// Empty means no goal.
+    pub goal: String,
+    /// How often the goal fires, in minutes. 0 means off.
+    pub goal_every_minutes: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -426,6 +431,12 @@ pub struct Knobs {
     /// The card prefix (`[board] prefix`); empty for `#12`.
     #[serde(default)]
     pub prefix: String,
+    /// A standing goal the chat pursues on its own; empty for none.
+    #[serde(default)]
+    pub goal: String,
+    /// How often the goal fires, in minutes. 0 means off.
+    #[serde(default)]
+    pub goal_every_minutes: u64,
 }
 
 impl Config {
@@ -440,6 +451,8 @@ impl Config {
             timeout_minutes: self.agent.timeout_minutes,
             idle_minutes: self.agent.idle_minutes,
             prefix: self.board.prefix.clone(),
+            goal: self.autopilot.goal.clone(),
+            goal_every_minutes: self.autopilot.goal_every_minutes,
         }
     }
 }
@@ -547,6 +560,20 @@ pub fn set_knobs(text: &str, k: &Knobs) -> Result<String> {
         "prefix",
         value(k.prefix.trim()),
         k.prefix.trim().is_empty(),
+    );
+    put(
+        &mut doc,
+        Some("autopilot"),
+        "goal",
+        value(k.goal.trim()),
+        k.goal.trim().is_empty(),
+    );
+    put(
+        &mut doc,
+        Some("autopilot"),
+        "goal_every_minutes",
+        value(k.goal_every_minutes as i64),
+        k.goal_every_minutes == 0,
     );
     let out = doc.to_string();
     Config::parse(&out)?;
