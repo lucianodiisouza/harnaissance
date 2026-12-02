@@ -54,6 +54,10 @@ enum Command {
         /// Serve the built web app from this directory (e.g. web/dist).
         #[arg(long, value_name = "DIR")]
         web: Option<std::path::PathBuf>,
+        /// Allow binding to a non-loopback address despite having no
+        /// authentication yet. Logs a loud warning on every start.
+        #[arg(long)]
+        insecure_no_auth: bool,
     },
     /// Install or remove `harn serve` as an OS-managed background service.
     Service {
@@ -131,7 +135,11 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
-        Command::Serve { addr, web } => {
+        Command::Serve {
+            addr,
+            web,
+            insecure_no_auth,
+        } => {
             // Checks and agents inherit this PATH; launchd's has no cargo.
             let path = std::env::var_os("PATH");
             let cargo = harn::update::find_cargo();
@@ -142,7 +150,7 @@ fn main() -> Result<()> {
                 );
                 std::env::set_var("PATH", p);
             }
-            harn::serve::serve(&addr, harn::projects::home(), web)
+            harn::serve::serve(&addr, harn::projects::home(), web, insecure_no_auth)
         }
         Command::Service { action } => {
             let user_home = harn::service::user_home()?;

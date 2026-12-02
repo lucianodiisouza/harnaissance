@@ -244,6 +244,15 @@ Two roles are built in:
 
 From Review you can also send the card back with a comment; the agent continues on the same branch. On the command line: `harn run --agent web "task"`.
 
+## Security
+
+`harn serve` has no login, sessions or tokens yet: anyone who can send it a request can run agents with this machine's Claude login, git push keys and any configured API keys. Until a login card lands, it relies on two guards:
+
+- Every request's `Host` header, and the `Origin` header of any `POST`/`PUT`/`PATCH`/`DELETE`, must name the server itself (the bound address, or `localhost`/`127.0.0.1`/`[::1]` with the bound port when bound to loopback); anything else gets `403`. This stops CSRF from a page in your browser and DNS rebinding from a hostile site.
+- `harn serve` refuses to bind to anything but `127.0.0.1`/`localhost`/`::1` unless you pass `--insecure-no-auth`, which also makes it print a loud, repeated warning to stderr while it runs that way.
+
+To reach the board from another machine before login exists, put an authenticated proxy in front of a loopback bind (Tailscale, Cloudflare Access, or Caddy with basic auth) rather than exposing `harn serve` directly.
+
 ## Development
 
 ```sh

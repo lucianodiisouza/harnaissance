@@ -143,6 +143,8 @@ export type ServerInfo = {
   version: string | null;
   dirty: boolean;
   paused: boolean;
+  /** Started with `--insecure-no-auth`: bound beyond loopback, no auth. */
+  insecureNoAuth: boolean;
   update: {
     step: "idle" | "checking" | "pulling" | "building" | "waiting" | "restarting" | "failed";
     message: string;
