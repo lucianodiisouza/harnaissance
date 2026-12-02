@@ -1,13 +1,19 @@
 import { useEffect, useState } from "react";
-import { usePoll, type Project, type ServerStatus } from "./api";
+import { useCallback, type ReactNode } from "react";
+import { usePoll, type Group, type Project, type ServerStatus } from "./api";
 import { Board } from "./Board";
 import { Run } from "./Run";
 import { Evals } from "./Evals";
 import { Inbox } from "./Inbox";
+import { Logs } from "./Logs";
+import { ErrorBoundary } from "./ErrorBoundary";
 import { Chat } from "./Chat";
 import { ConfigPage } from "./Config";
 import { AddProject, SettingsDialog } from "./Dialogs";
-import { Badge, Button, Card, Hint, Tabs, Toast } from "./ui";
+import { Sidebar } from "./Sidebar";
+import { Overview } from "./Overview";
+import { Switcher, useSwitcherKey } from "./Switcher";
+import { Card, Tabs, Toast } from "./ui";
 
 function useHash() {
   const [hash, setHash] = useState(window.location.hash || "#/");
@@ -21,18 +27,22 @@ function useHash() {
 
 export const go = (h: string) => (window.location.hash = h);
 
-/** `#/p/<project>/<view>/<arg>`; `#/` is the All board. */
+/** `#/p/<project>/<view>/<arg>`; `#/` is the All board. A project with no view opens on its overview. */
 function parse(hash: string) {
   const parts = hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
   if (parts[0] === "inbox") return { project: "all", view: "inbox", arg: undefined };
+  if (parts[0] === "logs") return { project: "all", view: "logs", arg: parts[1] || undefined };
   if (parts[0] !== "p" || !parts[1]) return { project: "all", view: "board", arg: undefined };
-  return { project: parts[1], view: parts[2] || "board", arg: parts.slice(3).join("/") || undefined };
+  return { project: parts[1], view: parts[2] || "home", arg: parts.slice(3).join("/") || undefined };
 }
 
 export function App() {
   const route = parse(useHash());
   const projects = usePoll<Project[]>("/api/projects", 3000);
-  const [dialog, setDialog] = useState<"project" | "settings" | null>(null);
+  const groups = usePoll<Group[]>("/api/groups", 10000);
+  const [dialog, setDialog] = useState<"project" | "settings" | "search" | null>(null);
+  const openSwitcher = useCallback(() => setDialog("search"), []);
+  useSwitcherKey(openSwitcher);
   const [notice, setNotice] = useState<string | null>(null);
   useEffect(() => {
     if (!notice) return;
@@ -42,72 +52,70 @@ export function App() {
   const list = projects.data ?? [];
   const current = list.find((p) => p.id === route.project);
   const base = `#/p/${encodeURIComponent(route.project)}`;
+  const group = current?.groupId ? (groups.data ?? []).find((g) => g.id === current.groupId) : undefined;
 
   return (
     <div className="app">
-      <aside className="side">
-        <a className="brand" href="#/">
-          harn<span>aissance</span>
-        </a>
-        <div className="side-label">Boards</div>
-        <a className={`side-item ${route.view === "board" && route.project === "all" ? "on" : ""}`} href="#/">
-          <span>All projects</span>
-          <Badge n={list.reduce((s, p) => s + p.counts.running, 0)} live />
-        </a>
-        <a className={`side-item ${route.view === "inbox" ? "on" : ""}`} href="#/inbox">
-          <span>Inbox</span>
-        </a>
-        {list.map((p) => (
-          <Hint key={p.id} text={p.path}>
-            <a className={`side-item ${route.project === p.id ? "on" : ""}`} href={`#/p/${encodeURIComponent(p.id)}`}>
-              <span>{p.name}</span>
-              <Badge n={p.counts.running} live />
-              <Badge n={p.counts.review} />
-            </a>
-          </Hint>
-        ))}
-        <Button className="side-add" onClick={() => setDialog("project")}>
-          + Add project
-        </Button>
-        <div className="side-foot">
-          <Button className="side-item" onClick={() => setDialog("settings")}>
-            Settings
-          </Button>
-        </div>
-      </aside>
+      <Sidebar
+        route={route}
+        projects={list}
+        groups={groups.data ?? []}
+        onGroupsChanged={groups.reload}
+        onAddProject={() => setDialog("project")}
+        onSettings={() => setDialog("settings")}
+        onSearch={openSwitcher}
+        onProjectsChanged={projects.reload}
+      />
 
       <main className="main">
         <LimitBanner />
+        <ErrorBoundary key={route.view + route.project}>
         {projects.error && !projects.data ? (
           <Offline error={projects.error} />
         ) : route.view === "runs" && route.arg ? (
           <Run project={route.project} log={route.arg} />
         ) : route.view === "inbox" ? (
           <>
-            <header className="page-head">
-              <h1>Inbox</h1>
-            </header>
+            <PageHead crumbs={["Overview"]} title="Inbox" />
             <Inbox />
+          </>
+        ) : route.view === "logs" ? (
+          <>
+            <PageHead crumbs={["System"]} title="Logs" />
+            <Logs open={route.arg} projects={list} />
           </>
         ) : (
           <>
-            <header className="page-head">
-              <h1>{route.project === "all" ? "All projects" : current?.name ?? route.project}</h1>
+            <PageHead
+              crumbs={
+                route.project === "all"
+                  ? ["Overview"]
+                  : [
+                      "Projects",
+                      ...(group ? [group.name] : []),
+                    ]
+              }
+              title={route.project === "all" ? "All projects" : current?.name ?? route.project}
+              avatar={route.project !== "all" ? (current?.name ?? route.project) : undefined}
+            >
               {current && <code className="muted">{current.path}</code>}
               {route.project !== "all" && (
                 <Tabs
                   variant="pill"
                   value={route.view === "t" ? "board" : route.view}
                   items={[
-                    { id: "board", label: "Board", href: base },
+                    { id: "home", label: "Overview", href: base },
+                    { id: "board", label: "Board", href: `${base}/board` },
                     { id: "chat", label: "Chat", href: `${base}/chat` },
                     { id: "config", label: "Config", href: `${base}/config` },
                     { id: "evals", label: "Evals", href: `${base}/evals` },
                   ]}
                 />
               )}
-            </header>
-            {route.view === "chat" && route.project !== "all" ? (
+            </PageHead>
+            {route.view === "home" ? (
+              current ? <Overview project={current} /> : <p className="muted">{projects.data ? "No such project." : "Loading…"}</p>
+            ) : route.view === "chat" && route.project !== "all" ? (
               <Chat project={route.project} session={route.arg} />
             ) : route.view === "config" ? (
               <ConfigPage project={route.project} onRemoved={() => { projects.reload(); go("#/"); }} />
@@ -124,6 +132,7 @@ export function App() {
             )}
           </>
         )}
+        </ErrorBoundary>
       </main>
 
       {dialog === "project" && (
@@ -132,7 +141,7 @@ export function App() {
           onAdded={(p) => {
             setDialog(null);
             projects.reload();
-            go(`#/p/${encodeURIComponent(p.id)}`);
+            go(`#/p/${encodeURIComponent(p.id)}/board`);
             const done = [p.wroteToml && "wrote harn.toml", p.indexed && `mapped ${p.indexed.files.toLocaleString()} files`]
               .filter(Boolean)
               .join(" and ");
@@ -146,7 +155,30 @@ export function App() {
         </Toast>
       )}
       {dialog === "settings" && <SettingsDialog onClose={() => setDialog(null)} />}
+      {dialog === "search" && <Switcher projects={list} onClose={() => setDialog(null)} onSettings={() => setDialog("settings")} />}
     </div>
+  );
+}
+
+/** A page's header: where it sits (crumbs), its title, then whatever follows (path, tabs). */
+function PageHead({ crumbs, title, avatar, children }: { crumbs: ReactNode[]; title: string; avatar?: string; children?: ReactNode }) {
+  return (
+    <header className="page-head">
+      <nav className="crumbs" aria-label="Breadcrumb">
+        {crumbs.map((c, i) => (
+          <span key={i}>{c}</span>
+        ))}
+      </nav>
+      <h1>
+        {avatar && (
+          <i className="side-avatar head-avatar" aria-hidden>
+            {avatar.slice(0, 1).toUpperCase()}
+          </i>
+        )}
+        {title}
+      </h1>
+      {children}
+    </header>
   );
 }
 

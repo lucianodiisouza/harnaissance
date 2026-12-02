@@ -1,0 +1,12 @@
+.switcher { width: min(620px, calc(100vw - 32px)); padding: 0; gap: 0; overflow: hidden; }
+.switch-input { width: 100%; box-sizing: border-box; padding: var(--sp-14) var(--sp-16); border: 0; border-bottom: 1px solid var(--divider); background: transparent; color: var(--text); font: var(--text-lg) var(--sans); }
+.switch-input:focus { outline: none; }
+.switch-list { display: flex; flex-direction: column; gap: 1px; max-height: min(420px, 60vh); overflow-y: auto; padding: var(--sp-6); }
+.switch-item { display: grid; grid-template-columns: 64px minmax(0, 1fr); column-gap: var(--sp-10); align-items: baseline; padding: var(--sp-8) var(--sp-10); border: 0; border-radius: var(--radius-sm); background: none; color: var(--text); font: var(--text-md) var(--sans); text-align: left; cursor: pointer; }
+.switch-item.on { background: var(--surface-2); }
+.switch-kind { color: var(--faint); font-size: var(--text-3xs); font-weight: var(--weight-semibold); letter-spacing: 0.06em; text-transform: uppercase; }
+.switch-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.switch-item small { grid-column: 2; color: var(--muted); font-size: var(--text-xs); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.switch-empty { margin: 0; padding: var(--sp-14); color: var(--muted); }
+.switch-help { margin: 0; padding: var(--sp-8) var(--sp-16); border-top: 1px solid var(--divider); color: var(--faint); font-size: var(--text-xs); }
+@media (max-width: 760px) { .switch-help { display: none; } .switch-item { min-height: var(--touch); } }

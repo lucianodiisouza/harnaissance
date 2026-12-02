@@ -1,0 +1,16 @@
+.overview { display: grid; gap: var(--sp-16); }
+.overview-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); gap: var(--sp-16); }
+.overview-section h2, .overview-setup h2 { display: flex; align-items: baseline; justify-content: space-between; gap: var(--sp-8); margin: 0 0 var(--sp-10); font-size: var(--text-md); font-weight: var(--weight-semibold); }
+.overview-section ul { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
+.overview-section li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--sp-4) var(--sp-10); padding: var(--sp-8) 0; border-top: 1px solid var(--divider); }
+.overview-section li:first-child { border-top: 0; }
+.overview-section li > a { display: flex; gap: var(--sp-8); min-width: 0; flex: 1 1 200px; color: var(--text); }
+.overview-section li > a:hover .overview-title { text-decoration: underline; }
+.overview-ref { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
+.overview-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.overview-meta { display: flex; align-items: center; gap: var(--sp-8); flex: none; }
+.overview-chips { display: flex; flex-wrap: wrap; gap: var(--sp-8) var(--sp-16); }
+.overview-setting { display: inline-flex; align-items: center; gap: var(--sp-6); font-size: var(--text-sm); }
+.overview-setup { display: grid; gap: var(--sp-8); }
+.overview-setup h2 { margin: 0; }
+.overview-setup p { margin: 0; }

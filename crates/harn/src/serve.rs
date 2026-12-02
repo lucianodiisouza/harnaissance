@@ -16,6 +16,7 @@ use crate::agent;
 use crate::assistant::{self, Action, Sessions};
 use crate::board::{self, Board, ChatEntry, Column, Kind, Source, Task};
 use crate::config::{self, Config};
+use crate::errlog;
 use crate::git;
 use crate::inbox;
 use crate::land;
@@ -374,6 +375,9 @@ impl App {
 
     pub fn tick(self: &Arc<Self>) -> Result<usize> {
         self.restart_when_idle();
+        if let Err(e) = self.file_errors() {
+            eprintln!("harn serve: filing error cards: {e:#}");
+        }
         if self.hold()?.is_some() {
             return Ok(0);
         }
@@ -519,7 +523,7 @@ impl App {
             return;
         }
         self.set_update("restarting", "Restarting");
-        eprintln!("harn serve: restarting");
+        errlog::info("restarting");
         if let Err(e) = update::restart() {
             self.fail_update(&e);
         }
@@ -533,6 +537,7 @@ impl App {
     }
 
     fn fail_update(&self, e: &anyhow::Error) {
+        errlog::error_of("update", e);
         let text = format!("{e:#}");
         let mut lines = text.lines();
         let mut u = self.update.lock().unwrap();
@@ -551,6 +556,122 @@ impl App {
             "paused": self.reg.paused(),
             "update": *self.update.lock().unwrap(),
         }))
+    }
+
+    /// The error groups, the server's last lines, and where cards go.
+    fn errors(&self) -> Reply {
+        let Some(log) = errlog::get() else {
+            return Ok(
+                json!({ "groups": [], "lines": [], "settings": errlog::CardSettings::default(), "project": null }),
+            );
+        };
+        let groups: Vec<Value> = log
+            .groups()
+            .into_iter()
+            .map(|g| {
+                let card = g.card.as_deref().and_then(|id| self.find(id).ok().flatten());
+                let mut v = json!(g);
+                v["cardState"] = match card {
+                    Some((p, _, t)) => json!({ "project": p.id, "number": t.number, "column": t.column, "title": t.title }),
+                    None => Value::Null,
+                };
+                v
+            })
+            .collect();
+        let settings = log.card_settings();
+        Ok(json!({
+            "groups": groups,
+            "lines": log.lines(),
+            "settings": settings,
+            "project": self.error_project(&settings).map(|p| p.id),
+        }))
+    }
+
+    /// The project harn's own errors are filed in.
+    fn error_project(&self, s: &errlog::CardSettings) -> Option<Project> {
+        let list = self.reg.list().ok()?;
+        if let Some(id) = &s.project {
+            return list.into_iter().find(|p| &p.id == id);
+        }
+        let repo = update::Source::of_this_binary()?.repo;
+        let repo = repo.canonicalize().unwrap_or(repo);
+        list.into_iter()
+            .find(|p| p.path.canonicalize().ok().as_deref() == Some(repo.as_path()))
+    }
+
+    /// Files a card for every error group that needs one.
+    fn file_errors(&self) -> Result<()> {
+        let Some(log) = errlog::get() else {
+            return Ok(());
+        };
+        if log.card_settings().column == "off" {
+            return Ok(());
+        }
+        for g in log.groups() {
+            if g.muted {
+                continue;
+            }
+            if errlog::needs_card(&g, self.card_open(g.card.as_deref())) {
+                if let Err(e) = self.file_error(&g.id, false) {
+                    eprintln!("harn serve: filing a card for error {}: {}", g.id, e.1);
+                    // No project to file in: try again on the next error.
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn card_open(&self, id: Option<&str>) -> bool {
+        id.and_then(|id| self.find(id).ok().flatten())
+            .is_some_and(|(_, _, t)| t.column != Column::Done)
+    }
+
+    /// Files a card for one error group. `forced` files one even when its
+    /// card is still open, muted, or cards are off (the Logs page's button).
+    fn file_error(&self, id: &str, forced: bool) -> std::result::Result<(), Fail> {
+        let log = errlog::get().ok_or_else(not_found)?;
+        let g = log
+            .groups()
+            .into_iter()
+            .find(|g| g.id == id)
+            .ok_or_else(not_found)?;
+        let settings = log.card_settings();
+        let p = self
+            .error_project(&settings)
+            .ok_or_else(|| conflict("no project to file harn's errors in: register harn's own checkout as a project, or pick one on the Logs page"))?;
+        let open = self.card_open(g.card.as_deref());
+        if !forced && !errlog::needs_card(&g, open) {
+            return Ok(());
+        }
+        if forced && open {
+            return Err(conflict("this error already has an open card"));
+        }
+        let column = if settings.column == "ready" {
+            "ready"
+        } else {
+            "backlog"
+        };
+        let (title, body) = errlog::card_text(&g, g.card.is_some());
+        let t = self.create_task(
+            &json!({
+                "project": p.id,
+                "title": title,
+                "body": body,
+                "column": column,
+                "priority": 1,
+                "source": { "kind": "errlog", "externalId": g.id, "url": format!("#/logs/{}", g.id) },
+            })
+            .to_string(),
+        )?;
+        let card = t["id"].as_str().unwrap_or_default().to_string();
+        let now = crate::runlog::now_ms() as u64;
+        log.update(id, |g| {
+            g.card = Some(card.clone());
+            g.filed_at = Some(now);
+        })?;
+        errlog::info(format!("filed error {id} as card {card}"));
+        Ok(())
     }
 
     fn check_update(&self) -> Reply {
@@ -1265,7 +1386,14 @@ impl App {
         let mut headers = Vec::new();
         match self.route(method, url, body, &auth, &mut headers) {
             Ok(v) => (200, v, headers),
-            Err(Fail(code, msg)) => (code, json!({ "error": msg }), headers),
+            Err(Fail(code, msg)) => {
+                if code >= 500 && code != 502 {
+                    let (m, d) = errlog::split(&msg);
+                    let path = url.split('?').next().unwrap_or(url);
+                    errlog::error("http", m, &format!("{method} {path} → {code}\n{d}"));
+                }
+                (code, json!({ "error": msg }), headers)
+            }
         }
     }
 
@@ -1337,6 +1465,32 @@ impl App {
                 }
             }
             (Get, ["api", "groups"]) => self.groups(),
+            (Get, ["api", "sidebar"]) => Ok(json!(crate::sidebar::load(self.reg.home()))),
+            (Put, ["api", "sidebar"]) => {
+                let prefs: crate::sidebar::Prefs = parse(body)?;
+                let projects: Vec<String> = self.reg.list()?.into_iter().map(|p| p.id).collect();
+                let groups: Vec<String> =
+                    self.reg.list_groups()?.into_iter().map(|g| g.id).collect();
+                Ok(json!(crate::sidebar::save(
+                    self.reg.home(),
+                    prefs,
+                    &projects,
+                    &groups
+                )?))
+            }
+            (Get, ["api", "projects", id, "overview"]) => {
+                let p = self.project(id)?;
+                let now = crate::runlog::now_ms() as u64;
+                let spend = self
+                    .reg
+                    .spent_since_day_before_by(std::slice::from_ref(&p.id), now)?;
+                let knobs = Config::load(&p.path).ok().map(|c| c.knobs());
+                let group = match &p.group_id {
+                    Some(g) => self.reg.get_group(g)?,
+                    None => None,
+                };
+                Ok(json!({ "spend24h": spend, "knobs": knobs, "group": group }))
+            }
             (Post, ["api", "groups"]) => self.add_group(body),
             (Patch, ["api", "groups", id]) => self.patch_group(id, body),
             (Delete, ["api", "groups", id]) => {
@@ -1425,6 +1579,56 @@ impl App {
                 }))
             }
             (Get, ["api", "server"]) => self.server_info(),
+            (Get, ["api", "errors"]) => self.errors(),
+            (Post, ["api", "errors"]) => {
+                #[derive(Deserialize)]
+                struct B {
+                    message: String,
+                    #[serde(default)]
+                    detail: String,
+                    #[serde(default)]
+                    source: Option<String>,
+                }
+                let b: B = parse(body)?;
+                if b.message.trim().is_empty() {
+                    return Err(bad("message is required"));
+                }
+                let src = b.source.unwrap_or_else(|| "web".into());
+                if !src.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || src.len() > 20 {
+                    return Err(bad("bad source"));
+                }
+                errlog::error(&src, b.message.trim(), &b.detail);
+                Ok(json!({ "ok": true }))
+            }
+            (Delete, ["api", "errors"]) => {
+                errlog::get().ok_or_else(not_found)?.remove(None)?;
+                self.errors()
+            }
+            (Put, ["api", "errors", "settings"]) => {
+                let log = errlog::get().ok_or_else(not_found)?;
+                let s: errlog::CardSettings = parse(body)?;
+                log.save_card_settings(&s)
+                    .map_err(|e| bad(format!("{e:#}")))?;
+                self.errors()
+            }
+            (Post, ["api", "errors", id, "file"]) => {
+                self.file_error(id, true)?;
+                self.errors()
+            }
+            (Post, ["api", "errors", id, "mute"]) | (Post, ["api", "errors", id, "unmute"]) => {
+                let muted = seg[3] == "mute";
+                let log = errlog::get().ok_or_else(not_found)?;
+                if !log.update(id, |g| g.muted = muted)? {
+                    return Err(not_found());
+                }
+                self.errors()
+            }
+            (Delete, ["api", "errors", id]) => {
+                if !errlog::get().ok_or_else(not_found)?.remove(Some(id))? {
+                    return Err(not_found());
+                }
+                self.errors()
+            }
             (Post, ["api", "server", "check"]) => self.check_update(),
             (Post, ["api", "server", "update"]) => self.start_update(true),
             (Post, ["api", "server", "restart"]) => self.start_update(false),
@@ -1733,7 +1937,7 @@ impl App {
                 .map(|c| c.board.prefix)
                 .unwrap_or_default();
             out.push(json!({
-                "id": p.id, "name": p.name, "path": p.path, "prefix": prefix,
+                "id": p.id, "name": p.name, "path": p.path, "prefix": prefix, "groupId": p.group_id,
                 "counts": {
                     "backlog": count(Column::Backlog), "ready": count(Column::Ready),
                     "running": count(Column::Running), "review": count(Column::Review),
@@ -3111,12 +3315,14 @@ pub fn serve(addr: &str, home: PathBuf, web: Option<PathBuf>) -> Result<()> {
     // Listen first: a second server on a taken port must not "recover" the
     // work the first one is doing.
     let server = Server::http(addr).map_err(|e| anyhow!("cannot listen on {addr}: {e}"))?;
+    errlog::init(&home);
+    errlog::hook_panics();
     let app = App::new(home);
     if let Some(w) = &web {
         let _ = app.web.set(w.clone());
     }
     app.recover()?;
-    eprintln!("harn serve: http://{addr}");
+    errlog::info(format!("http://{addr}"));
     if app.reg.settings()?.auth.mode == AuthMode::Password
         && crate::auth::load_admin(app.reg.home())?.is_none()
     {
@@ -3129,7 +3335,7 @@ pub fn serve(addr: &str, home: PathBuf, web: Option<PathBuf>) -> Result<()> {
         let app = Arc::clone(&app);
         std::thread::spawn(move || loop {
             if let Err(e) = app.tick() {
-                eprintln!("harn serve: worker: {e:#}");
+                errlog::error_of("worker", &e);
             }
             app.power_tick();
             std::thread::sleep(Duration::from_secs(1));

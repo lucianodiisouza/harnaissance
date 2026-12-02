@@ -81,7 +81,7 @@ export function Board({
   const all = project === "all";
   const names = Object.fromEntries(projects.map((p) => [p.id, p.name]));
   const prefixes: Record<string, string> = Object.fromEntries(projects.map((p) => [p.id, p.prefix ?? ""]));
-  const base = all ? "#/" : `#/p/${encodeURIComponent(project)}`;
+  const base = all ? "#/" : `#/p/${encodeURIComponent(project)}/board`;
 
   const refresh = () => {
     reload();

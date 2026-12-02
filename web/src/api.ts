@@ -111,8 +111,6 @@ export type Task = {
   dependsOn: string[];
   /** 1-based position among this project's Ready cards; null off the Ready column. */
   queuePosition: number | null;
-  /** Repo-relative file or folder paths this card is expected to change. */
-  touches: string[];
 };
 
 export type AgentProfile = {
@@ -137,6 +135,8 @@ export type Project = {
   /** The card prefix from harn.toml's [board]; empty for #12. */
   prefix: string;
   counts: Record<Column, number>;
+  /** The group it belongs to, if any. */
+  groupId?: string | null;
   /** Only in the answer to adding a project. */
   wroteToml?: boolean;
   indexed?: { files: number; symbols: number };
@@ -250,3 +250,56 @@ export function useAgents(project: string | null): AgentsInfo | null {
   }, [project]);
   return info;
 }
+
+/** One kind of harn failure, grouped by fingerprint (see `errlog.rs`). */
+export type ErrorGroup = {
+  id: string;
+  source: string;
+  message: string;
+  detail: string;
+  count: number;
+  firstAt: number;
+  lastAt: number;
+  card: string | null;
+  filedAt: number | null;
+  muted: boolean;
+  cardState: { project: string; number: number; column: Column; title: string } | null;
+};
+
+export type ErrorCardSettings = { column: "off" | "backlog" | "ready"; project: string | null };
+
+export type ErrorLog = {
+  groups: ErrorGroup[];
+  lines: { at: number; level: "info" | "error"; text: string }[];
+  settings: ErrorCardSettings;
+  /** Where cards go right now; null when no project matches. */
+  project: string | null;
+};
+
+/** A product that spans several repos (see `projects.rs` `Group`). */
+export type Group = {
+  id: string;
+  name: string;
+  root: string | null;
+  contextFiles: string[];
+  projects: { id: string; name: string; path: string }[];
+  spend24h: number;
+};
+
+/** How the sidebar lists projects; saved on the server (`sidebar.rs`). */
+export type SidebarPrefs = { pinned: string[]; archived: string[]; order: string[]; collapsed: string[] };
+
+export type ProjectOverview = {
+  spend24h: number;
+  knobs: {
+    queue: boolean;
+    plan: boolean;
+    land: string;
+    push: string;
+    review: boolean;
+    maxCostUsd: number;
+    goal: string;
+    goalEveryMinutes: number;
+  } | null;
+  group: { id: string; name: string; root: string | null; contextFiles: string[] } | null;
+};
