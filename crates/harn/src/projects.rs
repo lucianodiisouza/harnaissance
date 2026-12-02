@@ -24,6 +24,8 @@ pub struct Settings {
     /// The worker starts no new card once agents spent this much (USD) in
     /// the last 24 hours, across all projects. 0 means no limit.
     pub daily_budget_usd: f64,
+    /// How `harn serve`'s HTTP API authenticates requests.
+    pub auth: AuthSettings,
 }
 
 impl Default for Settings {
@@ -31,6 +33,37 @@ impl Default for Settings {
         Self {
             max_parallel: 2,
             daily_budget_usd: 0.0,
+            auth: AuthSettings::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuthMode {
+    /// No authentication: today's default, for loopback/dev use.
+    #[default]
+    Off,
+    /// A single admin username/password, with server-side sessions.
+    Password,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AuthSettings {
+    pub mode: AuthMode,
+    /// Not implemented yet; reserved for a future TOTP second factor.
+    pub require_totp: bool,
+    /// How long a session cookie lasts after login.
+    pub session_hours: u64,
+}
+
+impl Default for AuthSettings {
+    fn default() -> Self {
+        Self {
+            mode: AuthMode::Off,
+            require_totp: false,
+            session_hours: 24 * 7,
         }
     }
 }
@@ -64,6 +97,10 @@ pub struct Registry {
 impl Registry {
     pub fn new(home: PathBuf) -> Self {
         Self { home }
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
     }
 
     pub fn list(&self) -> Result<Vec<Project>> {
