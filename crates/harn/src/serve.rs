@@ -515,6 +515,7 @@ impl App {
                 let log = s.log.file_name().map(|n| n.to_string_lossy().into_owned());
                 post_run(&board, &task.id, &author, &s.log, log.as_deref());
                 let until = self.pause_for(reset, s.error.clone().unwrap_or_default());
+                note_limit_in_chat(p, until);
                 let _ = board.post(
                     &task.id,
                     &ChatEntry::new(
@@ -1120,6 +1121,8 @@ impl App {
                 let settings = self.reg.settings()?;
                 Ok(json!({
                     "hold": self.hold()?,
+                    // What the Claude CLI last said about the plan's limit.
+                    "limit": agent::rate_limit(now),
                     "spent24h": self.reg.spent_since_day_before(now)?,
                     "dailyBudgetUsd": settings.daily_budget_usd,
                     "running": self.running.lock().unwrap().len(),
@@ -2046,6 +2049,24 @@ fn check_parent(board: &Board, id: &str, parent: &str) -> std::result::Result<()
         return Err(bad("that card is already below this one"));
     }
     Ok(())
+}
+
+/// A line in the project's latest chat when the plan's usage limit stops the
+/// work, so it is there to read later too.
+fn note_limit_in_chat(p: &Project, until: u64) {
+    let sessions = Sessions::open(&p.path);
+    let Some(latest) = sessions.list().ok().and_then(|l| l.into_iter().next()) else {
+        return;
+    };
+    let _ = sessions.post(
+        &latest.id,
+        &ChatEntry::new(
+            "harn",
+            "status",
+            "Claude usage limit reached. The cards wait in Ready and start again after the reset.",
+        )
+        .with_meta(json!({ "resumeAt": until })),
+    );
 }
 
 /// `old` and `new` as one note, a blank line apart.

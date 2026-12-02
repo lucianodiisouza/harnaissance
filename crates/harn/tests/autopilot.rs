@@ -18,7 +18,7 @@ use tiny_http::Method;
 const AGENT: &str = r#"#!/bin/sh
 D=$(dirname "$0")
 emit() { printf '{"type":"result","is_error":%s,"result":"%s","session_id":"s1","num_turns":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5}}\n' "$1" "$2"; }
-if [ -f "$D/limit" ]; then r=$(cat "$D/limit"); rm "$D/limit"; emit true "Claude AI usage limit reached|$r"; exit 0; fi
+if [ -f "$D/limit" ]; then r=$(cat "$D/limit"); rm "$D/limit"; printf '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":%s,"rateLimitType":"five_hour"}}\n' "$r"; emit true "Claude AI usage limit reached|$r"; exit 0; fi
 case "$*" in
   *"Plan this request"*)
     emit false 'PLAN: {\"title\": \"Make done.txt say fixed\", \"body\": \"Write done.txt.\", \"subtasks\": [{\"title\": \"Check done.txt again\"}]}' ;;
@@ -240,6 +240,8 @@ fn usage_limit_pauses_the_worker_and_requeues_the_card() {
     let e = setup("");
     let reset = 4_102_444_800u64; // 2100-01-01, seconds
     std::fs::write(e.root.join("limit"), reset.to_string()).unwrap();
+    let sessions = harn::assistant::Sessions::open(&e.repo);
+    let chat = sessions.create("p", "what is running?").unwrap();
     let id = new_card(&e.app, "ready");
     let url = format!("/api/tasks/{id}");
     assert_eq!(e.app.tick().unwrap(), 1);
@@ -251,6 +253,22 @@ fn usage_limit_pauses_the_worker_and_requeues_the_card() {
     let s = call(&e.app, Method::Get, "/api/status", json!(null));
     assert_eq!(s["hold"]["kind"], "usage_limit", "{s}");
     assert_eq!(s["hold"]["until"], reset * 1000 + 60_000);
+    // The CLI's own event says so too, with the window and the reset.
+    assert_eq!(s["limit"]["status"], "rejected", "{s}");
+    assert_eq!(s["limit"]["kind"], "five_hour");
+    assert_eq!(s["limit"]["resetsAt"], reset * 1000);
+    // And the project's chat has a line about it.
+    let said: Vec<String> = sessions
+        .entries(&chat.id)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.text)
+        .collect();
+    assert!(
+        said.iter()
+            .any(|t| t.starts_with("Claude usage limit reached")),
+        "{said:?}"
+    );
     assert_eq!(e.app.tick().unwrap(), 0, "paused");
 
     call(&e.app, Method::Post, "/api/status/resume", json!(null));
