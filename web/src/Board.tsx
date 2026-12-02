@@ -188,6 +188,10 @@ export function Board({
           project={all ? (names[t.project] ?? t.project) : null}
           epic={group === "on" || t.kind === "epic" ? null : epicOf(t, byId)}
           epicProgress={t.kind === "epic" ? progress(data, t.id) : null}
+          waitingOn={t.dependsOn
+            .map((id) => byId.get(id))
+            .filter((d): d is Task => !!d && d.column !== "done")
+            .map((d) => d.title)}
           draggable={canReorder && DRAGGABLE.includes(t.column) && t.kind !== "epic"}
           dragging={dragging?.id === t.id}
           onDragStart={() => setDragging(t)}
@@ -421,6 +425,7 @@ function Card({
   project,
   epic,
   epicProgress,
+  waitingOn,
   draggable,
   dragging,
   onDragStart,
@@ -433,6 +438,7 @@ function Card({
   project: string | null;
   epic: Task | null;
   epicProgress: { done: number; total: number } | null;
+  waitingOn: string[];
   draggable: boolean;
   dragging: boolean;
   onDragStart: () => void;
@@ -485,6 +491,9 @@ function Card({
           <Pulse />
           planner is writing the spec
         </div>
+      )}
+      {waitingOn.length > 0 && (
+        <div className="status-line waiting">waiting on {waitingOn.join(", ")}</div>
       )}
       {t.feedback && t.column === "ready" && <div className="status-line feedback">change request: {t.feedback}</div>}
       {t.column === "review" && t.review && (

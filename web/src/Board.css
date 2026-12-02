@@ -41,6 +41,7 @@
 .status-line.feedback { background: var(--warn-bg); color: var(--warn); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .status-line.approved { background: var(--ok-bg); color: var(--ok); }
 .status-line.changes { background: var(--warn-bg); color: var(--warn); }
+.status-line.waiting { background: var(--accent-bg); color: var(--accent-soft); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 
 .col-switch { display: none; }
 
