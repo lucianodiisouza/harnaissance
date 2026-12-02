@@ -56,6 +56,50 @@ pub fn configured(home: &Path, settings: &GithubAuthSettings) -> bool {
         && client_secret(home).is_some()
 }
 
+/// The GitHub calls `serve.rs`'s callback route needs, once it already has
+/// an authorization code: trait so tests can fake GitHub's answers without
+/// a reachable network, which `Http` (the only real implementation) needs.
+pub trait Client: Send + Sync {
+    fn exchange_code(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+        code: &str,
+        redirect_uri: &str,
+    ) -> Result<String>;
+    fn fetch_username(&self, token: &str) -> Result<String>;
+    fn fetch_org_logins(&self, token: &str) -> Result<Vec<String>>;
+    fn is_team_member(&self, token: &str, org: &str, team: &str, username: &str) -> Result<bool>;
+}
+
+/// The real GitHub, reached over HTTP (or `HARN_GITHUB_*_BASE`, for tests
+/// that can open a local listening socket).
+pub struct Http;
+
+impl Client for Http {
+    fn exchange_code(
+        &self,
+        client_id: &str,
+        client_secret: &str,
+        code: &str,
+        redirect_uri: &str,
+    ) -> Result<String> {
+        exchange_code(client_id, client_secret, code, redirect_uri)
+    }
+
+    fn fetch_username(&self, token: &str) -> Result<String> {
+        fetch_username(token)
+    }
+
+    fn fetch_org_logins(&self, token: &str) -> Result<Vec<String>> {
+        fetch_org_logins(token)
+    }
+
+    fn is_team_member(&self, token: &str, org: &str, team: &str, username: &str) -> Result<bool> {
+        is_team_member(token, org, team, username)
+    }
+}
+
 /// Where to send the browser to start the GitHub OAuth flow.
 pub fn authorize_url(client_id: &str, state: &str, redirect_uri: &str) -> String {
     format!(
@@ -194,7 +238,7 @@ pub fn allowed(
     team.is_empty() || team_member
 }
 
-fn urlencode(s: &str) -> String {
+pub fn urlencode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         match b {

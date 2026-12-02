@@ -93,6 +93,9 @@ pub struct App {
     /// (epoch ms): CSRF protection for the login redirect, consumed once by
     /// the callback.
     oauth_states: Mutex<HashMap<String, u64>>,
+    /// What the callback route asks GitHub through: the real thing, unless
+    /// a test swaps in a fake with [`App::set_github_client`].
+    github_client: Mutex<Arc<dyn github::Client>>,
 }
 
 /// What `oidc_login` remembers until the provider redirects back.
@@ -302,6 +305,7 @@ impl App {
             cf_jwks: Mutex::new(None),
             oidc_pending: Mutex::new(HashMap::new()),
             oauth_states: Mutex::new(HashMap::new()),
+            github_client: Mutex::new(Arc::new(github::Http)),
         });
         let _ = app.this.set(Arc::downgrade(&app));
         app
@@ -2441,6 +2445,12 @@ impl App {
     /// (GitHub login is an extra way into the same sessions, not a
     /// replacement for the gate that checks them) and `[auth.github]` fully
     /// set up.
+    /// Swaps in a fake for the GitHub calls the callback route makes, so
+    /// tests can exercise it without a reachable network.
+    pub fn set_github_client(&self, client: impl github::Client + 'static) {
+        *self.github_client.lock().unwrap() = Arc::new(client);
+    }
+
     fn github_login(&self, settings: &Settings) -> Reply {
         if settings.auth.mode != AuthMode::Password
             || !github::configured(self.reg.home(), &settings.auth.github)
@@ -2485,18 +2495,25 @@ impl App {
         let client_id = github::client_id(self.reg.home()).ok_or_else(not_found)?;
         let client_secret = github::client_secret(self.reg.home()).ok_or_else(not_found)?;
         let redirect_uri = github_redirect_uri(cfg);
-        let token = github::exchange_code(&client_id, &client_secret, &code, &redirect_uri)
+        let client = self.github_client.lock().unwrap().clone();
+        let token = client
+            .exchange_code(&client_id, &client_secret, &code, &redirect_uri)
             .map_err(|e| Fail(502, format!("{e:#}")))?;
-        let username = github::fetch_username(&token).map_err(|e| Fail(502, format!("{e:#}")))?;
+        let username = client
+            .fetch_username(&token)
+            .map_err(|e| Fail(502, format!("{e:#}")))?;
         let org = cfg.allowed_org.trim();
         let orgs = if org.is_empty() {
             Vec::new()
         } else {
-            github::fetch_org_logins(&token).map_err(|e| Fail(502, format!("{e:#}")))?
+            client
+                .fetch_org_logins(&token)
+                .map_err(|e| Fail(502, format!("{e:#}")))?
         };
         let team = cfg.allowed_team.trim();
         let team_member = if !org.is_empty() && !team.is_empty() {
-            github::is_team_member(&token, org, team, &username)
+            client
+                .is_team_member(&token, org, team, &username)
                 .map_err(|e| Fail(502, format!("{e:#}")))?
         } else {
             false
@@ -3898,6 +3915,27 @@ fn respond(app: &App, bound: &SocketAddr, web: Option<&Path>, mut req: Request) 
             peer: req.remote_addr().map(|a| a.ip()),
         };
         let (code, value, extra) = app.handle_authed(req.method(), &url, &body, auth);
+        // GitHub lands the browser here with a real top-level navigation
+        // (the end of a redirect chain it started, not a fetch from the
+        // app), so the reply must be a redirect back into the app, not a
+        // JSON body: a 302 to "/" carrying the session cookie on success,
+        // or to "/" with an error message to show on failure.
+        if url.starts_with("/api/auth/github/callback") {
+            let location = if code == 200 {
+                "/".to_string()
+            } else {
+                let msg = value["error"].as_str().unwrap_or("sign-in failed");
+                format!("/?githubError={}", github::urlencode(msg))
+            };
+            let mut res = Response::empty(302)
+                .with_header(header("Location", &location))
+                .with_header(header("Cache-Control", "no-store"));
+            for (k, v) in &extra {
+                res = res.with_header(header(k, v));
+            }
+            let _ = req.respond(res);
+            return;
+        }
         let mut res = Response::from_string(value.to_string())
             .with_status_code(code)
             .with_header(header("Content-Type", "application/json"))
