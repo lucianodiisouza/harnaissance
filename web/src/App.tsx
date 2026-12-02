@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { usePoll, type Project, type ServerStatus } from "./api";
 import { Board } from "./Board";
 import { Run } from "./Run";
@@ -37,6 +37,30 @@ export function App() {
     const t = setTimeout(() => setNotice(null), 6000);
     return () => clearTimeout(t);
   }, [notice]);
+  const lastReview = useRef<Record<string, number>>({});
+  useEffect(() => {
+    if (!projects.data) return;
+    for (const p of projects.data) {
+      const prev = lastReview.current[p.id];
+      if (
+        prev !== undefined &&
+        p.counts.review > prev &&
+        typeof Notification !== "undefined" &&
+        Notification.permission === "granted" &&
+        (document.hidden || !document.hasFocus())
+      ) {
+        const n = new Notification(`${p.name}: card in Review`, {
+          body: "A card is ready for review.",
+          tag: `harn-review-${p.id}`,
+        });
+        n.onclick = () => {
+          window.focus();
+          go(`#/p/${encodeURIComponent(p.id)}`);
+        };
+      }
+    }
+    lastReview.current = Object.fromEntries(projects.data.map((p) => [p.id, p.counts.review]));
+  }, [projects.data]);
   const list = projects.data ?? [];
   const current = list.find((p) => p.id === route.project);
   const base = `#/p/${encodeURIComponent(route.project)}`;

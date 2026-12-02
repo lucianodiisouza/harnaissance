@@ -4,7 +4,9 @@
   "version": "0.0.1",
   "type": "module",
   "scripts": {
+    "predev": "node scripts/make-icons.cjs",
     "dev": "vite",
+    "prebuild": "node scripts/make-icons.cjs",
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b"
   },
@@ -16,7 +18,8 @@
     "@vitejs/plugin-react": "^4.7.0",
     "tailwindcss": "^4.3.5",
     "typescript": "5.8",
-    "vite": "^6.4.6"
+    "vite": "^6.4.6",
+    "vite-plugin-pwa": "^0.21.2"
   },
   "dependencies": {
     "class-variance-authority": "^0.7.1",

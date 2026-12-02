@@ -2076,6 +2076,7 @@ fn content_type(path: &Path) -> &'static str {
         Some("png") => "image/png",
         Some("json") => "application/json",
         Some("woff2") => "font/woff2",
+        Some("webmanifest") => "application/manifest+json",
         _ => "application/octet-stream",
     }
 }
@@ -2356,6 +2357,14 @@ mod tests {
             Some("my-app")
         );
         assert_eq!(query_param("", "project"), None);
+    }
+
+    #[test]
+    fn webmanifest_files_get_the_manifest_mime_type() {
+        assert_eq!(
+            content_type(Path::new("manifest.webmanifest")),
+            "application/manifest+json"
+        );
     }
 
     #[test]

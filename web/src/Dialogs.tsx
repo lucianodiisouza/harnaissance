@@ -328,6 +328,8 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
           <ServerControls />
           <FormSep />
           <ThemeChoice />
+          <FormSep />
+          <NotificationChoice />
           {error && <FieldError>{error}</FieldError>}
           <Actions>
             <Button variant="ghost" onClick={onClose}>
@@ -547,5 +549,34 @@ function ThemeChoice() {
         { value: "light", label: "Light", hint: "Saved in this browser." },
       ]}
     />
+  );
+}
+
+/** Lets a card reaching Review raise a browser notification while this tab or the installed app is open. */
+function NotificationChoice() {
+  const supported = typeof Notification !== "undefined";
+  const [permission, setPermission] = useState(supported ? Notification.permission : "denied");
+  return (
+    <div className="field">
+      <span className="field-label">Notifications</span>
+      <p className="muted small">
+        Notify when a card reaches Review, while this tab or the installed app is open in the background.
+      </p>
+      <Actions start>
+        <Button
+          size="sm"
+          disabled={!supported || permission !== "default"}
+          onClick={async () => setPermission(await Notification.requestPermission())}
+        >
+          {!supported
+            ? "Not supported"
+            : permission === "granted"
+              ? "Allowed"
+              : permission === "denied"
+                ? "Blocked"
+                : "Allow notifications"}
+        </Button>
+      </Actions>
+    </div>
   );
 }
