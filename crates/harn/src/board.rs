@@ -139,6 +139,14 @@ pub struct Task {
     /// The GitHub PR harn opened for this card, once it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_url: Option<String>,
+    /// Automatic land attempts (rebase requeues and retries) since this
+    /// card's last passing run; reset when a fresh run reaches Review.
+    #[serde(default)]
+    pub land_attempts: u32,
+    /// Epoch ms when autopilot may retry landing this card again, for a
+    /// transient failure waiting out a backoff. `None` when not waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub land_retry_at: Option<u64>,
 }
 
 impl Task {
@@ -173,6 +181,8 @@ impl Task {
             kind: Kind::Task,
             depends_on: Vec::new(),
             pr_url: None,
+            land_attempts: 0,
+            land_retry_at: None,
         }
     }
 

@@ -8,6 +8,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use harn::board::{Board, Column, Task};
 use harn::serve::App;
 use serde_json::{json, Value};
 use tiny_http::Method;
@@ -489,4 +490,56 @@ fn a_standing_goal_fires_on_schedule_and_refills_the_backlog() {
     wait_scheduled_runs(&e.app, &sid, 2);
     let tasks = call(&e.app, Method::Get, "/api/tasks?project=p", json!(null));
     assert_eq!(tasks.as_array().unwrap().len(), 2, "{tasks}");
+}
+
+/// A card approved for autopilot merge whose branch now conflicts with the
+/// base: instead of rotting in Review, it is sent back to Ready with
+/// feedback asking the agent to rebase, and the attempt is counted.
+#[test]
+fn a_merge_conflict_requeues_the_card_for_a_rebase() {
+    let e = setup("[review]\nenabled = true\n[autopilot]\nland = \"merge\"");
+    std::fs::write(e.repo.join("done.txt"), "orig\n").unwrap();
+    git(&e.repo, "git add -A && git commit -qm orig");
+
+    git(&e.repo, "git checkout -qb harn/conflict");
+    std::fs::write(e.repo.join("done.txt"), "branch\n").unwrap();
+    git(&e.repo, "git add -A && git commit -qm branch");
+    git(&e.repo, "git checkout -q main");
+    std::fs::write(e.repo.join("done.txt"), "main\n").unwrap();
+    git(&e.repo, "git add -A && git commit -qm main-change");
+
+    let board = Board::open(&e.repo);
+    let mut t = Task::new("p", "conflicting card", "", Column::Review, 1.0);
+    t.branch = Some("harn/conflict".into());
+    // In the past: due for an automatic retry on the very first tick.
+    t.land_retry_at = Some(1);
+    board.save(&mut t).unwrap();
+    let url = format!("/api/tasks/{}", t.id);
+
+    // Requeued for a rebase, then (since nothing but harn drives it) picked
+    // up again right away: a fresh run, this time against the real conflict,
+    // so it lands after all.
+    let out = drive(&e.app, &url, |v| v["column"] == "done");
+    assert_ne!(
+        out["branch"], "harn/conflict",
+        "the old, still-conflicting branch was abandoned"
+    );
+
+    let chat = call(&e.app, Method::Get, &format!("{url}/chat"), json!(null));
+    let texts: Vec<&str> = chat
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["text"].as_str().unwrap())
+        .collect();
+    assert!(
+        texts.iter().any(|t| t.contains("Conflicts with main")
+            && t.contains("sent back to rebase (attempt 1/5)")),
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.starts_with("Autopilot merged it")),
+        "{texts:?}"
+    );
+    assert_eq!(git(&e.repo, "cat done.txt"), "fixed");
 }
