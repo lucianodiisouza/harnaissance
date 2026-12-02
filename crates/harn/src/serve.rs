@@ -61,6 +61,8 @@ pub struct App {
     this: std::sync::OnceLock<std::sync::Weak<App>>,
     /// The last push of each project, by project id.
     pushes: Mutex<HashMap<String, PushRun>>,
+    /// Holds the machine awake while `running` is non-empty.
+    power: Mutex<crate::power::Hold>,
 }
 
 /// A project's push to its remote: running now, or how the last one ended.
@@ -131,6 +133,7 @@ impl App {
             }),
             this: std::sync::OnceLock::new(),
             pushes: Mutex::new(HashMap::new()),
+            power: Mutex::new(crate::power::Hold::default()),
         });
         let _ = app.this.set(Arc::downgrade(&app));
         app
@@ -340,6 +343,13 @@ impl App {
             std::thread::spawn(move || app.plan_task(&p, &t));
         }
         Ok(n)
+    }
+
+    /// Holds the machine awake while any card is running, releases it when
+    /// none are. Call after each `tick()`.
+    pub fn power_tick(&self) {
+        let running = self.running.lock().unwrap().len();
+        self.power.lock().unwrap().update(running);
     }
 
     /// A restart waits for every agent, planner and chat reply to finish, so
@@ -2239,6 +2249,7 @@ pub fn serve(addr: &str, home: PathBuf, web: Option<PathBuf>) -> Result<()> {
             if let Err(e) = app.tick() {
                 eprintln!("harn serve: worker: {e:#}");
             }
+            app.power_tick();
             std::thread::sleep(Duration::from_secs(1));
         });
     }
