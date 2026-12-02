@@ -808,8 +808,12 @@ impl App {
                     })
                     .filter(|c| {
                         !c.is_epic()
-                            && board::depends_on_cycle(&all_cards, &t.id, &[c.id.clone()])
-                                .is_none()
+                            && board::depends_on_cycle(
+                                &all_cards,
+                                &t.id,
+                                std::slice::from_ref(&c.id),
+                            )
+                            .is_none()
                     })
                     .map(|c| c.id.clone())
                     .fold(Vec::new(), |mut ids, id| {
