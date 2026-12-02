@@ -214,6 +214,7 @@ description = "Frontend: React, the design tokens"
 prompt = "Use the tokens in web/src/styles.css; no new colors."
 skills = ["docs/web.md"]          # files added to its context
 checks = ["cd web && npx tsc --noEmit"]
+paths = ["web/**"]                # auto-picked when a card names a file under here
 model = "sonnet"
 
 [review]

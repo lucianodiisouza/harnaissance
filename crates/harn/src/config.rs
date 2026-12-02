@@ -86,6 +86,10 @@ pub struct Profile {
     /// Extra environment variables for this profile's `claude` call;
     /// merged onto `[agent.env]`, overriding same-named keys.
     pub env: Option<BTreeMap<String, String>>,
+    /// Glob-like patterns (`*` within a segment, `**` for any number of
+    /// segments, e.g. `web/**`) matched against a card's mentioned files to
+    /// auto-pick this profile. Empty means never matched by file.
+    pub paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -968,6 +972,7 @@ mod tests {
         assert!(c.for_agent("nope").is_err());
         let names: Vec<String> = c.profile_names().into_iter().map(|p| p.0).collect();
         assert_eq!(names, vec!["web", "planner", "reviewer"]);
+        assert_eq!(c.agents["web"].paths, Vec::<String>::new());
     }
 
     #[test]

@@ -1808,6 +1808,11 @@ impl App {
         let board = Board::open(&p.path);
         let mut t = Task::new(&p.id, &b.title, &b.body, column, board.next_order(column)?);
         t.agent = b.agent.filter(|a| !a.is_empty());
+        if t.agent.is_none() {
+            if let Ok(cfg) = Config::load(&p.path) {
+                t.agent = crate::router::pick(&cfg, &p.path, &t.prompt());
+            }
+        }
         t.kind = b.kind;
         t.source = b.source;
         t.priority = check_priority(b.priority)?.unwrap_or(t.priority);
@@ -1838,6 +1843,8 @@ impl App {
             depends_on: Option<Vec<String>>,
         }
         let b: B = parse(body)?;
+        let text_changed = b.title.is_some() || b.body.is_some();
+        let agent_given = b.agent.is_some();
         let _g = self.lock.lock().unwrap();
         let (p, board, mut t) = self.task(id)?;
         if let Some(pr) = check_priority(b.priority)? {
@@ -1891,6 +1898,11 @@ impl App {
         }
         if let Some(a) = b.agent {
             t.agent = Some(a).filter(|a| !a.is_empty());
+        }
+        if text_changed && !agent_given && t.agent.is_none() {
+            if let Ok(cfg) = Config::load(&p.path) {
+                t.agent = crate::router::pick(&cfg, &p.path, &t.prompt());
+            }
         }
         if let Some(col) = b.column.filter(|c| *c != t.column) {
             if !col.is_manual() {
