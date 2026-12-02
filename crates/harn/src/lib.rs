@@ -28,3 +28,4 @@ pub mod serve;
 pub mod service;
 pub mod slug;
 pub mod update;
+pub mod versions;
