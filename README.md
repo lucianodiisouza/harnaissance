@@ -68,6 +68,8 @@ Rules you allow from a card's blocked-command list go to `.harn/allow.toml` (sam
 
 With `sandbox = true` the agent's shell runs in Claude Code's sandbox, passed with `--settings`: writes only in the card's worktree and the cargo and npm caches, network only to crates.io, registry.npmjs.org, github.com and api.anthropic.com. Sandboxed commands run without an `allowed_tools` rule, so chained commands (`cd web && npx tsc | tail`) work too. The built-in reviewer and planner never use it, since they only read. When the sandbox cannot start (macOS needs `sandbox-exec`, Linux `bwrap` and `socat`), the card says so and the agent runs with `allowed_tools` alone.
 
+`permission_mode = "auto"` lets Claude Code's classifier decide each action instead of a list of rules; it works headless with `claude -p`. A refused call shows on the card with the classifier's reason, and allowing its rule lets it through next time. Models without the classifier (haiku) start in `default` instead, and the card says so.
+
 When `harn` itself runs inside a Claude Code session (`CLAUDECODE` is set), it removes `CLAUDECODE` and every `CLAUDE_*` variable from the agent's environment, so `claude` starts the way it does in your terminal instead of inheriting the parent session's ids, messaging socket or bare mode. `ANTHROPIC_*` is left alone. List any `CLAUDE_*` you need to keep in `keep_env`.
 
 ## Run log

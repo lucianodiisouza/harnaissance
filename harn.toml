@@ -13,9 +13,10 @@ max_cost_usd = 6
 [agent]
 command = "claude"
 model = "sonnet"
-permission_mode = "acceptEdits"
-# Shell commands run in Claude Code's sandbox (writes in the worktree and the
-# package caches, network to the registries) and need no allowed_tools rule.
+# The auto mode classifier decides each action; the sandbox bounds where the
+# shell writes and what it reaches. allowed_tools stays as a backstop (and is
+# all that applies on a model without the classifier, such as haiku).
+permission_mode = "auto"
 sandbox = true
 allowed_tools = ["Bash(cargo *)", "Bash(git status *)", "Bash(git diff *)", "Bash(ls *)", "Bash(which *)", "Bash(cd *)", "Bash(export *)", "Bash(printenv *)", "Bash(echo *)", "Bash(find *)", "Read", "Bash(npx tsc *)", "Bash(sed *)", "Bash(python3 *)", "Bash(node *)", "Bash(npm *)", "Bash(cargo run *)", "Bash(mkdir *)", "Bash(git rm *)", "Bash(npx *)"]
 
