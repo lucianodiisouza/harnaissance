@@ -116,11 +116,17 @@ fn merge_in_scratch(
     )?;
     let merged = (|| -> Result<String> {
         let msg = format!("harn: merge {branch}");
-        if let Err(e) = git(&wt, &["merge", "--no-ff", "--quiet", "-m", &msg, branch]) {
+        if git(&wt, &["merge", "--no-ff", "--quiet", "-m", &msg, branch]).is_err() {
+            let files = git(&wt, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
             let _ = git(&wt, &["merge", "--abort"]);
-            return Err(e.context(format!(
-                "{branch} conflicts with {base}; send it back to the agent or merge by hand"
-            )));
+            let files: Vec<&str> = files.lines().collect();
+            if files.is_empty() {
+                bail!("could not merge {branch} into {base}");
+            }
+            bail!(
+                "{branch} conflicts with {base} in {}; send it back to the agent or merge by hand",
+                files.join(", ")
+            );
         }
         let results = checks::run_all(&wt, checks_)?;
         if !results.iter().all(|r| r.ok) {
@@ -291,7 +297,10 @@ mod tests {
         commit_all(r, "base").unwrap();
         let before = git(r, &["rev-parse", "main"]).unwrap();
         let e = land(r, "harn/a", &[]).unwrap_err();
-        assert!(format!("{e:#}").contains("conflicts"), "{e:#}");
+        assert!(
+            format!("{e:#}").contains("conflicts with main in README.md"),
+            "{e:#}"
+        );
         assert_eq!(git(r, &["rev-parse", "main"]).unwrap(), before);
         assert_eq!(git(r, &["status", "--porcelain"]).unwrap(), "");
     }
