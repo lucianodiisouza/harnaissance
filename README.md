@@ -142,6 +142,8 @@ Or build the web app once and let harn serve it: `cd web && npm run build`, then
 
 Projects live in `~/.harn/projects.json` (`HARN_HOME` overrides). Each project's cards are JSON files in its own `.harn/board/` (with one `.chat.jsonl` per card), never committed.
 
+**Pause, update and restart** (Settings → Server, and Pause on the board): Pause stops the worker from starting new cards while running ones finish, and stays paused across restarts. When harn runs from its own source checkout (`target/debug/harn` or `target/release/harn`), Update and restart pulls (fast-forward only), builds harn with the same profile, rebuilds the web app when `--web` is that checkout's `web/dist` (running `npm ci` when its packages changed), then restarts in place with the same arguments once no agent, planner or chat reply is working. New cards wait meanwhile. If a step fails, the server keeps running and Settings shows the error. Restart does only the last step.
+
 ## Autopilot and limits
 
 By default every card stops at a person twice: someone queues it, and someone merges it. A project can hand both to harn:

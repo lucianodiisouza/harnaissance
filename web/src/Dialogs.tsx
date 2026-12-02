@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import { PickRepo } from "./PickRepo";
-import { api, useAgents, type Column, type Priority, type Project, type Settings, type Task } from "./api";
+import { api, useAgents, usePoll, type Column, type Priority, type Project, type ServerInfo, type Settings, type Task } from "./api";
 import { cardRef, PRIORITIES } from "./cards";
-import { Actions, Button, Choice, CodeBlock, Field, FieldError, Form, FormSep, Hint, Input, List, Modal, MoneyInput, Picker, Textarea } from "./ui";
+import { Actions, Button, Choice, CodeBlock, ErrorBlock, Field, FieldError, Form, FormSep, Hint, Input, List, Modal, MoneyInput, Picker, Textarea } from "./ui";
 import "./Dialogs.css";
 
 function useSubmit() {
@@ -299,6 +299,8 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
             finish. Each card can also have its own cap: <code>max_cost_usd</code> in harn.toml.
           </p>
           <FormSep />
+          <ServerControls />
+          <FormSep />
           <ThemeChoice />
           {error && <FieldError>{error}</FieldError>}
           <Actions>
@@ -312,6 +314,77 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
         </Form>
       )}
     </Modal>
+  );
+}
+
+/**
+ * This server: pause the worker, check for and apply updates, restart.
+ * An update pulls and builds the checkout harn runs from, then restarts once no agent is working.
+ */
+function ServerControls() {
+  const { data: info, error: down, reload } = usePoll<ServerInfo>("/api/server", 2000);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [restarting, setRestarting] = useState(false);
+  const step = info?.update.step;
+  // Seen going down for a restart: reload the page once it answers again, for the new web app.
+  useEffect(() => {
+    if (step === "waiting" || step === "restarting") setRestarting(true);
+    else if (restarting && !down && step === "idle") window.location.reload();
+  }, [step, down, restarting]);
+  const act = (url: string) => async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api("POST", url);
+      reload();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (!info) return null;
+  const working = step !== "idle" && step !== "failed";
+  const status = restarting && down ? "Restarting…" : info.update.message;
+  return (
+    <div className="field server">
+      <span className="field-label">Server</span>
+      <p className="small">
+        {info.source ? (
+          <>
+            <code>{info.version}</code>
+            {info.dirty && <span className="muted"> · local edits</span>}
+            <span className="muted"> · {info.source}</span>
+          </>
+        ) : (
+          <span className="muted">Not running from a source checkout, so it cannot update itself.</span>
+        )}
+      </p>
+      <Actions start>
+        <Button size="sm" disabled={busy} onClick={act(info.paused ? "/api/worker/run" : "/api/worker/pause")}>
+          {info.paused ? "Run worker" : "Pause worker"}
+        </Button>
+        {info.source && (
+          <>
+            <Button size="sm" disabled={busy || working} onClick={act("/api/server/check")}>
+              Check for updates
+            </Button>
+            <Hint text="Pulls, builds harn and the web app, then restarts once no agent is working.">
+            <Button size="sm" disabled={busy || working} onClick={act("/api/server/update")}>
+              Update and restart
+            </Button>
+            </Hint>
+            <Button size="sm" variant="ghost" disabled={busy || working} onClick={act("/api/server/restart")}>
+              Restart
+            </Button>
+          </>
+        )}
+      </Actions>
+      {status && <p className="muted small">{status}</p>}
+      {step === "failed" && info.update.log.length > 0 && <ErrorBlock boxed>{info.update.log.join("\n")}</ErrorBlock>}
+      {error && <FieldError>{error}</FieldError>}
+    </div>
   );
 }
 

@@ -565,6 +565,45 @@ function WorkerStatus({ project }: { project: string }) {
         </Pill>
         </Hint>
       )}
+      {st?.hold?.kind === "paused" && (
+        <Hint text={st.hold.reason}>
+        <Pill tone="warn" outline compact className="hold-chip">
+          Worker paused
+          <Button
+            className="hold-act"
+            onClick={async () => {
+              await api("POST", "/api/worker/run");
+              reload();
+            }}
+          >
+            Run
+          </Button>
+        </Pill>
+        </Hint>
+      )}
+      {st?.hold?.kind === "restarting" && (
+        <Hint text={st.hold.reason}>
+        <Pill tone="info" outline compact className="hold-chip">
+          <Pulse />
+          Restarting after the running agents finish
+        </Pill>
+        </Hint>
+      )}
+      {st && st.hold?.kind !== "paused" && st.hold?.kind !== "restarting" && (
+        <Hint text="Stop taking new cards. Running cards finish.">
+        <Button
+          variant="ghost"
+          size="sm"
+          className="pause-btn"
+          onClick={async () => {
+            await api("POST", "/api/worker/pause");
+            reload();
+          }}
+        >
+          Pause
+        </Button>
+        </Hint>
+      )}
       {st?.hold?.kind === "budget" && (
         <Hint text="Change it in Settings">
         <Pill tone="warn" outline compact className="hold-chip">

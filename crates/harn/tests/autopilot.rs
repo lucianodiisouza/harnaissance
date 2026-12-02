@@ -217,6 +217,25 @@ fn without_autopilot_plan_the_backlog_waits() {
 }
 
 #[test]
+fn pausing_the_worker_holds_new_cards_until_run() {
+    let e = setup("");
+    new_card(&e.app, "ready");
+    let s = call(&e.app, Method::Post, "/api/worker/pause", json!(null));
+    assert_eq!(s["paused"], true);
+    assert_eq!(e.app.tick().unwrap(), 0, "paused");
+    let st = call(&e.app, Method::Get, "/api/status", json!(null));
+    assert_eq!(st["hold"]["kind"], "paused");
+
+    // Kept across a restart: a new App on the same home is still paused.
+    let again = App::new(e.root.join("home"));
+    assert_eq!(again.tick().unwrap(), 0);
+
+    call(&e.app, Method::Post, "/api/worker/run", json!(null));
+    assert_eq!(e.app.tick().unwrap(), 1);
+    idle(&e.app);
+}
+
+#[test]
 fn usage_limit_pauses_the_worker_and_requeues_the_card() {
     let e = setup("");
     let reset = 4_102_444_800u64; // 2100-01-01, seconds

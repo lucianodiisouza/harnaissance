@@ -139,6 +139,23 @@ impl Registry {
         write_json(&self.home.join("settings.json"), s)
     }
 
+    /// Paused from the board: the worker starts nothing new. Kept across
+    /// restarts.
+    pub fn paused(&self) -> bool {
+        self.home.join("paused").exists()
+    }
+
+    pub fn set_paused(&self, paused: bool) -> Result<()> {
+        let path = self.home.join("paused");
+        if paused {
+            std::fs::create_dir_all(&self.home)?;
+            std::fs::write(&path, "")?;
+        } else if path.exists() {
+            std::fs::remove_file(&path)?;
+        }
+        Ok(())
+    }
+
     /// Records what an agent call cost.
     pub fn spend(&self, project: &str, what: &str, usd: f64) -> Result<()> {
         use std::io::Write;
