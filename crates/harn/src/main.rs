@@ -121,7 +121,13 @@ fn main() -> Result<()> {
             }
             apply_review_override(&mut config, review);
             let suite_path = suite.unwrap_or_else(|| eval::DEFAULT_SUITE.to_string());
-            let cases = eval::load(std::path::Path::new(&suite_path))?;
+            let suite_path_buf = std::path::Path::new(&suite_path);
+            let resolved = if suite_path_buf.is_absolute() {
+                suite_path_buf.to_path_buf()
+            } else {
+                root.join(suite_path_buf)
+            };
+            let cases = eval::load(&resolved)?;
             let selected = eval::filter(&cases, &case)?;
             let summary = eval::run_suite(&cwd, &selected, &config, keep)?;
             print!("{}", eval::render(&summary));
