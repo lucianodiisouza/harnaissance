@@ -19,6 +19,7 @@ use crate::board::{self, Board, ChatEntry, Column, Kind, Source, Task};
 use crate::config::{self, Config};
 use crate::errlog;
 use crate::git;
+use crate::github;
 use crate::inbox;
 use crate::land;
 use crate::planner;
@@ -88,6 +89,10 @@ pub struct App {
     cf_jwks: Mutex<Option<CfJwks>>,
     /// OIDC logins sent to the provider and not yet back, by `state`.
     oidc_pending: Mutex<HashMap<String, OidcPending>>,
+    /// Outstanding GitHub OAuth `state` values, by value, to their expiry
+    /// (epoch ms): CSRF protection for the login redirect, consumed once by
+    /// the callback.
+    oauth_states: Mutex<HashMap<String, u64>>,
 }
 
 /// What `oidc_login` remembers until the provider redirects back.
@@ -296,6 +301,7 @@ impl App {
             pending_logins: Mutex::new(HashMap::new()),
             cf_jwks: Mutex::new(None),
             oidc_pending: Mutex::new(HashMap::new()),
+            oauth_states: Mutex::new(HashMap::new()),
         });
         let _ = app.this.set(Arc::downgrade(&app));
         app
@@ -744,6 +750,9 @@ impl App {
             Some(false) => "off",
             None => "auto",
         };
+        let settings = self.reg.settings()?;
+        let github_enabled = settings.auth.mode == AuthMode::Password
+            && github::configured(self.reg.home(), &settings.auth.github);
         Ok(json!({
             "source": src.as_ref().map(|s| s.repo.display().to_string()),
             "version": version,
@@ -753,6 +762,7 @@ impl App {
             "update": *self.update.lock().unwrap(),
             "finishOverride": finish_override,
             "insecureNoAuth": *self.insecure.get().unwrap_or(&false),
+            "githubLoginEnabled": github_enabled,
         }))
     }
 
@@ -1654,6 +1664,8 @@ impl App {
                 | ["api", "auth", "login", "totp"]
                 | ["api", "auth", "oidc", "login"]
                 | ["api", "auth", "oidc", "callback"]
+                | ["api", "auth", "github", "login"]
+                | ["api", "auth", "github", "callback"]
         ) || (matches!(
             seg.as_slice(),
             ["api", "auth", "totp", "enroll"] | ["api", "auth", "totp", "confirm"]
@@ -1698,6 +1710,10 @@ impl App {
             (Post, ["api", "auth", "logout"]) => self.auth_logout(auth, extra),
             (Post, ["api", "auth", "totp", "enroll"]) => self.totp_enroll(body),
             (Post, ["api", "auth", "totp", "confirm"]) => self.totp_confirm(body, &settings, extra),
+            (Get, ["api", "auth", "github", "login"]) => self.github_login(&settings),
+            (Get, ["api", "auth", "github", "callback"]) => {
+                self.github_callback(query, &settings, extra)
+            }
             (Get, ["api", "auth", "tokens"]) => self.list_tokens(),
             (Post, ["api", "auth", "tokens"]) => self.create_token(body),
             (Delete, ["api", "auth", "tokens", id]) => self.revoke_token(id),
@@ -2418,6 +2434,93 @@ impl App {
             "harn_session=; HttpOnly; Secure; SameSite=Strict; Max-Age=0".into(),
         ));
         Ok(json!({ "ok": true }))
+    }
+
+    /// Starts the GitHub OAuth flow: the browser follows the URL this
+    /// returns to GitHub's authorize page. Needs `[auth] mode = "password"`
+    /// (GitHub login is an extra way into the same sessions, not a
+    /// replacement for the gate that checks them) and `[auth.github]` fully
+    /// set up.
+    fn github_login(&self, settings: &Settings) -> Reply {
+        if settings.auth.mode != AuthMode::Password
+            || !github::configured(self.reg.home(), &settings.auth.github)
+        {
+            return Err(not_found());
+        }
+        let client_id = github::client_id(self.reg.home()).ok_or_else(not_found)?;
+        let state = crate::auth::random_token();
+        let now = crate::runlog::now_ms() as u64;
+        self.oauth_states
+            .lock()
+            .unwrap()
+            .insert(state.clone(), now + 10 * 60_000);
+        let redirect_uri = github_redirect_uri(&settings.auth.github);
+        Ok(json!({ "url": github::authorize_url(&client_id, &state, &redirect_uri) }))
+    }
+
+    /// Where GitHub sends the browser back after the user approves (or
+    /// denies) the app: exchanges the code for a token, checks the
+    /// allowlist, and creates a session if it passes.
+    fn github_callback(
+        &self,
+        query: &str,
+        settings: &Settings,
+        extra: &mut Vec<(String, String)>,
+    ) -> Reply {
+        let cfg = &settings.auth.github;
+        if settings.auth.mode != AuthMode::Password || !github::configured(self.reg.home(), cfg) {
+            return Err(not_found());
+        }
+        let code = query_param(query, "code").ok_or_else(|| bad("missing code"))?;
+        let state = query_param(query, "state").ok_or_else(|| bad("missing state"))?;
+        let now = crate::runlog::now_ms() as u64;
+        let valid_state = {
+            let mut states = self.oauth_states.lock().unwrap();
+            states.retain(|_, exp| *exp > now);
+            states.remove(&state).is_some()
+        };
+        if !valid_state {
+            return Err(bad("invalid or expired state"));
+        }
+        let client_id = github::client_id(self.reg.home()).ok_or_else(not_found)?;
+        let client_secret = github::client_secret(self.reg.home()).ok_or_else(not_found)?;
+        let redirect_uri = github_redirect_uri(cfg);
+        let token = github::exchange_code(&client_id, &client_secret, &code, &redirect_uri)
+            .map_err(|e| Fail(502, format!("{e:#}")))?;
+        let username = github::fetch_username(&token).map_err(|e| Fail(502, format!("{e:#}")))?;
+        let org = cfg.allowed_org.trim();
+        let orgs = if org.is_empty() {
+            Vec::new()
+        } else {
+            github::fetch_org_logins(&token).map_err(|e| Fail(502, format!("{e:#}")))?
+        };
+        let team = cfg.allowed_team.trim();
+        let team_member = if !org.is_empty() && !team.is_empty() {
+            github::is_team_member(&token, org, team, &username)
+                .map_err(|e| Fail(502, format!("{e:#}")))?
+        } else {
+            false
+        };
+        if !github::allowed(&username, &orgs, team_member, cfg) {
+            return Err(Fail(403, format!("{username} is not on the allowlist")));
+        }
+        let session_id = crate::auth::random_token();
+        let csrf = crate::auth::random_token();
+        let max_age = settings.auth.session_hours * 3600;
+        self.sessions.lock().unwrap().insert(
+            session_id.clone(),
+            Session {
+                csrf: csrf.clone(),
+                expires_at: now + max_age * 1000,
+            },
+        );
+        extra.push((
+            "Set-Cookie".into(),
+            format!(
+                "harn_session={session_id}; HttpOnly; Secure; SameSite=Strict; Max-Age={max_age}"
+            ),
+        ));
+        Ok(json!({ "ok": true, "csrf": csrf, "username": username }))
     }
 
     fn list_tokens(&self) -> Reply {
@@ -3692,6 +3795,15 @@ fn req_header<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
         .iter()
         .find(|h| h.field.equiv(name))
         .map(|h| h.value.as_str())
+}
+
+/// The GitHub OAuth callback URL registered for this app, built from the
+/// configured `base_url`.
+fn github_redirect_uri(cfg: &crate::projects::GithubAuthSettings) -> String {
+    format!(
+        "{}/api/auth/github/callback",
+        cfg.base_url.trim_end_matches('/')
+    )
 }
 
 /// The value of one cookie (e.g. `name`) out of a `Cookie` header's

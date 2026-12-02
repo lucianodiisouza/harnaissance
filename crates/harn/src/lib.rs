@@ -16,6 +16,7 @@ pub mod eval;
 pub mod feed;
 pub mod finish;
 pub mod git;
+pub mod github;
 pub mod inbox;
 pub mod index;
 pub mod inspect;

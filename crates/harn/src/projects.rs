@@ -165,6 +165,9 @@ pub struct AuthSettings {
     pub proxy: ProxySettings,
     /// Config for `AuthMode::Oidc`.
     pub oidc: OidcSettings,
+    /// "Sign in with GitHub", on top of the password login above. The
+    /// client id and secret are not here: see [`crate::github::client_id`].
+    pub github: GithubAuthSettings,
 }
 
 impl Default for AuthSettings {
@@ -175,8 +178,29 @@ impl Default for AuthSettings {
             session_hours: 24 * 7,
             proxy: ProxySettings::default(),
             oidc: OidcSettings::default(),
+            github: GithubAuthSettings::default(),
         }
     }
+}
+
+/// The non-secret half of `[auth.github]`: who is allowed in, and where this
+/// server is reachable at (to build the OAuth callback URL). The client id
+/// and secret live outside settings.json, in an env var or a 0600 file under
+/// `home` (see [`crate::github`]), so they are never written to disk in
+/// plain settings or shipped to the browser.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GithubAuthSettings {
+    /// GitHub usernames (case-insensitive) let in regardless of org/team.
+    pub allowed_users: Vec<String>,
+    /// If set, a user must belong to this GitHub org.
+    pub allowed_org: String,
+    /// If set (with `allowed_org`), a user must also belong to this team
+    /// (its slug) within that org.
+    pub allowed_team: String,
+    /// This server's own base URL, e.g. `https://harn.example.com`, used to
+    /// build the OAuth callback URL registered with the GitHub app.
+    pub base_url: String,
 }
 
 /// One charge in `~/.harn/spend.jsonl`.
@@ -622,6 +646,9 @@ impl Registry {
                             session_hours: r.get::<_, i64>(4) as u64,
                             proxy: serde_json::from_str(&r.get::<_, String>(5)).unwrap_or_default(),
                             oidc: serde_json::from_str(&r.get::<_, String>(6)).unwrap_or_default(),
+                            // Not yet in the Postgres schema: GitHub login
+                            // falls back to its (disabled) default there.
+                            github: GithubAuthSettings::default(),
                         },
                     },
                     None => Settings::default(),
