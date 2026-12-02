@@ -500,6 +500,8 @@ type Denial = {
   what: string;
   rule: string | null;
   allowed: boolean;
+  /** Why the auto mode classifier refused it; null for the rules. */
+  reason: string | null;
 };
 
 /**
@@ -512,6 +514,7 @@ function Blocked({ t }: { t: Task }) {
     agent: string | null;
     denials: Denial[];
     missing: { name: string; command: string } | null;
+    fallback: { wanted: string; started: string } | null;
   }>(`/api/tasks/${t.id}/denials`, t.column === "running" ? 3000 : 15000);
   const [done, setDone] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState<string | null>(null);
@@ -519,7 +522,8 @@ function Blocked({ t }: { t: Task }) {
   useEffect(reload, [t.runs.length]); // eslint-disable-line react-hooks/exhaustive-deps
   const list = data?.denials ?? [];
   const missing = data?.missing ?? null;
-  if ((!list.length && !missing) || t.column === "done") return null;
+  const fallback = data?.fallback ?? null;
+  if ((!list.length && !missing && !fallback) || t.column === "done") return null;
   const who = data?.agent ?? "implementer";
   const allow = async (rule: string) => {
     setBusy(rule);
@@ -541,6 +545,7 @@ function Blocked({ t }: { t: Task }) {
             <span className="blocked-what">
               <span className="blocked-tool">{d.tool}</span>
               <code>{d.what.startsWith(`${d.tool} `) ? d.what.slice(d.tool.length + 1) : d.what}</code>
+              {d.reason && <span className="blocked-reason">Classifier: {d.reason}</span>}
             </span>
             {d.rule && (done[d.rule] || (d.allowed && !/[|;&]/.test(d.what))) ? (
               <span className="blocked-note ok">✓ Allowed from the next attempt</span>
@@ -599,16 +604,28 @@ function Blocked({ t }: { t: Task }) {
       </section>
     );
   }
+  const fallbackNote = fallback && (
+    <p className="blocked-fallback">
+      Asked for <code>{fallback.wanted}</code> mode, but the CLI started in <code>{fallback.started}</code>: this model
+      has no classifier, so only the allowed tools went through.
+    </p>
+  );
+  const byClassifier = list.length > 0 && list.every((d) => d.reason);
   return (
     <section className="blocked">
       <div className="blocked-head">
-        <b>Blocked by permissions</b>
-        <span>
-          The {who} could not run {list.length === 1 ? "this" : `these ${list.length}`}. Agents run with no one to
-          approve, so anything outside its allowed tools is refused.
-        </span>
+        <b>{list.length ? "Blocked by permissions" : "Permission mode"}</b>
+        {list.length > 0 && (
+          <span>
+            The {who} could not run {list.length === 1 ? "this" : `these ${list.length}`}.{" "}
+            {byClassifier
+              ? "The auto mode classifier refused it; a rule lets it through anyway."
+              : "Agents run with no one to approve, so anything outside its allowed tools is refused."}
+          </span>
+        )}
       </div>
-      {denials}
+      {fallbackNote}
+      {list.length > 0 && denials}
     </section>
   );
 }

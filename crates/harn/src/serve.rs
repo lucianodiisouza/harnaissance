@@ -1814,7 +1814,10 @@ impl App {
                 }
                 let rule = config::suggest_rule(tool, input);
                 let has = rule.as_ref().is_some_and(|r| allowed.contains(r));
-                out.push(json!({ "tool": tool, "what": what, "rule": rule, "allowed": has }));
+                out.push(json!({
+                    "tool": tool, "what": what, "rule": rule, "allowed": has,
+                    "reason": d["reason"],
+                }));
             }
         }
         // A missing program explains the failure better than the refusals,
@@ -1825,7 +1828,23 @@ impl App {
             crate::checks::missing_program(&checks)
         });
         let missing = missing.map(|(name, command)| json!({ "name": name, "command": command }));
-        Ok(json!({ "agent": t.agent, "denials": out, "missing": missing }))
+        // `auto` asked for, but the CLI started in another mode (a model
+        // without the classifier): the rules decided instead.
+        let wanted = match &t.agent {
+            Some(a) => cfg.for_agent(a).map(|c| c.agent.permission_mode).ok(),
+            None => Some(cfg.agent.permission_mode.clone()),
+        };
+        let started = attempts
+            .iter()
+            .rev()
+            .find_map(|e| e["agent"]["permission_mode"].as_str().map(String::from));
+        let fallback = match (&wanted, &started) {
+            (Some(w), Some(s)) if w != s => Some(json!({ "wanted": w, "started": s })),
+            _ => None,
+        };
+        Ok(json!({
+            "agent": t.agent, "denials": out, "missing": missing, "fallback": fallback,
+        }))
     }
 
     /// Adds a rule for the card's agent to `.harn/allow.toml`, the local

@@ -50,6 +50,10 @@ pub struct AgentResult {
     /// Tool calls the permission settings refused (the CLI cannot ask anyone).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permission_denials: Vec<Denial>,
+    /// The permission mode the CLI says it started in. A model without the
+    /// `auto` classifier (haiku) silently starts in `default` instead.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
 }
 
 /// One refused tool call, as the CLI's `result` event lists it.
@@ -59,6 +63,26 @@ pub struct Denial {
     pub tool_name: String,
     #[serde(default)]
     pub tool_input: Value,
+    /// Why the `auto` mode classifier refused it, such as "Undermining
+    /// Oversight". None for a refusal by the permission rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Text the CLI puts in a tool result the `auto` classifier refused.
+const CLASSIFIER_DENIAL: &str = "denied by the Claude Code auto mode classifier";
+
+/// The classifier's reason in a refused tool result: `Reason: [X]` gives X.
+pub fn classifier_reason(text: &str) -> Option<String> {
+    if !text.contains(CLASSIFIER_DENIAL) {
+        return None;
+    }
+    let after = text.split_once("Reason:").map(|(_, r)| r.trim_start())?;
+    let reason = match after.strip_prefix('[') {
+        Some(r) => r.split(']').next().unwrap_or(r),
+        None => after.split(['.', '\n']).next().unwrap_or(after),
+    };
+    Some(reason.trim().to_string()).filter(|r| !r.is_empty())
 }
 
 /// One `tool_use` block from the agent's stream, matched with its result.
@@ -91,6 +115,12 @@ pub struct Collector {
     pub result: Option<AgentResult>,
     turn_by_message_id: HashMap<String, usize>,
     tool_by_id: HashMap<String, usize>,
+    /// Each tool call's name and input, for refusals found in its result.
+    tool_input: HashMap<String, (String, Value)>,
+    /// Calls the `auto` classifier refused, with its reason.
+    pub classifier_denials: Vec<Denial>,
+    /// From the `system`/`init` event.
+    pub permission_mode: Option<String>,
 }
 
 impl Collector {
@@ -144,6 +174,26 @@ impl Collector {
         }
     }
 
+    /// Moves what was collected into the call's result. Classifier refusals
+    /// join the CLI's own `permission_denials`, or carry their reason into a
+    /// matching entry already there.
+    pub fn finish(self, res: &mut AgentResult) {
+        res.tools = self.tools;
+        res.turns = self.turns;
+        res.rate_limit = self.rate_limit;
+        res.permission_mode = self.permission_mode;
+        for d in self.classifier_denials {
+            match res
+                .permission_denials
+                .iter_mut()
+                .find(|x| x.tool_name == d.tool_name && x.tool_input == d.tool_input)
+            {
+                Some(x) => x.reason = d.reason,
+                None => res.permission_denials.push(d),
+            }
+        }
+    }
+
     pub fn set_result(&mut self, result: AgentResult) {
         self.result = Some(result);
     }
@@ -186,6 +236,9 @@ impl Adapter for ClaudeAdapter {
         match event["type"].as_str() {
             Some("assistant") => push_assistant(collector, event),
             Some("user") => push_user(collector, event),
+            Some("system") if event["subtype"] == "init" => {
+                collector.permission_mode = event["permissionMode"].as_str().map(String::from);
+            }
             Some("result") => {
                 if let Ok(r) = serde_json::from_value::<AgentResult>(event.clone()) {
                     collector.set_result(r);
@@ -222,6 +275,9 @@ fn push_assistant(collector: &mut Collector, event: &Value) {
         let tool_id = block["id"].as_str().unwrap_or_default();
         let name = block["name"].as_str().unwrap_or("tool").to_string();
         let detail = crate::feed::tool_detail(block);
+        collector
+            .tool_input
+            .insert(tool_id.to_string(), (name.clone(), block["input"].clone()));
         collector.add_tool(turn, tool_id, name, detail);
     }
 }
@@ -232,7 +288,32 @@ fn push_user(collector: &mut Collector, event: &Value) {
             continue;
         }
         let tool_id = block["tool_use_id"].as_str().unwrap_or_default();
-        collector.mark_tool_result(tool_id, block["is_error"] == true);
+        let is_error = block["is_error"] == true;
+        collector.mark_tool_result(tool_id, is_error);
+        if !is_error {
+            continue;
+        }
+        let text = match &block["content"] {
+            Value::String(t) => t.clone(),
+            Value::Array(parts) => parts
+                .iter()
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        if let Some(reason) = classifier_reason(&text) {
+            let (name, input) = collector
+                .tool_input
+                .get(tool_id)
+                .cloned()
+                .unwrap_or_else(|| ("tool".into(), Value::Null));
+            collector.classifier_denials.push(Denial {
+                tool_name: name,
+                tool_input: input,
+                reason: Some(reason),
+            });
+        }
     }
 }
 
@@ -787,13 +868,11 @@ fn run_events(
     }
     let status = child.wait()?;
     if let Some(why) = killed {
-        let mut res = collector.result.unwrap_or_default();
+        let mut res = collector.result.take().unwrap_or_default();
         res.is_error = true;
         res.result = why;
         res.duration_ms = start.elapsed().as_millis();
-        res.tools = collector.tools;
-        res.turns = collector.turns;
-        res.rate_limit = collector.rate_limit;
+        collector.finish(&mut res);
         return Ok(res);
     }
     // Stopped by the plan's limit before it could print a result.
@@ -808,22 +887,47 @@ fn run_events(
             ..Default::default()
         });
     }
-    let Some(mut res) = collector.result else {
+    let Some(mut res) = collector.result.take() else {
         bail!(
             "agent did not print a JSON result (exit {:?})",
             status.code()
         );
     };
     res.duration_ms = start.elapsed().as_millis();
-    res.tools = collector.tools;
-    res.turns = collector.turns;
-    res.rate_limit = collector.rate_limit;
+    collector.finish(&mut res);
     Ok(res)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifier_refusals_carry_their_reason_and_the_mode_is_kept() {
+        let mut c = Collector::default();
+        let a = ClaudeAdapter;
+        c.push(
+            &a,
+            &serde_json::json!({"type":"system","subtype":"init","permissionMode":"auto"}),
+        );
+        c.push(
+            &a,
+            &serde_json::json!({"type":"assistant","message":{"id":"m1","content":[
+            {"type":"tool_use","id":"t1","name":"Bash","input":{"command":"git push --force"}}]}}),
+        );
+        c.push(&a, &serde_json::json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"t1","is_error":true,"content":
+             "Permission for this action was denied by the Claude Code auto mode classifier. Reason: [Undermining Oversight]. If you have other tasks..."}]}}));
+        let mut res = AgentResult::default();
+        c.finish(&mut res);
+        assert_eq!(res.permission_mode.as_deref(), Some("auto"));
+        assert_eq!(res.permission_denials.len(), 1);
+        let d = &res.permission_denials[0];
+        assert_eq!(d.tool_name, "Bash");
+        assert_eq!(d.tool_input["command"], "git push --force");
+        assert_eq!(d.reason.as_deref(), Some("Undermining Oversight"));
+        assert_eq!(classifier_reason("boom"), None);
+    }
 
     #[test]
     fn sandbox_goes_in_settings_only_when_asked() {
