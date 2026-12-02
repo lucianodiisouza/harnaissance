@@ -256,6 +256,7 @@ export function Board({
           {data.filter((t) => t.kind !== "epic").length} tasks · {data.filter((t) => t.column === "ready").length} queued
         </span>
         <WorkerStatus project={project} />
+        {!all && <PushStatus project={project} />}
         <span className="spacer" />
         <Button variant="primary" onClick={() => setCreating(true)}>
           + New task
@@ -542,6 +543,56 @@ export function LiveLine({ t }: { t: Task }) {
 const hhmm = (ts: number) => new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
 /** Autopilot for this project, and whatever holds the worker back. */
+type PushInfo = {
+  mode: "auto" | "manual" | "off";
+  state: { remote: string; branch: string; ahead: number; behind: number } | null;
+  run: { pushing: boolean; error: string | null; message: string | null; at: number | null };
+};
+
+/** Merged commits the remote does not have yet, and a Push for them. Never forced. */
+function PushStatus({ project }: { project: string }) {
+  const { data, reload } = usePoll<PushInfo>(`/api/projects/${encodeURIComponent(project)}/push`, 5000);
+  const [err, setErr] = useState<string | null>(null);
+  if (!data?.state) return null;
+  const { remote, branch, ahead } = data.state;
+  const { pushing, error } = data.run;
+  if (pushing) {
+    return (
+      <Pill tone="info" outline compact className="hold-chip" role="status">
+        <Pulse />
+        Pushing {branch} to {remote}…
+      </Pill>
+    );
+  }
+  if (ahead === 0) return null;
+  const n = `${ahead} ${ahead === 1 ? "commit" : "commits"} not pushed`;
+  const push = async () => {
+    setErr(null);
+    try {
+      await api("POST", `/api/projects/${encodeURIComponent(project)}/push`);
+    } catch (e) {
+      setErr((e as Error).message);
+    }
+    reload();
+  };
+  const failed = err ?? error;
+  const why =
+    failed ??
+    (data.mode === "manual"
+      ? `Merged into ${branch}, not on ${remote} yet. Push sends them; [autopilot] push = "auto" pushes after every merge.`
+      : `Merged into ${branch}, not on ${remote} yet.`);
+  return (
+    <Hint text={why}>
+      <Pill tone={failed ? "bad" : "neutral"} outline compact className="hold-chip">
+        {failed ? `Push failed · ${n}` : n}
+        <Button className="hold-act" onClick={push}>
+          Push
+        </Button>
+      </Pill>
+    </Hint>
+  );
+}
+
 function WorkerStatus({ project }: { project: string }) {
   const { data: st, reload } = usePoll<ServerStatus>("/api/status", 3000);
   const agents = useAgents(project === "all" ? null : project);

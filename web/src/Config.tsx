@@ -114,6 +114,7 @@ type Knobs = {
   queue: boolean;
   plan: boolean;
   land: "review" | "merge";
+  push: "auto" | "manual" | "off";
   review: boolean;
   maxCostUsd: number;
   timeoutMinutes: number;
@@ -197,6 +198,20 @@ function KnobsForm({ project, tomlDirty, onSaved }: { project: string; tomlDirty
               label: "Merge when approved",
               hint: "Merges into the branch checked out in the repo once the reviewer approves. Needs the reviewer.",
             },
+          ]}
+        />
+        <Choice
+          label="After a merge"
+          value={k.push ?? "manual"}
+          onChange={(v) => set({ push: v })}
+          options={[
+            {
+              value: "auto",
+              label: "Push to origin",
+              hint: "Pushes the branch after every merge. Never forced: if origin moved, its commits are merged and checked first.",
+            },
+            { value: "manual", label: "Wait for Push", hint: "The board shows the commits not pushed and a Push button." },
+            { value: "off", label: "Never", hint: "Nothing about the remote on the board." },
           ]}
         />
         <Choice
