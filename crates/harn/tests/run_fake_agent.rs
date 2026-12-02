@@ -174,6 +174,38 @@ fn agent_does_not_inherit_parent_claude_code_session() {
 }
 
 #[test]
+fn configured_env_vars_are_passed_to_the_agent() {
+    let d = setup(&format!(
+        "#!/bin/sh\necho \"$ANTHROPIC_BASE_URL\" > \"$FAKE_LOG\"\n\
+         echo fixed > done.txt\necho '{RESULT}'\n"
+    ));
+    let repo = d.path().join("repo");
+    let toml = std::fs::read_to_string(repo.join("harn.toml")).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!("{toml}\n[agent.env]\nANTHROPIC_BASE_URL = \"https://openrouter.test\"\n"),
+    )
+    .unwrap();
+    sh(&repo, "git commit -qam 'set env'");
+    let log = d.path().join("agent.log");
+    let out = Command::new(env!("CARGO_BIN_EXE_harn"))
+        .args(["run", "fix it"])
+        .current_dir(&repo)
+        .env("FAKE_LOG", &log)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap().trim(),
+        "https://openrouter.test"
+    );
+}
+
+#[test]
 fn a_missing_check_command_fails_at_once() {
     let d = setup(&format!(
         "#!/bin/sh\necho x >> \"$FAKE_LOG\"\necho fixed > done.txt\necho '{RESULT}'\n"

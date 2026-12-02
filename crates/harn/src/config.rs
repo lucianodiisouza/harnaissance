@@ -50,6 +50,9 @@ pub struct Profile {
     /// Repo-relative files (guides, conventions) added to the context.
     pub skills: Vec<String>,
     pub checks: Option<Vec<String>>,
+    /// Extra environment variables for this profile's `claude` call;
+    /// merged onto `[agent.env]`, overriding same-named keys.
+    pub env: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -174,6 +177,10 @@ pub struct AgentConfig {
     pub allowed_tools: Vec<String>,
     /// Extra arguments appended as-is.
     pub extra_args: Vec<String>,
+    /// Extra environment variables set on the `claude` call, such as
+    /// `ANTHROPIC_BASE_URL` to route a profile through a different
+    /// Anthropic-compatible provider.
+    pub env: BTreeMap<String, String>,
     /// When harn itself runs inside a Claude Code session, the parent's
     /// `CLAUDECODE` and `CLAUDE*` variables are removed from the agent's
     /// environment. Names listed here are kept anyway.
@@ -217,6 +224,7 @@ impl Default for AgentConfig {
                 "Bash(git diff *)".into(),
             ],
             extra_args: Vec::new(),
+            env: BTreeMap::new(),
             keep_env: Vec::new(),
             timeout_minutes: 45,
             idle_minutes: 10,
@@ -288,6 +296,9 @@ impl Config {
         }
         if let Some(ch) = p.checks {
             c.checks = ch;
+        }
+        if let Some(env) = p.env {
+            c.agent.env.extend(env);
         }
         c.role = Some(Role {
             name: name.into(),
@@ -694,8 +705,10 @@ mod tests {
     fn profiles_override_the_base_agent() {
         let c = Config::parse(
             "checks = [\"make test\"]\n[agent]\nmodel = \"sonnet\"\n\
+             [agent.env]\nFOO = \"base\"\nKEEP = \"kept\"\n\
              [agents.web]\ndescription = \"frontend\"\nprompt = \"Use the design tokens.\"\n\
              checks = [\"npm test\"]\nskills = [\"docs/web.md\"]\n\
+             [agents.web.env]\nFOO = \"override\"\n\
              [review]\nenabled = true\n",
         )
         .unwrap();
@@ -703,6 +716,11 @@ mod tests {
         assert_eq!(c.review.agent, "reviewer");
         let web = c.for_agent("web").unwrap();
         assert_eq!(web.checks, vec!["npm test"]);
+        assert_eq!(
+            web.agent.env.get("FOO").map(String::as_str),
+            Some("override")
+        );
+        assert_eq!(web.agent.env.get("KEEP").map(String::as_str), Some("kept"));
         assert_eq!(
             web.agent.model.as_deref(),
             Some("sonnet"),

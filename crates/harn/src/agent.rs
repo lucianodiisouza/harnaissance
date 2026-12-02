@@ -400,6 +400,7 @@ fn run_events(
     for var in inherited_session_vars(std::env::vars(), &cfg.keep_env) {
         cmd.env_remove(var);
     }
+    cmd.envs(&cfg.env);
     let mut child = cmd
         .args(args(cfg, req))
         .current_dir(dir)
