@@ -362,6 +362,7 @@ impl App {
             let mut backlog = Vec::new();
             let mut planning = false;
             let mut done = HashSet::new();
+            let mut running_touches = Vec::new();
             for p in self.reg.list()? {
                 let auto_plan = Config::load(&p.path)
                     .map(|c| c.autopilot.plan)
@@ -377,6 +378,9 @@ impl App {
                     if t.column == Column::Done {
                         done.insert(t.id.clone());
                     }
+                    if t.column == Column::Running {
+                        running_touches.push(t.touches.clone());
+                    }
                     if t.column == Column::Ready && !t.is_epic() {
                         ready.push((p.clone(), t));
                     } else if auto_plan && unplanned(&t, &epics) {
@@ -384,7 +388,7 @@ impl App {
                     }
                 }
             }
-            for (p, mut t) in pick_ready(ready, &done, free) {
+            for (p, mut t) in pick_ready(ready, &done, free, &mut running_touches) {
                 t.column = Column::Running;
                 t.error = None;
                 Board::open(&p.path).save(&mut t)?;
@@ -884,6 +888,7 @@ impl App {
                 t.title = o.plan.task.title.trim().into();
                 t.body = o.plan.task.body.trim().into();
                 t.agent = valid(&o.plan.task.agent).or(t.agent.take());
+                t.touches = o.plan.task.touches.clone();
                 t.tokens += o.agent.usage.total();
                 t.cost_usd += o.agent.total_cost_usd;
                 t.runs
@@ -938,6 +943,7 @@ impl App {
                     st.parent = Some(t.id.clone());
                     st.priority = t.priority;
                     st.depends_on = depends_on[i].clone();
+                    st.touches = sub.touches.clone();
                     if board.save(&mut st).is_ok() {
                         let _ = board.post(
                             &st.id,
@@ -2797,10 +2803,18 @@ fn resend(board: &Board, t: &mut Task, notes: String) {
 /// across projects: one card per project per round, in each project's queue
 /// order, so a project with many Ready cards does not fill every free slot
 /// before another project's card gets a turn.
+///
+/// A card whose `touches` overlaps (see [`board::touches_overlap`]) any
+/// currently Running task's, or any card already picked earlier in this same
+/// call, is skipped and stays at the front of its queue position for the
+/// next call; it does not consume a free slot, and later non-overlapping
+/// Ready cards still get picked. `running_touches` accumulates every picked
+/// card's `touches` as it goes, so a second overlapping card is held too.
 fn pick_ready<P: PartialEq>(
     ready: Vec<(P, Task)>,
     done: &HashSet<String>,
     free: usize,
+    running_touches: &mut Vec<Vec<String>>,
 ) -> Vec<(P, Task)> {
     let eligible: Vec<(P, Task)> = ready
         .into_iter()
@@ -2824,9 +2838,17 @@ fn pick_ready<P: PartialEq>(
             if picked.len() == free {
                 return picked;
             }
-            if let Some(item) = it.next() {
+            for item in it.by_ref() {
+                let held = running_touches
+                    .iter()
+                    .any(|busy| board::touches_overlap(&item.1.touches, busy));
+                if held {
+                    continue;
+                }
+                running_touches.push(item.1.touches.clone());
                 picked.push(item);
                 any = true;
+                break;
             }
         }
         if !any {
@@ -2905,7 +2927,7 @@ mod tests {
         let free_task = Task::new("p", "free", "", Column::Ready, 3.0);
         let ready = vec![((), blocked.clone()), ((), free_task.clone())];
         let done = HashSet::new();
-        let picked = pick_ready(ready, &done, 2);
+        let picked = pick_ready(ready, &done, 2, &mut Vec::new());
         assert_eq!(picked.len(), 1);
         assert_eq!(picked[0].1.id, free_task.id);
     }
@@ -2916,7 +2938,7 @@ mod tests {
         let b = Task::new("p", "b", "", Column::Ready, 2.0);
         let ready = vec![((), a.clone()), ((), b.clone())];
         let done = HashSet::new();
-        let picked = pick_ready(ready, &done, 2);
+        let picked = pick_ready(ready, &done, 2, &mut Vec::new());
         assert_eq!(picked.len(), 2);
     }
 
@@ -2927,7 +2949,7 @@ mod tests {
         t.depends_on = vec![dep.id.clone()];
         let mut done = HashSet::new();
         done.insert(dep.id.clone());
-        let picked = pick_ready(vec![((), t.clone())], &done, 1);
+        let picked = pick_ready(vec![((), t.clone())], &done, 1, &mut Vec::new());
         assert_eq!(picked.len(), 1);
     }
 
@@ -2940,9 +2962,67 @@ mod tests {
                 ready.push((proj, Task::new("p", proj, "", Column::Ready, i as f64)));
             }
         }
-        let picked = pick_ready(ready, &done, 2);
+        let picked = pick_ready(ready, &done, 2, &mut Vec::new());
         assert_eq!(picked.len(), 2);
         assert_ne!(picked[0].0, picked[1].0);
+    }
+
+    #[test]
+    fn pick_ready_holds_a_card_whose_touches_overlap_a_running_task_by_file() {
+        let mut t = Task::new("p", "t", "", Column::Ready, 1.0);
+        t.touches = vec!["src/x.rs".into()];
+        let mut running = vec![vec!["src/x.rs".to_string()]];
+        let picked = pick_ready(vec![((), t.clone())], &HashSet::new(), 1, &mut running);
+        assert!(picked.is_empty(), "the running task touches the same file");
+    }
+
+    #[test]
+    fn pick_ready_holds_a_card_whose_touches_overlap_a_running_task_by_folder() {
+        let mut t = Task::new("p", "t", "", Column::Ready, 1.0);
+        t.touches = vec!["web/src/Board.tsx".into()];
+        let mut running = vec![vec!["web/src".to_string()]];
+        let picked = pick_ready(vec![((), t.clone())], &HashSet::new(), 1, &mut running);
+        assert!(picked.is_empty(), "web/src contains web/src/Board.tsx");
+    }
+
+    #[test]
+    fn pick_ready_runs_a_non_overlapping_card_in_the_same_tick() {
+        let mut blocked = Task::new("p", "blocked", "", Column::Ready, 1.0);
+        blocked.touches = vec!["src/x.rs".into()];
+        let mut free_task = Task::new("p", "free", "", Column::Ready, 2.0);
+        free_task.touches = vec!["src/y.rs".into()];
+        let mut running = vec![vec!["src/x.rs".to_string()]];
+        let picked = pick_ready(
+            vec![((), blocked.clone()), ((), free_task.clone())],
+            &HashSet::new(),
+            2,
+            &mut running,
+        );
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].1.id, free_task.id);
+    }
+
+    #[test]
+    fn pick_ready_runs_an_empty_touches_card_even_while_others_run() {
+        let t = Task::new("p", "t", "", Column::Ready, 1.0);
+        let mut running = vec![vec!["src/x.rs".to_string()]];
+        let picked = pick_ready(vec![((), t.clone())], &HashSet::new(), 1, &mut running);
+        assert_eq!(picked.len(), 1);
+    }
+
+    #[test]
+    fn pick_ready_holds_a_card_once_then_runs_it_the_next_tick_once_freed() {
+        let mut t = Task::new("p", "t", "", Column::Ready, 1.0);
+        t.touches = vec!["src/x.rs".into()];
+        let mut running = vec![vec!["src/x.rs".to_string()]];
+        let picked = pick_ready(vec![((), t.clone())], &HashSet::new(), 1, &mut running);
+        assert!(picked.is_empty(), "held while src/x.rs is running");
+
+        // The blocking task's column changed away from Running: the next
+        // tick's running_touches no longer includes it.
+        let mut running = Vec::new();
+        let picked = pick_ready(vec![((), t.clone())], &HashSet::new(), 1, &mut running);
+        assert_eq!(picked.len(), 1);
     }
 
     /// A server with one project (`p`) backed by a fresh board, under a
