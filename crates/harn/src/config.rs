@@ -31,6 +31,9 @@ pub struct Config {
     pub autopilot: Autopilot,
     /// How the board shows this project's cards.
     pub board: BoardConfig,
+    /// Near the Claude plan's usage limit, hold new work and finish what is
+    /// already running.
+    pub limits: Limits,
     /// The role this run plays, set by [`Config::for_agent`]; not read from the file.
     #[serde(skip)]
     pub role: Option<Role>,
@@ -125,6 +128,32 @@ impl Default for ReviewConfig {
 pub struct BoardConfig {
     /// Shown before a card's number: `HARN` makes `HARN-12`. Empty shows `#12`.
     pub prefix: String,
+}
+
+/// Near the Claude plan's usage limit, hold new work and finish what is
+/// already running instead.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    /// Whether the worker enters finish mode near the usage limit at all.
+    pub finish_mode: bool,
+    /// A window counts as "near the limit" once its utilization reaches this
+    /// fraction (0-1), or the CLI itself says `allowed_warning`.
+    pub finish_threshold: f64,
+    /// Finish mode only kicks in if the window has at least this many
+    /// minutes left before it resets; a reset moments away is not worth
+    /// holding new work back for.
+    pub finish_min_minutes_to_reset: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            finish_mode: true,
+            finish_threshold: 0.8,
+            finish_min_minutes_to_reset: 60,
+        }
+    }
 }
 
 /// A card prefix: empty, or up to 10 letters and digits starting with a letter.
@@ -281,6 +310,7 @@ impl Default for Config {
             max_cost_usd: 0.0,
             autopilot: Autopilot::default(),
             board: BoardConfig::default(),
+            limits: Limits::default(),
             role: None,
             local_allow: BTreeMap::new(),
         }
@@ -809,6 +839,25 @@ mod tests {
     fn rejects_unknown_keys_and_zero_attempts() {
         assert!(Config::parse("chekcs = []").is_err());
         assert!(Config::parse("max_attempts = 0").is_err());
+    }
+
+    #[test]
+    fn limits_default_to_finish_mode_on_at_80_percent_with_an_hour_floor() {
+        let c = Config::default();
+        assert!(c.limits.finish_mode);
+        assert_eq!(c.limits.finish_threshold, 0.8);
+        assert_eq!(c.limits.finish_min_minutes_to_reset, 60);
+    }
+
+    #[test]
+    fn limits_section_overrides_the_defaults() {
+        let c = Config::parse(
+            "[limits]\nfinish_mode = false\nfinish_threshold = 0.5\nfinish_min_minutes_to_reset = 15\n",
+        )
+        .unwrap();
+        assert!(!c.limits.finish_mode);
+        assert_eq!(c.limits.finish_threshold, 0.5);
+        assert_eq!(c.limits.finish_min_minutes_to_reset, 15);
     }
 
     #[test]
