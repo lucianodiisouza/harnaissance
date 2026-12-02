@@ -9,5 +9,6 @@
 
 .pulse { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); animation: pulse var(--dur-pulse) ease-in-out infinite; }
 .pulse--current { background: currentColor; }
+.pulse--badge { width: 5px; height: 5px; background: currentColor; }
 @keyframes pulse { 50% { opacity: 0.25; } }
 @media (prefers-reduced-motion: reduce) { .pulse { animation: none; } }

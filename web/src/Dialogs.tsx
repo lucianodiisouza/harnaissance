@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { PickRepo } from "./PickRepo";
 import { api, useAgents, type Column, type Project, type Settings } from "./api";
-import { Actions, Button, Choice, CodeBlock, Field, FieldError, Form, FormSep, Input, List, Modal, MoneyInput, Textarea } from "./ui";
+import { Actions, Button, Choice, CodeBlock, Field, FieldError, Form, FormSep, Hint, Input, List, Modal, MoneyInput, Textarea } from "./ui";
 import "./Dialogs.css";
 
 function useSubmit() {
@@ -162,7 +162,9 @@ export function AddProject({ onClose, onAdded }: { onClose: () => void; onAdded:
         }}
       >
         <div className="found-head">
-          <code className="found-root" title={found.root}>{shortPath(found.root)}</code>
+          <Hint text={found.root}>
+            <code className="found-root">{shortPath(found.root)}</code>
+          </Hint>
           <span className="muted small num">{count(found.files, "file")}</span>
         </div>
         <List variant="divided" className="found">

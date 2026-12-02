@@ -1,4 +1,5 @@
 import { forwardRef, type ButtonHTMLAttributes, type HTMLAttributes, type ReactNode } from "react";
+import { Button } from "@/components/ui/button";
 import { cx } from "./cx";
 import "./List.css";
 
@@ -29,7 +30,7 @@ export function Row({
   ...rest
 }: Omit<ButtonHTMLAttributes<HTMLButtonElement>, "title"> & { icon: ReactNode; title: ReactNode; sub?: ReactNode; selected?: boolean }) {
   return (
-    <button type="button" className={cx("row", selected && "sel", className)} {...rest}>
+    <Button className={cx("row", selected && "sel", className)} {...rest}>
       <span className="row-icon" aria-hidden>
         {icon}
       </span>
@@ -42,7 +43,7 @@ export function Row({
         <span className="row-title">{title}</span>
       )}
       {children}
-    </button>
+    </Button>
   );
 }
 

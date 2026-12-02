@@ -1,7 +1,9 @@
-// The design system. Import components from here: the order below is the
-// order of their CSS, before any screen's own styles (see docs/design.md).
+// The design system. Import components from here: shadcn/ui primitives
+// (src/components/ui) wrapped for the app, and the app's own pieces. The order
+// below is the order of their CSS, before any screen's own styles (see docs/design.md).
 export { cx } from "./cx";
 export { Dot, Pulse } from "./Indicator";
+export { Hint } from "./Hint";
 export { Actions, Button, CloseButton, type ButtonVariant } from "./Button";
 export { Badge, Chip, Pill, Tag, type Tone } from "./Pill";
 export { Card, Metric, Metrics } from "./Card";

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent } from "react";
 import { api } from "./api";
 import { ago } from "./format";
-import { Actions, Button, FieldError, Input, List, ListEmpty, Row, Tag } from "./ui";
+import { Actions, Button, FieldError, Hint, Input, List, ListEmpty, Row, Tag } from "./ui";
 import "./PickRepo.css";
 
 type Repo = { name: string; path: string; modified: number; addedAs: string | null };
@@ -136,7 +136,9 @@ export function PickRepo({
             <Button variant="ghost" size="sm" disabled={!browse.parent} onClick={() => open(browse.parent!)}>
               ↑ Up
             </Button>
-            <code title={browse.path}>{tilde(browse.path, home)}</code>
+            <Hint text={browse.path}>
+              <code>{tilde(browse.path, home)}</code>
+            </Hint>
             {browse.isRepo && (
               <Button variant="primary" size="sm" disabled={busy} onClick={() => onPick(browse.path)}>
                 Use this one

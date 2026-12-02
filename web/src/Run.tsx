@@ -10,7 +10,7 @@ import {
 } from "./api";
 import { clock, duration, tokens, usd } from "./format";
 import { Status } from "./Status";
-import { BackLink, Card, Chip, Comments, ErrorBlock, Metric, Metrics, Pulse } from "./ui";
+import { BackLink, Card, Chip, Comments, ErrorBlock, Hint, Metric, Metrics, Pulse } from "./ui";
 import "./Run.css";
 
 export function Run({ project, log }: { project: string; log: string }) {
@@ -199,7 +199,8 @@ function Attempt({ a }: { a: RunEvent }) {
               const ctx = t.input_tokens + t.cache_read_input_tokens + t.cache_creation_input_tokens;
               const calls = tools.filter((c) => c.turn === i);
               return (
-                <div key={i} className="turn" title={calls.map((c) => c.detail).join("\n") || "no tool call"}>
+                <Hint key={i} text={calls.map((c) => c.detail).join("\n") || "no tool call"}>
+                <div className="turn">
                   <span className="n">{i + 1}</span>
                   <span className="bar">
                     <i style={{ width: `${(ctx / maxCtx) * 100}%` }} />
@@ -207,6 +208,7 @@ function Attempt({ a }: { a: RunEvent }) {
                   <span className="calls">{calls.map((c) => c.name).join(", ") || "—"}</span>
                   <span className="num">{tokens(ctx)}</span>
                 </div>
+                </Hint>
               );
             })}
           </div>

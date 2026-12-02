@@ -1,4 +1,7 @@
 import { forwardRef, type FormHTMLAttributes, type InputHTMLAttributes, type ReactNode, type TextareaHTMLAttributes } from "react";
+import { Input as InputBase } from "@/components/ui/input";
+import { Textarea as TextareaBase } from "@/components/ui/textarea";
+import { cn } from "@/lib/utils";
 import { cx } from "./cx";
 import "./Field.css";
 
@@ -67,17 +70,17 @@ export function FieldError({ as: Tag = "p", children }: { as?: "p" | "span"; chi
   return <Tag className="field-error">{children}</Tag>;
 }
 
-export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputElement>>(function Input(
-  { className, ...rest },
-  ref,
-) {
-  return <input ref={ref} className={cx("input", className)} {...rest} />;
+/** shadcn's Input. */
+export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputElement>>(function Input(props, ref) {
+  return <InputBase ref={ref} {...props} />;
 });
 
-/** `code` sets it in mono for TOML and other source. */
-export function Textarea({ code, className, ...rest }: TextareaHTMLAttributes<HTMLTextAreaElement> & { code?: boolean }) {
-  return <textarea className={cx("input", code && "input--code", className)} {...rest} />;
-}
+/** shadcn's Textarea. `code` sets it in mono for TOML and other source. */
+export const Textarea = forwardRef<HTMLTextAreaElement, TextareaHTMLAttributes<HTMLTextAreaElement> & { code?: boolean }>(
+  function Textarea({ code, className, ...rest }, ref) {
+    return <TextareaBase ref={ref} className={cn(code && "font-mono text-md leading-[1.6]", className)} {...rest} />;
+  },
+);
 
 /** A number with its unit: `$` before it, or a unit like `min` after it. */
 export function MoneyInput({
@@ -86,9 +89,18 @@ export function MoneyInput({
   ...rest
 }: Omit<InputHTMLAttributes<HTMLInputElement>, "type" | "prefix"> & { prefix?: string; unit?: string }) {
   return (
-    <div className={cx("money", unit && "money--after")}>
+    <div
+      className={cn(
+        "flex items-center rounded-input border border-input bg-background pl-3 focus-within:border-focus focus-within:[box-shadow:var(--shadow-focus)] [&>span]:font-mono [&>span]:text-muted-foreground",
+        unit && "pr-3 pl-0",
+      )}
+    >
       {prefix && <span>{prefix}</span>}
-      <input type="number" className="input" {...rest} />
+      <InputBase
+        type="number"
+        className={cn("border-0 bg-transparent pl-1.5 font-mono [box-shadow:none] focus:[box-shadow:none]", unit && "pl-3")}
+        {...rest}
+      />
       {unit && <span>{unit}</span>}
     </div>
   );

@@ -9,7 +9,7 @@
 .drawer .title { margin: 0; font-size: var(--text-3xl); }
 .drawer-top .title { line-height: 1.35; }
 .drawer-top .actions { margin: 0; flex-wrap: wrap; }
-.drawer-top .tabs-line { margin: var(--sp-2) -4px -1px; }
+.drawer-top [data-slot="tabs-list"] { margin: var(--sp-2) -4px -1px; }
 
 .drawer-body { padding: var(--sp-18) var(--sp-20) var(--sp-32); overflow-y: auto; display: flex; flex-direction: column; gap: var(--sp-14); flex: 1; min-height: 0; }
 .drawer-body > p { margin: 0; }
@@ -42,7 +42,7 @@
   .drawer-head { padding: var(--sp-12) var(--sp-12) var(--sp-10) var(--sp-16); }
   .drawer-top { padding: var(--sp-14) var(--sp-16) 0; gap: var(--sp-10); }
   .drawer .title { font-size: var(--text-2xl); }
-  .drawer-top .actions .btn { min-height: 40px; }
+  .drawer-top .actions [data-slot="button"] { min-height: 40px; }
   .drawer-body { padding: var(--sp-16) var(--sp-16) var(--sp-28); }
   .facts { grid-template-columns: repeat(2, 1fr); }
 }

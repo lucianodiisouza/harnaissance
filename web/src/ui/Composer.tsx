@@ -1,6 +1,6 @@
 import type { ReactNode, RefObject } from "react";
 import { Button } from "./Button";
-import { FieldError } from "./Field";
+import { FieldError, Textarea } from "./Field";
 import "./Composer.css";
 
 /**
@@ -38,9 +38,9 @@ export function Composer({
       }}
     >
       <div className="composer-box">
-        <textarea
+        <Textarea
           ref={inputRef}
-          className="composer-input"
+          className="composer-input focus:[box-shadow:none]"
           rows={Math.min(6, Math.max(1, text.split("\n").length))}
           value={text}
           placeholder={placeholder}

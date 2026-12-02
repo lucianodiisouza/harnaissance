@@ -1,31 +1,12 @@
-import type { ButtonHTMLAttributes, ReactNode } from "react";
-import { cx } from "./cx";
-import "./Button.css";
+import type { ReactNode } from "react";
+import { Button, type ButtonProps } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 
-export type ButtonVariant = "default" | "primary" | "ghost" | "danger" | "ghost-danger" | "danger-solid" | "icon";
-
-/**
- * The one button. `type` defaults to "button": pass `type="submit"` for the
- * button that submits a form.
- */
-export function Button({
-  variant = "default",
-  size,
-  className,
-  type = "button",
-  ...rest
-}: ButtonHTMLAttributes<HTMLButtonElement> & { variant?: ButtonVariant; size?: "sm" }) {
-  const v =
-    variant === "ghost-danger"
-      ? "btn--ghost btn--danger"
-      : variant === "default"
-        ? null
-        : `btn--${variant}`;
-  return <button type={type} className={cx("btn", v, size && `btn--${size}`, className)} {...rest} />;
-}
+export { Button };
+export type ButtonVariant = NonNullable<ButtonProps["variant"]>;
 
 /** The × that closes a modal or a drawer. */
-export function CloseButton({ onClick }: { onClick: () => void }) {
+export function CloseButton({ onClick }: { onClick?: () => void }) {
   return (
     <Button variant="icon" onClick={onClick} aria-label="Close">
       ×
@@ -35,5 +16,9 @@ export function CloseButton({ onClick }: { onClick: () => void }) {
 
 /** A row of buttons: right-aligned, or from the start. */
 export function Actions({ start, className, children }: { start?: boolean; className?: string; children: ReactNode }) {
-  return <div className={cx("actions", start && "actions--start", className)}>{children}</div>;
+  return (
+    <div className={cn("actions mt-1 flex flex-wrap items-center justify-end gap-2", start && "justify-start", className)}>
+      {children}
+    </div>
+  );
 }

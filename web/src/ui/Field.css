@@ -9,18 +9,3 @@ label.field { font-size: var(--text-sm); font-weight: var(--weight-medium); colo
 .field-label { font-size: var(--text-sm); font-weight: var(--weight-medium); color: var(--muted); }
 .field-hint { font-size: var(--text-sm); color: var(--muted); }
 .field-error { color: var(--bad); font-size: var(--text-md); margin: 0; white-space: pre-wrap; }
-
-/* Input and Textarea. */
-.input { font: var(--text-body)/1.5 var(--sans); color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-input); padding: 9px var(--sp-12); outline: none; width: 100%; }
-.input:focus { border-color: var(--focus); box-shadow: var(--shadow-focus); }
-textarea.input { resize: vertical; }
-.input--code { font-family: var(--mono); font-size: var(--text-md); line-height: 1.6; }
-
-/* MoneyInput: an input with a unit before ($) or after (min). */
-.money { display: flex; align-items: center; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-input); padding-left: var(--sp-12); }
-.money:focus-within { border-color: var(--focus); box-shadow: var(--shadow-focus); }
-.money span { color: var(--muted); font-family: var(--mono); }
-.money .input { border: 0; background: transparent; box-shadow: none; padding-left: var(--sp-6); font-family: var(--mono); }
-.money .input:focus { box-shadow: none; }
-.money--after { padding-left: 0; padding-right: var(--sp-12); }
-.money--after .input { padding-left: var(--sp-12); }

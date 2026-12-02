@@ -1,7 +1,7 @@
 import { usePoll, totalTokens, type EvalRun } from "./api";
 import { ago, duration, pct, tokens, usd } from "./format";
 import { Status } from "./Status";
-import { Card, Empty } from "./ui";
+import { Card, Empty, Hint } from "./ui";
 import "./Evals.css";
 
 const totals = (e: EvalRun) => ({
@@ -37,11 +37,13 @@ export function Evals({ project }: { project: string }) {
           {chrono.map((e, i) => {
             const t = totals(e);
             return (
-              <div key={e.id} className="bar-col" title={`${usd(t.cost)} · ${tokens(t.tokens)} tokens`}>
+              <Hint key={e.id} text={`${usd(t.cost)} · ${tokens(t.tokens)} tokens`}>
+              <div className="bar-col">
                 <span className="val">{usd(t.cost)}</span>
                 <i style={{ height: `${(t.cost / maxCost) * 100}%` }} className={i === 0 ? "base" : ""} />
                 <span className="lbl">#{i + 1}</span>
               </div>
+              </Hint>
             );
           })}
         </div>

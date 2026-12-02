@@ -1,4 +1,5 @@
 import type { ButtonHTMLAttributes } from "react";
+import { Button } from "@/components/ui/button";
 import { cx } from "./cx";
 import "./Choice.css";
 
@@ -32,5 +33,5 @@ export function Choice<T extends string>({
 
 /** One pill of a Choice, also usable alone (suggested prompts). */
 export function ChoicePill({ on, className, ...rest }: ButtonHTMLAttributes<HTMLButtonElement> & { on?: boolean }) {
-  return <button type="button" className={cx("choice-item", on && "on", className)} {...rest} />;
+  return <Button className={cx("choice-item", on && "on", className)} {...rest} />;
 }

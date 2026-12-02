@@ -20,6 +20,7 @@ import {
   ErrorBlock,
   Field,
   FieldError,
+  Hint,
   Form,
   Input,
   Kind,
@@ -69,7 +70,7 @@ export function TaskPanel({
   onChange: () => void;
 }) {
   return (
-    <Drawer onClose={onClose}>
+    <Drawer title={task?.title ?? "Card"} onClose={onClose}>
       {task ? (
         <Body key={task.id} t={task} projectName={projectName} onClose={onClose} onChange={onChange} />
       ) : (
@@ -134,15 +135,11 @@ function Body({
           </Tag>
         )}
         {agents?.review.enabled && (
-          <Pill
-            tone="ghost"
-            outline
-            compact
-            className="meta-chip"
-            title={`After the checks pass, the ${agents.review.agent} agent reads the diff (up to ${agents.review.maxRounds} rounds).`}
-          >
-            review on
-          </Pill>
+          <Hint text={`After the checks pass, the ${agents.review.agent} agent reads the diff (up to ${agents.review.maxRounds} rounds).`}>
+            <Pill tone="ghost" outline compact className="meta-chip">
+              review on
+            </Pill>
+          </Hint>
         )}
         <span className="spacer" />
         <CloseButton onClick={onClose} />
@@ -157,13 +154,11 @@ function Body({
             </Button>
           )}
           {t.column === "backlog" && (
-            <Button
-              disabled={busy || t.planning}
-              onClick={() => act("POST", "/plan")}
-              title="The planner reads the repo and rewrites this card as a spec; big requests become several cards."
-            >
-              {t.planning ? "Planning…" : "Plan with planner"}
-            </Button>
+            <Hint text="The planner reads the repo and rewrites this card as a spec; big requests become several cards.">
+              <Button disabled={busy || t.planning} onClick={() => act("POST", "/plan")}>
+                {t.planning ? "Planning…" : "Plan with planner"}
+              </Button>
+            </Hint>
           )}
           {t.column === "ready" && (
             <Button disabled={busy} onClick={() => act("PATCH", "", { column: "backlog" })}>
@@ -515,8 +510,7 @@ function Blocked({ t }: { t: Task }) {
                 <code>;</code>) is not.
               </span>
             ) : d.rule ? (
-              <button
-                type="button"
+              <Button
                 className="allow-btn"
                 aria-label={`Allow ${d.rule}`}
                 disabled={busy !== null}
@@ -529,7 +523,7 @@ function Blocked({ t }: { t: Task }) {
                     Allow <code>{d.rule}</code>
                   </>
                 )}
-              </button>
+              </Button>
             ) : (
               <span className="blocked-note">
                 Runs any command, so it is not offered. Add a narrower rule in Config.

@@ -4,7 +4,7 @@ import { tokens, usd } from "./format";
 import { go } from "./App";
 import { NewTask } from "./Dialogs";
 import { TaskPanel } from "./TaskPanel";
-import { Button, Dot, EmptyState, Pill, Pulse, Tabs, Tag, Toast } from "./ui";
+import { Button, Dot, EmptyState, Hint, Pill, Pulse, Tabs, Tag, Toast } from "./ui";
 import "./Board.css";
 
 export const COLUMNS: { id: Column; label: string; hint: string }[] = [
@@ -146,11 +146,13 @@ export function Board({
                 drop(c.id, over?.col === c.id ? over.before : null);
               }}
             >
-              <header title={c.hint}>
+              <Hint text={c.hint}>
+              <header>
                 <Dot col={c.id} />
                 <h2>{c.label}</h2>
                 <span className="count">{cards.length}</span>
               </header>
+              </Hint>
               <div className="cards">
                 {cards.map((t) => (
                   <div key={t.id}>
@@ -316,16 +318,18 @@ function WorkerStatus({ project }: { project: string }) {
   return (
     <>
       {does.length > 0 && (
-        <Pill tone="accent" outline compact className="ap-chip" title={`Autopilot ${does.join(" and ")}. Set in harn.toml under [autopilot].`}>
+        <Hint text={`Autopilot ${does.join(" and ")}. Set in harn.toml under [autopilot].`}>
+        <Pill tone="accent" outline compact className="ap-chip">
           <Pulse />
           Autopilot
         </Pill>
+        </Hint>
       )}
       {st?.hold?.kind === "usage_limit" && (
-        <Pill tone="warn" outline compact className="hold-chip" title={st.hold.reason}>
+        <Hint text={st.hold.reason}>
+        <Pill tone="warn" outline compact className="hold-chip">
           Paused by the usage limit{st.hold.until ? ` · resumes ${hhmm(st.hold.until)}` : ""}
-          <button
-            type="button"
+          <Button
             className="hold-act"
             onClick={async () => {
               await api("POST", "/api/status/resume");
@@ -333,18 +337,23 @@ function WorkerStatus({ project }: { project: string }) {
             }}
           >
             Resume now
-          </button>
+          </Button>
         </Pill>
+        </Hint>
       )}
       {st?.hold?.kind === "budget" && (
-        <Pill tone="warn" outline compact className="hold-chip" title="Change it in Settings">
+        <Hint text="Change it in Settings">
+        <Pill tone="warn" outline compact className="hold-chip">
           Budget reached · {money(st.spent24h)} of {money(st.dailyBudgetUsd)} in 24 h
         </Pill>
+        </Hint>
       )}
       {st && !st.hold && st.dailyBudgetUsd > 0 && (
-        <span className="muted small num" title="Agent spending in the last 24 hours, against the budget in Settings">
+        <Hint text="Agent spending in the last 24 hours, against the budget in Settings">
+        <span className="muted small num">
           {money(st.spent24h)} of {money(st.dailyBudgetUsd)} in 24 h
         </span>
+        </Hint>
       )}
     </>
   );

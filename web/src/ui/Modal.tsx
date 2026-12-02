@@ -1,23 +1,8 @@
-import { useEffect, type ReactNode } from "react";
+import type { ReactNode } from "react";
+import { Dialog, DialogClose, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { CloseButton } from "./Button";
-import { cx } from "./cx";
-import "./Modal.css";
 
-/** Closes on Escape and on a click outside its child. */
-function Scrim({ side, onClose, children }: { side?: boolean; onClose: () => void; children: ReactNode }) {
-  useEffect(() => {
-    const on = (e: KeyboardEvent) => e.key === "Escape" && onClose();
-    window.addEventListener("keydown", on);
-    return () => window.removeEventListener("keydown", on);
-  }, [onClose]);
-  return (
-    <div className={cx("scrim", side && "scrim--side")} onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      {children}
-    </div>
-  );
-}
-
-/** A dialog: title, close button, content. `wide` for lists and previews. */
+/** A dialog: title, close button, content. `wide` for lists and previews. Escape and a click outside close it. */
 export function Modal({
   title,
   onClose,
@@ -30,25 +15,28 @@ export function Modal({
   wide?: boolean;
 }) {
   return (
-    <Scrim onClose={onClose}>
-      <div className={cx("modal", wide && "modal--wide")} role="dialog" aria-modal="true">
-        <header>
-          <h2>{title}</h2>
-          <CloseButton onClick={onClose} />
-        </header>
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent className={wide ? "modal w-[min(720px,100%)]" : "modal"}>
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogClose asChild>
+            <CloseButton />
+          </DialogClose>
+        </DialogHeader>
         {children}
-      </div>
-    </Scrim>
+      </DialogContent>
+    </Dialog>
   );
 }
 
-/** A panel from the right edge, the whole screen on a phone. The content brings its own header. */
-export function Drawer({ onClose, children }: { onClose: () => void; children: ReactNode }) {
+/** A panel from the right edge, the whole screen on a phone. The content brings its own header; `title` names it for screen readers. */
+export function Drawer({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
   return (
-    <Scrim side onClose={onClose}>
-      <aside className="drawer" role="dialog" aria-modal="true">
+    <Dialog open onOpenChange={(open) => !open && onClose()}>
+      <DialogContent side className="drawer">
+        <DialogTitle className="sr-only">{title}</DialogTitle>
         {children}
-      </aside>
-    </Scrim>
+      </DialogContent>
+    </Dialog>
   );
 }

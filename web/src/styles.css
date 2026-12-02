@@ -1,28 +1,30 @@
 /* Base and app layout. Tokens are in ui/tokens.css, components in ui/, each screen's own styles next to it. */
 
-/* ---- reset and base ----------------------------------------------------- */
-* { box-sizing: border-box; }
-html, body { margin: 0; background: var(--bg); color: var(--text); font: var(--text-body)/1.5 var(--sans); }
-body { overflow: hidden; }
-a { color: inherit; text-decoration: none; }
-code, pre, time, .num { font-family: var(--mono); }
-code { font-size: var(--text-sm); }
-button { cursor: pointer; }
-button:disabled { cursor: default; }
-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-@keyframes fade { from { opacity: 0; } }
+/* ---- reset and base (layer base: shadcn component utilities win over it) ---- */
+@layer base {
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text); font: var(--text-body)/1.5 var(--sans); }
+  body { overflow: hidden; }
+  a { color: inherit; text-decoration: none; }
+  code, pre, time, .num { font-family: var(--mono); }
+  code { font-size: var(--text-sm); }
+  button { cursor: pointer; }
+  button:disabled { cursor: default; }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  @keyframes fade { from { opacity: 0; } }
 
-h2 { display: flex; align-items: center; gap: var(--sp-10); margin: 0 0 var(--sp-14); font-size: var(--text-lg); font-weight: var(--weight-semibold); }
-h2 .muted, h2 small { font-weight: var(--weight-regular); font-size: var(--text-sm); }
-h3 { margin: var(--sp-18) 0 var(--sp-8); font-size: var(--text-2xs); font-weight: var(--weight-semibold); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+  h2 { display: flex; align-items: center; gap: var(--sp-10); margin: 0 0 var(--sp-14); font-size: var(--text-lg); font-weight: var(--weight-semibold); }
+  h2 .muted, h2 small { font-weight: var(--weight-regular); font-size: var(--text-sm); }
+  h3 { margin: var(--sp-18) 0 var(--sp-8); font-size: var(--text-2xs); font-weight: var(--weight-semibold); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
 
-table { width: 100%; border-collapse: collapse; }
-th { text-align: left; font-size: var(--text-2xs); font-weight: var(--weight-medium); color: var(--muted); padding: 0 var(--sp-10) var(--sp-10); border-bottom: 1px solid var(--divider); }
-td { padding: 11px var(--sp-10); border-bottom: 1px solid var(--divider); vertical-align: middle; }
-tbody tr { cursor: pointer; }
-tbody tr:hover td { background: var(--surface-2); }
-tbody tr:last-child td { border-bottom: 0; }
-th:first-child, td:first-child { padding-left: var(--sp-4); }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; font-size: var(--text-2xs); font-weight: var(--weight-medium); color: var(--muted); padding: 0 var(--sp-10) var(--sp-10); border-bottom: 1px solid var(--divider); }
+  td { padding: 11px var(--sp-10); border-bottom: 1px solid var(--divider); vertical-align: middle; }
+  tbody tr { cursor: pointer; }
+  tbody tr:hover td { background: var(--surface-2); }
+  tbody tr:last-child td { border-bottom: 0; }
+  th:first-child, td:first-child { padding-left: var(--sp-4); }
+}
 
 /* ---- text utilities ----------------------------------------------------- */
 .muted { color: var(--muted); }
@@ -56,7 +58,7 @@ h2 code.muted { margin-left: auto; }
 .page-head { display: flex; align-items: center; gap: var(--sp-14); flex-wrap: wrap; margin-bottom: var(--sp-18); }
 .page-head h1 { margin: 0; font-size: var(--text-5xl); font-weight: var(--weight-semibold); letter-spacing: -0.02em; }
 .page-head > code { font-size: var(--text-xs); min-width: 0; flex: 1 1 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.page-head .tabs-pill { margin-left: auto; }
+.page-head [data-slot="tabs-list"] { margin-left: auto; }
 
 .card.offline { max-width: 520px; margin: 10vh auto 0; }
 .offline pre { background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-button); padding: var(--sp-10) var(--sp-12); font-size: var(--text-md); }

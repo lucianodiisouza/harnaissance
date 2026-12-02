@@ -1,4 +1,5 @@
 /* A run: its head, metrics, the live feed and one card per attempt and review. */
+.chips { display: flex; flex-wrap: wrap; gap: var(--sp-6); }
 .head-top { display: flex; align-items: center; gap: var(--sp-12); flex-wrap: wrap; }
 .head-top code { color: var(--muted); }
 .task-full { white-space: pre-wrap; margin: var(--sp-12) 0 0; font-size: var(--text-lg); }

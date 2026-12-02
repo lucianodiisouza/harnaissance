@@ -1,7 +1,8 @@
-import type { HTMLAttributes, ReactNode } from "react";
-import { cx } from "./cx";
+import { forwardRef, type HTMLAttributes, type ReactNode } from "react";
+import { Badge as BadgeBase } from "@/components/ui/badge";
+import { cn } from "@/lib/utils";
 import { Pulse } from "./Indicator";
-import "./Pill.css";
+import { Hint } from "./Hint";
 
 export type Tone = "ok" | "bad" | "info" | "warn" | "accent" | "neutral" | "ghost";
 
@@ -10,29 +11,31 @@ export type Tone = "ok" | "bad" | "info" | "warn" | "accent" | "neutral" | "ghos
  * `outline` draws the tone's border; `compact` sets the line height to the
  * font's own, for pills that sit in a row of text.
  */
-export function Pill({
-  tone,
-  outline,
-  compact,
-  pulse,
-  className,
-  children,
-  ...rest
-}: HTMLAttributes<HTMLSpanElement> & { tone?: Tone; outline?: boolean; compact?: boolean; pulse?: boolean }) {
+export const Pill = forwardRef<
+  HTMLSpanElement,
+  HTMLAttributes<HTMLSpanElement> & { tone?: Tone; outline?: boolean; compact?: boolean; pulse?: boolean }
+>(function Pill({ tone, outline, compact, pulse, className, children, ...rest }, ref) {
   return (
-    <span
-      className={cx("pill", tone && `pill--${tone}`, outline && "pill--outline", compact && "pill--compact", className)}
+    <BadgeBase
+      ref={ref}
+      variant="pill"
+      tone={tone ?? "none"}
+      className={cn(outline && "border", outline && !tone && "border-transparent", compact && "font-sans leading-[normal]", className)}
       {...rest}
     >
       {pulse && <Pulse current />}
       {children}
-    </span>
+    </BadgeBase>
   );
-}
+});
 
 /** A data token in mono: a model name, a tool and its count. */
 export function Chip({ size, muted, children }: { size?: "md"; muted?: boolean; children: ReactNode }) {
-  return <span className={cx("chip", size && `chip--${size}`, muted && "chip--muted")}>{children}</span>;
+  return (
+    <BadgeBase variant="chip" className={cn(size === "md" && "px-2.5 py-[3px]", muted && "text-muted-foreground")}>
+      {children}
+    </BadgeBase>
+  );
 }
 
 /** A small square label: a card's project, an agent role. */
@@ -49,16 +52,22 @@ export function Tag({
   className?: string;
   children: ReactNode;
 }) {
-  return <span className={cx("tag", `tag--${tone}`, size && `tag--${size}`, sans && "tag--sans", className)}>{children}</span>;
+  return (
+    <BadgeBase variant="tag" tone={tone} className={cn(size === "sm" && "px-[7px] py-px", sans && "font-sans", className)}>
+      {children}
+    </BadgeBase>
+  );
 }
 
 /** A count in the sidebar: warm for review, blue and pulsing for running. */
 export function Badge({ n, live }: { n: number; live?: boolean }) {
   if (!n) return null;
   return (
-    <span className={cx("badge", live && "badge--info")} title={live ? "running" : "in review"}>
-      {live && <i className="pulse" />}
-      {n}
-    </span>
+    <Hint text={live ? "running" : "in review"}>
+      <BadgeBase variant="count" className={cn(live && "bg-info-bg text-info")}>
+        {live && <i className="pulse pulse--badge" />}
+        {n}
+      </BadgeBase>
+    </Hint>
   );
 }
