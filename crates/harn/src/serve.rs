@@ -1328,8 +1328,19 @@ impl App {
             (Get, ["api", "projects"]) => self.projects(),
             (Post, ["api", "projects"]) => self.add_project(body),
             (Post, ["api", "projects", "inspect"]) => self.inspect_project(body),
+            (Patch, ["api", "projects", id]) => self.patch_project(id, body),
             (Delete, ["api", "projects", id]) => {
                 if self.reg.remove(id)? {
+                    Ok(json!({ "ok": true }))
+                } else {
+                    Err(not_found())
+                }
+            }
+            (Get, ["api", "groups"]) => self.groups(),
+            (Post, ["api", "groups"]) => self.add_group(body),
+            (Patch, ["api", "groups", id]) => self.patch_group(id, body),
+            (Delete, ["api", "groups", id]) => {
+                if self.reg.remove_group(id)? {
                     Ok(json!({ "ok": true }))
                 } else {
                     Err(not_found())
@@ -1731,6 +1742,104 @@ impl App {
             }));
         }
         Ok(json!(out))
+    }
+
+    /// Every group, with its member projects and their combined spend over
+    /// the last 24 hours.
+    fn groups(&self) -> Reply {
+        let now = crate::runlog::now_ms() as u64;
+        let all_projects = self.reg.list()?;
+        let mut out = Vec::new();
+        for g in self.reg.list_groups()? {
+            let members: Vec<&Project> = all_projects
+                .iter()
+                .filter(|p| p.group_id.as_deref() == Some(g.id.as_str()))
+                .collect();
+            let ids: Vec<String> = members.iter().map(|p| p.id.clone()).collect();
+            let spend = self.reg.spent_since_day_before_by(&ids, now)?;
+            out.push(json!({
+                "id": g.id,
+                "name": g.name,
+                "root": g.root,
+                "contextFiles": g.context_files,
+                "projects": members,
+                "spend24h": spend,
+            }));
+        }
+        Ok(json!(out))
+    }
+
+    fn add_group(&self, body: &str) -> Reply {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct B {
+            name: String,
+            root: Option<String>,
+            #[serde(default)]
+            project_ids: Vec<String>,
+        }
+        let b: B = parse(body)?;
+        let root = b
+            .root
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(expand_home);
+        let g = self
+            .reg
+            .add_group(&b.name, root.as_deref(), &b.project_ids)
+            .map_err(|e| bad(format!("{e:#}")))?;
+        Ok(json!(g))
+    }
+
+    fn patch_group(&self, id: &str, body: &str) -> Reply {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct B {
+            name: Option<String>,
+            /// Empty string clears it.
+            root: Option<String>,
+            context_files: Option<Vec<String>>,
+        }
+        let b: B = parse(body)?;
+        let root = b.root.map(|r| {
+            let r = r.trim();
+            if r.is_empty() {
+                None
+            } else {
+                Some(expand_home(r))
+            }
+        });
+        let g = self
+            .reg
+            .update_group(
+                id,
+                b.name.as_deref(),
+                root.as_ref().map(|o| o.as_deref()),
+                b.context_files,
+            )
+            .map_err(|e| bad(format!("{e:#}")))?;
+        Ok(json!(g))
+    }
+
+    fn patch_project(&self, id: &str, body: &str) -> Reply {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct B {
+            /// Empty string clears it.
+            group_id: Option<String>,
+        }
+        let b: B = parse(body)?;
+        let p = self.project(id)?;
+        let Some(gid) = b.group_id else {
+            return Ok(json!(p));
+        };
+        let gid = Some(gid).filter(|g| !g.is_empty());
+        let updated = self
+            .reg
+            .set_project_group(&p.id, gid.as_deref())
+            .map_err(|e| bad(format!("{e:#}")))?;
+        Ok(json!(updated))
     }
 
     fn add_project(&self, body: &str) -> Reply {
@@ -3182,6 +3291,7 @@ mod tests {
             id: "p".into(),
             name: "p".into(),
             path,
+            group_id: None,
         };
         std::fs::write(
             home.path().join("projects.json"),
@@ -3371,6 +3481,63 @@ mod tests {
         let (_home, app) = test_app();
         let Fail(code, _) = fail(app.merge_task("nope"));
         assert_eq!(code, 404);
+    }
+
+    #[test]
+    fn groups_round_trip_members_and_spend() {
+        let (_home, app) = test_app();
+        let repo = crate::git::tests::temp_repo();
+        let p2 = app.reg.add(repo.path(), Some("other")).unwrap();
+        app.reg.spend(&p2.id, "run", 1.5).unwrap();
+
+        let (code, v) = app.handle(
+            &Method::Post,
+            "/api/groups",
+            &json!({ "name": "My Product", "projectIds": [p2.id] }).to_string(),
+        );
+        assert_eq!(code, 200, "{v}");
+        let gid = v["id"].as_str().unwrap().to_string();
+        assert_eq!(v["name"], "My Product");
+
+        let (code, v) = app.handle(&Method::Get, "/api/groups", "");
+        assert_eq!(code, 200);
+        let groups = v.as_array().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["projects"].as_array().unwrap().len(), 1);
+        assert!((groups[0]["spend24h"].as_f64().unwrap() - 1.5).abs() < 1e-9);
+
+        let (code, v) = app.handle(
+            &Method::Patch,
+            &format!("/api/groups/{gid}"),
+            &json!({ "name": "Renamed" }).to_string(),
+        );
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["name"], "Renamed");
+
+        // "p" (from test_app) can join the renamed group through the
+        // project-patch route, and leave it the same way.
+        let (code, v) = app.handle(
+            &Method::Patch,
+            "/api/projects/p",
+            &json!({ "groupId": gid }).to_string(),
+        );
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["groupId"], gid);
+        let (code, v) = app.handle(
+            &Method::Patch,
+            "/api/projects/p",
+            &json!({ "groupId": "" }).to_string(),
+        );
+        assert_eq!(code, 200, "{v}");
+        assert!(v["groupId"].is_null());
+
+        let (code, _) = app.handle(&Method::Delete, &format!("/api/groups/{gid}"), "");
+        assert_eq!(code, 200);
+        let (_, v) = app.handle(&Method::Get, "/api/groups", "");
+        assert!(v.as_array().unwrap().is_empty());
+        // The project stays registered, just without a group.
+        let still = app.reg.get(&p2.id).unwrap().unwrap();
+        assert_eq!(still.group_id, None);
     }
 
     #[test]
