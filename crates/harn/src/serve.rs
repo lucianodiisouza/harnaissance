@@ -1328,6 +1328,8 @@ impl App {
             (Get, ["api", "projects"]) => self.projects(),
             (Post, ["api", "projects"]) => self.add_project(body),
             (Post, ["api", "projects", "inspect"]) => self.inspect_project(body),
+            (Get, ["api", "groups"]) => Ok(json!(self.reg.list_groups()?)),
+            (Post, ["api", "groups"]) => self.add_group(body),
             (Delete, ["api", "projects", id]) => {
                 if self.reg.remove(id)? {
                     Ok(json!({ "ok": true }))
@@ -1335,6 +1337,7 @@ impl App {
                     Err(not_found())
                 }
             }
+            (Patch, ["api", "projects", id]) => self.patch_project(id, body),
             (Get, ["api", "projects", id, "config"]) => {
                 let p = self.project(id)?;
                 let text =
@@ -1722,7 +1725,7 @@ impl App {
                 .map(|c| c.board.prefix)
                 .unwrap_or_default();
             out.push(json!({
-                "id": p.id, "name": p.name, "path": p.path, "prefix": prefix,
+                "id": p.id, "name": p.name, "path": p.path, "prefix": prefix, "groupId": p.group_id,
                 "counts": {
                     "backlog": count(Column::Backlog), "ready": count(Column::Ready),
                     "running": count(Column::Running), "review": count(Column::Review),
@@ -1766,6 +1769,47 @@ impl App {
         v["wroteToml"] = json!(wrote_toml);
         v["indexed"] = json!({ "files": stats.files, "symbols": stats.symbols });
         Ok(v)
+    }
+
+    /// "Add as group": registers every repo under a non-git folder as its
+    /// own project, plus the group tying them together.
+    fn add_group(&self, body: &str) -> Reply {
+        #[derive(Deserialize)]
+        struct B {
+            root: String,
+            name: Option<String>,
+            repos: Vec<String>,
+        }
+        let b: B = parse(body)?;
+        let root = expand_home(b.root.trim());
+        let repos: Vec<PathBuf> = b.repos.iter().map(|r| expand_home(r.trim())).collect();
+        let (group, members) = self
+            .reg
+            .add_group(&root, b.name.as_deref(), &repos)
+            .map_err(|e| bad(format!("{e:#}")))?;
+        for p in &members {
+            crate::git::exclude_harn_dir(&p.path)?;
+            Board::open(&p.path).backfill()?;
+            crate::index::update(&p.path)?;
+        }
+        Ok(json!({ "group": group, "projects": members }))
+    }
+
+    /// `groupId` can be set to `null` on purpose (leave the group), so a raw
+    /// `serde_json::Value` is used to tell "absent" apart from "null".
+    fn patch_project(&self, id: &str, body: &str) -> Reply {
+        let raw: serde_json::Value = parse(body)?;
+        let group_id = match raw.get("groupId") {
+            Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) => Some(s.clone()),
+            Some(_) => return Err(bad("groupId must be a string or null")),
+            None => return Err(bad("groupId is required")),
+        };
+        let p = self
+            .reg
+            .set_project_group(id, group_id.as_deref())
+            .map_err(|e| bad(format!("{e:#}")))?;
+        Ok(json!(p))
     }
 
     /// Repositories in the usual code folders, each with the project it is
@@ -3182,6 +3226,7 @@ mod tests {
             id: "p".into(),
             name: "p".into(),
             path,
+            group_id: None,
         };
         std::fs::write(
             home.path().join("projects.json"),

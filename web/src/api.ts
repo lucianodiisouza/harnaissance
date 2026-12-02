@@ -111,8 +111,6 @@ export type Task = {
   dependsOn: string[];
   /** 1-based position among this project's Ready cards; null off the Ready column. */
   queuePosition: number | null;
-  /** Repo-relative file or folder paths this card is expected to change. */
-  touches: string[];
 };
 
 export type AgentProfile = {
@@ -137,10 +135,25 @@ export type Project = {
   /** The card prefix from harn.toml's [board]; empty for #12. */
   prefix: string;
   counts: Record<Column, number>;
+  /** The group this project belongs to, if any. */
+  groupId: string | null;
   /** Only in the answer to adding a project. */
   wroteToml?: boolean;
   indexed?: { files: number; symbols: number };
 };
+
+/** A folder holding several repos registered as one product, added in one step from "Add as group". */
+export type Group = { id: string; name: string; root: string };
+
+/** "Add as group": registers every repo under `root` plus the group tying them together. */
+export async function addGroup(root: string, name: string | null, repos: string[]): Promise<{ group: Group; projects: Project[] }> {
+  return api("POST", "/api/groups", { root, name, repos });
+}
+
+/** Joins (`groupId`) or leaves (`null`) a group. */
+export async function setProjectGroup(id: string, groupId: string | null): Promise<Project> {
+  return api("PATCH", `/api/projects/${encodeURIComponent(id)}`, { groupId });
+}
 
 export type Settings = {
   maxParallel: number;

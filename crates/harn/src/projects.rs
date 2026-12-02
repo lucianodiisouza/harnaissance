@@ -24,6 +24,20 @@ pub struct Project {
     pub id: String,
     pub name: String,
     pub path: PathBuf,
+    /// The [`Group`] this project belongs to, if any.
+    #[serde(rename = "groupId", default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+}
+
+/// A folder holding several repos (e.g. a product split into services),
+/// registered in one step from "Add as group". Its members are ordinary
+/// [`Project`]s whose `group_id` points back at it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Group {
+    pub id: String,
+    pub name: String,
+    pub root: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -202,16 +216,17 @@ impl Registry {
         match &self.backend {
             Backend::File => read_json(&self.home.join("projects.json")),
             Backend::Postgres(client) => {
-                let rows = client
-                    .lock()
-                    .unwrap()
-                    .query("SELECT id, name, path FROM projects ORDER BY id", &[])?;
+                let rows = client.lock().unwrap().query(
+                    "SELECT id, name, path, group_id FROM projects ORDER BY id",
+                    &[],
+                )?;
                 Ok(rows
                     .into_iter()
                     .map(|r| Project {
                         id: r.get(0),
                         name: r.get(1),
                         path: PathBuf::from(r.get::<_, String>(2)),
+                        group_id: r.get(3),
                     })
                     .collect())
             }
@@ -251,6 +266,7 @@ impl Registry {
             id,
             name,
             path: root,
+            group_id: None,
         };
         match &self.backend {
             Backend::File => {
@@ -260,8 +276,13 @@ impl Registry {
             }
             Backend::Postgres(client) => {
                 client.lock().unwrap().execute(
-                    "INSERT INTO projects (id, name, path) VALUES ($1, $2, $3)",
-                    &[&p.id, &p.name, &p.path.to_string_lossy().into_owned()],
+                    "INSERT INTO projects (id, name, path, group_id) VALUES ($1, $2, $3, $4)",
+                    &[
+                        &p.id,
+                        &p.name,
+                        &p.path.to_string_lossy().into_owned(),
+                        &p.group_id,
+                    ],
                 )?;
             }
         }
@@ -287,6 +308,129 @@ impl Registry {
                     .unwrap()
                     .execute("DELETE FROM projects WHERE id = $1", &[&id])?;
                 Ok(n > 0)
+            }
+        }
+    }
+
+    pub fn list_groups(&self) -> Result<Vec<Group>> {
+        match &self.backend {
+            Backend::File => read_json(&self.home.join("groups.json")),
+            Backend::Postgres(client) => {
+                let rows = client
+                    .lock()
+                    .unwrap()
+                    .query("SELECT id, name, root FROM groups ORDER BY id", &[])?;
+                Ok(rows
+                    .into_iter()
+                    .map(|r| Group {
+                        id: r.get(0),
+                        name: r.get(1),
+                        root: PathBuf::from(r.get::<_, String>(2)),
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    pub fn get_group(&self, id: &str) -> Result<Option<Group>> {
+        Ok(self.list_groups()?.into_iter().find(|g| g.id == id))
+    }
+
+    /// Registers every repo in `repos` (reusing [`Self::add`]) and a new
+    /// [`Group`] over `root`, then points each new project's `group_id` at
+    /// it. Used by "Add as group": a non-git folder whose children are
+    /// repos, added in one step.
+    pub fn add_group(
+        &self,
+        root: &Path,
+        name: Option<&str>,
+        repos: &[PathBuf],
+    ) -> Result<(Group, Vec<Project>)> {
+        if repos.is_empty() {
+            bail!("a group needs at least one repository");
+        }
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let name = name
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| {
+                root.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "group".into())
+            });
+        let existing = self.list_groups()?;
+        let base = slugify(&name);
+        let mut id = base.clone();
+        let mut n = 1;
+        while existing.iter().any(|g| g.id == id) {
+            n += 1;
+            id = format!("{base}-{n}");
+        }
+        let group = Group { id, name, root };
+        let projects: Vec<Project> = repos
+            .iter()
+            .map(|repo| self.add(repo, None))
+            .collect::<Result<_>>()?;
+        match &self.backend {
+            Backend::File => {
+                let mut all = existing;
+                all.push(group.clone());
+                write_json(&self.home.join("groups.json"), &all)?;
+            }
+            Backend::Postgres(client) => {
+                client.lock().unwrap().execute(
+                    "INSERT INTO groups (id, name, root) VALUES ($1, $2, $3)",
+                    &[
+                        &group.id,
+                        &group.name,
+                        &group.root.to_string_lossy().into_owned(),
+                    ],
+                )?;
+            }
+        }
+        let updated: Vec<Project> = projects
+            .iter()
+            .map(|p| self.set_project_group(&p.id, Some(&group.id)))
+            .collect::<Result<_>>()?;
+        Ok((group, updated))
+    }
+
+    /// Adds or removes a project from a group. `group_id: None` removes it.
+    pub fn set_project_group(&self, id: &str, group_id: Option<&str>) -> Result<Project> {
+        if let Some(gid) = group_id {
+            if self.get_group(gid)?.is_none() {
+                bail!("no such group: {gid}");
+            }
+        }
+        match &self.backend {
+            Backend::File => {
+                let mut all = self.list()?;
+                let p = all
+                    .iter_mut()
+                    .find(|p| p.id == id)
+                    .ok_or_else(|| anyhow::anyhow!("no such project: {id}"))?;
+                p.group_id = group_id.map(String::from);
+                let updated = p.clone();
+                write_json(&self.home.join("projects.json"), &all)?;
+                Ok(updated)
+            }
+            Backend::Postgres(client) => {
+                let row = client
+                    .lock()
+                    .unwrap()
+                    .query_opt(
+                        "UPDATE projects SET group_id = $1 WHERE id = $2 \
+                         RETURNING id, name, path, group_id",
+                        &[&group_id, &id],
+                    )?
+                    .ok_or_else(|| anyhow::anyhow!("no such project: {id}"))?;
+                Ok(Project {
+                    id: row.get(0),
+                    name: row.get(1),
+                    path: PathBuf::from(row.get::<_, String>(2)),
+                    group_id: row.get(3),
+                })
             }
         }
     }
@@ -452,7 +596,7 @@ impl Registry {
             client
                 .lock()
                 .unwrap()
-                .batch_execute("TRUNCATE projects, settings, spend")?;
+                .batch_execute("TRUNCATE projects, groups, settings, spend")?;
         }
         Ok(())
     }
@@ -494,6 +638,45 @@ mod tests {
         assert!(!reg.remove("my-app").unwrap());
         let not_repo = tempfile::tempdir().unwrap();
         assert!(reg.add(not_repo.path(), None).is_err());
+    }
+
+    #[test]
+    fn add_group_registers_members_and_can_be_left() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Registry::new(home.path().to_path_buf());
+        let a = crate::git::tests::temp_repo();
+        let b = crate::git::tests::temp_repo();
+        let folder = tempfile::tempdir().unwrap();
+
+        let (group, members) = reg
+            .add_group(
+                folder.path(),
+                Some("Product"),
+                &[a.path().to_path_buf(), b.path().to_path_buf()],
+            )
+            .unwrap();
+        assert_eq!(group.id, "product");
+        assert_eq!(members.len(), 2);
+        assert!(members
+            .iter()
+            .all(|p| p.group_id.as_deref() == Some("product")));
+        assert_eq!(reg.get_group("product").unwrap(), Some(group));
+
+        let left = reg.set_project_group(&members[0].id, None).unwrap();
+        assert_eq!(left.group_id, None);
+        let listed = reg.list().unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .find(|p| p.id == members[0].id)
+                .unwrap()
+                .group_id,
+            None
+        );
+
+        assert!(reg.set_project_group(&members[0].id, Some("nope")).is_err());
+        assert!(reg.set_project_group("nope", Some("product")).is_err());
+        assert!(reg.add_group(folder.path(), None, &[]).is_err());
     }
 
     #[test]

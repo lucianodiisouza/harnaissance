@@ -23,12 +23,15 @@ export function PickRepo({
   onPick,
   onOpen,
   onCancel,
+  onPickGroup,
 }: {
   busy: boolean;
   error: string | null;
   onPick: (path: string) => void;
   onOpen: (projectId: string) => void;
   onCancel: () => void;
+  /** Registers every repo directly under a non-git folder as a group, in one step. */
+  onPickGroup?: (root: string, repos: string[]) => void;
 }) {
   const [repos, setRepos] = useState<Repo[] | null>(null);
   const [home, setHome] = useState("");
@@ -142,6 +145,16 @@ export function PickRepo({
             {browse.isRepo && (
               <Button variant="primary" size="sm" disabled={busy} onClick={() => onPick(browse.path)}>
                 Use this one
+              </Button>
+            )}
+            {!browse.isRepo && onPickGroup && browse.dirs.some((d) => d.isRepo) && (
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={busy}
+                onClick={() => onPickGroup!(browse.path, browse.dirs.filter((d) => d.isRepo).map((d) => d.path))}
+              >
+                Add as group
               </Button>
             )}
           </div>

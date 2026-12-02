@@ -1,9 +1,21 @@
 import { useEffect, useState } from "react";
-import { api, useAgents } from "./api";
-import { Actions, Button, Card, Choice, CodeBlock, ConfirmButton, Field, FieldError, Input, MoneyInput, Textarea } from "./ui";
+import { api, setProjectGroup, useAgents, type Group } from "./api";
+import { Actions, Button, Card, Choice, CodeBlock, ConfirmButton, Field, FieldError, Input, MoneyInput, Picker, Textarea } from "./ui";
 import "./Config.css";
 
-export function ConfigPage({ project, onRemoved }: { project: string; onRemoved: () => void }) {
+export function ConfigPage({
+  project,
+  groupId,
+  onRemoved,
+  onChanged,
+}: {
+  project: string;
+  /** The group this project is in, if any. */
+  groupId: string | null;
+  onRemoved: () => void;
+  /** Called after the project's group membership changes. */
+  onChanged: () => void;
+}) {
   const url = `/api/projects/${encodeURIComponent(project)}/config`;
   const [text, setText] = useState<string | null>(null);
   const [saved, setSaved] = useState("");
@@ -92,6 +104,7 @@ model = "sonnet"
 enabled = true                    # the reviewer reads the diff after the checks
 max_rounds = 1`}</CodeBlock>
       </Card>
+      <GroupCard project={project} groupId={groupId} onChanged={onChanged} />
       <Card>
         <h2>Remove project</h2>
         <p className="muted small">harn forgets this project. The repository and its .harn/ folder stay where they are.</p>
@@ -107,6 +120,53 @@ max_rounds = 1`}</CodeBlock>
         </Actions>
       </Card>
     </div>
+  );
+}
+
+/** Join or leave a [`Group`], from the project's own settings. */
+function GroupCard({ project, groupId, onChanged }: { project: string; groupId: string | null; onChanged: () => void }) {
+  const [groups, setGroups] = useState<Group[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    api<Group[]>("GET", "/api/groups").then(setGroups, () => setGroups([]));
+  }, []);
+  const current = groups?.find((g) => g.id === groupId);
+  const set = async (id: string) => {
+    setError(null);
+    try {
+      await setProjectGroup(project, id || null);
+      onChanged();
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+  return (
+    <Card>
+      <h2>
+        Group <span className="muted">bundles this project with others added as the same product</span>
+      </h2>
+      {groups && groups.length > 0 ? (
+        <Field label="Group" as="div">
+          <Picker
+            label="Group"
+            bare
+            value={groupId ?? ""}
+            onChange={set}
+            options={[{ value: "", label: "None" }, ...groups.map((g) => ({ value: g.id, label: g.name }))]}
+          />
+        </Field>
+      ) : (
+        <p className="muted small">
+          No groups yet. Add a non-git folder of repos as one from the project picker's "Add as group".
+        </p>
+      )}
+      {current && (
+        <p className="muted small">
+          In <code>{current.root}</code>.
+        </p>
+      )}
+      {error && <FieldError>{error}</FieldError>}
+    </Card>
   );
 }
 
@@ -251,7 +311,7 @@ function KnobsForm({ project, tomlDirty, onSaved }: { project: string; tomlDirty
         <Field label="Standing goal" optional="none">
           <Textarea
             rows={2}
-            placeholder='e.g. "Keep the eval suite's cost going down"'
+            placeholder="e.g. &quot;Keep the eval suite's cost going down&quot;"
             value={k.goal}
             onChange={(e) => set({ goal: e.target.value })}
           />

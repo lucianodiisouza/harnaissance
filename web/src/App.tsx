@@ -110,7 +110,12 @@ export function App() {
             {route.view === "chat" && route.project !== "all" ? (
               <Chat project={route.project} session={route.arg} />
             ) : route.view === "config" ? (
-              <ConfigPage project={route.project} onRemoved={() => { projects.reload(); go("#/"); }} />
+              <ConfigPage
+                project={route.project}
+                groupId={current?.groupId ?? null}
+                onRemoved={() => { projects.reload(); go("#/"); }}
+                onChanged={projects.reload}
+              />
             ) : route.view === "evals" ? (
               <Evals project={route.project} />
             ) : (
@@ -137,6 +142,12 @@ export function App() {
               .filter(Boolean)
               .join(" and ");
             setNotice(`Added ${p.name}${done ? `: ${done}` : ""}. Create a card, or ask in Chat.`);
+          }}
+          onAddedGroup={(ps) => {
+            setDialog(null);
+            projects.reload();
+            if (ps[0]) go(`#/p/${encodeURIComponent(ps[0].id)}`);
+            setNotice(`Added ${ps.length} repositories as a group: ${ps.map((p) => p.name).join(", ")}.`);
           }}
         />
       )}

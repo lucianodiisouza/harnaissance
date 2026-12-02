@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { PickRepo } from "./PickRepo";
-import { api, useAgents, usePoll, type Column, type Priority, type Project, type ServerInfo, type Settings, type Task } from "./api";
+import { addGroup, api, useAgents, usePoll, type Column, type Priority, type Project, type ServerInfo, type Settings, type Task } from "./api";
 import { cardRef, PRIORITIES } from "./cards";
 import { Actions, Button, Choice, CodeBlock, ErrorBlock, Field, FieldError, Form, FormSep, Hint, Input, List, Modal, MoneyInput, Picker, Textarea } from "./ui";
 import { subscribeToPush, unsubscribeFromPush } from "./push";
@@ -138,7 +138,16 @@ const count = (n: number, one: string, many = one + "s") => `${n.toLocaleString(
  * start from), then add it, which writes that harn.toml and builds the map
  * agents read.
  */
-export function AddProject({ onClose, onAdded }: { onClose: () => void; onAdded: (p: Project) => void }) {
+export function AddProject({
+  onClose,
+  onAdded,
+  onAddedGroup,
+}: {
+  onClose: () => void;
+  onAdded: (p: Project) => void;
+  /** Called instead of `onAdded` after "Add as group" registers every repo under a folder at once. */
+  onAddedGroup?: (projects: Project[]) => void;
+}) {
   const [name, setName] = useState("");
   const [found, setFound] = useState<Found | null>(null);
   const [toml, setToml] = useState("");
@@ -151,12 +160,19 @@ export function AddProject({ onClose, onAdded }: { onClose: () => void; onAdded:
         setFound(f);
         setToml(f.toml);
       });
+    const pickGroup = (root: string, repos: string[]) =>
+      run(async () => {
+        const r = await addGroup(root, null, repos);
+        onClose();
+        onAddedGroup?.(r.projects);
+      });
     return (
       <Modal title="Add project" onClose={onClose} wide>
         <PickRepo
           busy={busy}
           error={error}
           onPick={look}
+          onPickGroup={onAddedGroup ? pickGroup : undefined}
           onOpen={(id) => {
             onClose();
             window.location.hash = `#/p/${encodeURIComponent(id)}`;

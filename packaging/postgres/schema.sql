@@ -11,11 +11,25 @@
 -- (CREATE TABLE IF NOT EXISTS), so applying this file first is optional,
 -- not required, before pointing harn at a fresh database.
 
-CREATE TABLE IF NOT EXISTS projects (
+-- A folder holding several repos registered as one product ("Add as
+-- group"); a project's group_id points back here.
+CREATE TABLE IF NOT EXISTS groups (
     id   TEXT PRIMARY KEY,
     name TEXT NOT NULL,
-    path TEXT NOT NULL
+    root TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS projects (
+    id       TEXT PRIMARY KEY,
+    name     TEXT NOT NULL,
+    path     TEXT NOT NULL,
+    group_id TEXT REFERENCES groups(id)
+);
+
+-- `CREATE TABLE IF NOT EXISTS` above is a no-op on a `projects` table that
+-- already exists (every VPS-mode deployment from before groups), so the
+-- column needs its own migration too.
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS group_id TEXT REFERENCES groups(id);
 
 -- A single row (id = 1): server-wide settings, same shape as settings.json.
 CREATE TABLE IF NOT EXISTS settings (
