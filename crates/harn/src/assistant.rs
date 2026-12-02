@@ -305,7 +305,7 @@ pub fn board_snapshot(tasks: &[Task], live: &dyn Fn(&Task) -> Option<String>) ->
     out
 }
 
-fn col_name(c: Column) -> &'static str {
+pub(crate) fn col_name(c: Column) -> &'static str {
     match c {
         Column::Backlog => "Backlog",
         Column::Ready => "Ready",

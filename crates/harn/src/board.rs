@@ -265,6 +265,16 @@ pub fn depends_on_cycle<'a>(
     )
 }
 
+/// The first non-empty line of a spec body's `## Goal` section, if any.
+pub fn goal_line(body: &str) -> Option<String> {
+    let mut lines = body.lines();
+    lines.find(|l| l.trim() == "## Goal")?;
+    lines
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_string)
+}
+
 /// An epic's work: (done, total) over the cards below it that are not epics.
 pub fn progress(all: &[Task], id: &str) -> (usize, usize) {
     let work: Vec<&Task> = descendants(all, id)
@@ -695,6 +705,13 @@ mod tests {
         empty.kind = Kind::Epic;
         board.save(&mut empty).unwrap();
         assert!(board.close_epics().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reads_the_first_goal_line() {
+        let body = "## Goal\nDo the thing.\n\n## Context\nSome context.";
+        assert_eq!(goal_line(body), Some("Do the thing.".to_string()));
+        assert_eq!(goal_line("## Context\nno goal section"), None);
     }
 
     #[test]
