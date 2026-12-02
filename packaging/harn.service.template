@@ -1,0 +1,14 @@
+[Unit]
+Description=Harnaissance: orchestrator for coding agents
+After=network.target
+
+[Service]
+ExecStart=__HARN_BIN__ serve
+WorkingDirectory=__HARN_HOME__
+Environment=PATH=__HARN_PATH__
+Restart=on-failure
+StandardOutput=append:__HARN_LOG__
+StandardError=append:__HARN_LOG__
+
+[Install]
+WantedBy=default.target

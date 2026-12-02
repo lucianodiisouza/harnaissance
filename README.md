@@ -176,6 +176,27 @@ Limits that keep it safe to leave running:
 
 The board shows an Autopilot chip on projects that have it, and whatever is holding the worker back.
 
+## Running `harn serve` as a service
+
+```sh
+harn service install    # start now, and on every login/boot; restarts on crash
+harn service uninstall  # stop it and remove the unit
+```
+
+On macOS this writes `~/Library/LaunchAgents/com.harnaissance.harn.plist` (`RunAtLoad` and `KeepAlive` both true) and loads it with `launchctl`. Check it with:
+
+```sh
+launchctl list | grep harn
+```
+
+On Linux this writes a systemd **user** unit at `~/.config/systemd/user/harn.service` (`Restart=on-failure`) and enables it with `systemctl --user`. Check it with:
+
+```sh
+systemctl --user status harn
+```
+
+Either way `harn serve`'s output goes to `~/.harn/serve.log` (override the data directory with `HARN_HOME`, which moves the log with it); on Linux you can also use `journalctl --user -u harn`. `harn service install` uses whichever `harn` binary is currently running and a `PATH` wide enough to find `claude` (your shell's `PATH` plus the common install locations), so install it by running the same `harn` you use from the terminal. `harn service uninstall` stops the process and removes the unit file; it leaves `~/.harn` and your projects untouched.
+
 ## Agents
 
 A card can be given a role. Roles are profiles in `harn.toml`; each one changes what the agent gets and may do, not how it talks:
