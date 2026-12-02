@@ -1,6 +1,8 @@
 //! The PR inbox against a faked `gh` CLI: cards with a PR show GitHub's
 //! status across two projects, and merging one moves it to Done.
 
+#![cfg(unix)]
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;

@@ -1,5 +1,6 @@
 //! End-to-end `harn run` against a fake agent script, so the whole loop
 //! (worktree, retry with feedback, commit, log) runs without network.
+#![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;

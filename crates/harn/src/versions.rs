@@ -6,7 +6,15 @@
 //! broken build or a failing check can never take the running service down
 //! with it. [`rollback`] swaps `current` back to `previous` by hand.
 
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
+
+/// `current`/`previous` point at version folders: a directory symlink on
+/// Windows (which needs Developer Mode or admin rights to create).
+#[cfg(windows)]
+fn symlink(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_dir(src, dst)
+}
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -218,7 +226,8 @@ pub fn gate_and_swap_revision(
     outcome
 }
 
-#[cfg(test)]
+// The fake builds and agents are `#!/bin/sh` scripts.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use anyhow::bail;

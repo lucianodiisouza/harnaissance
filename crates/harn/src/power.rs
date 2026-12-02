@@ -72,7 +72,8 @@ impl Drop for Hold {
     }
 }
 
-#[cfg(test)]
+// The fake `caffeinate` is a `#!/bin/sh` script.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
