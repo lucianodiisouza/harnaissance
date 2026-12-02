@@ -17,6 +17,7 @@ use crate::assistant::{self, Action, Sessions};
 use crate::board::{self, Board, ChatEntry, Column, Kind, Task};
 use crate::config::{self, Config};
 use crate::git;
+use crate::inbox;
 use crate::land;
 use crate::planner;
 use crate::projects::{Project, Registry, Settings};
@@ -63,6 +64,8 @@ pub struct App {
     pushes: Mutex<HashMap<String, PushRun>>,
     /// Holds the machine awake while `running` is non-empty.
     power: Mutex<crate::power::Hold>,
+    /// GitHub's state of each card's PR, cached for a short TTL.
+    inbox: inbox::Cache,
 }
 
 /// A project's push to its remote: running now, or how the last one ended.
@@ -134,6 +137,7 @@ impl App {
             this: std::sync::OnceLock::new(),
             pushes: Mutex::new(HashMap::new()),
             power: Mutex::new(crate::power::Hold::default()),
+            inbox: inbox::Cache::default(),
         });
         let _ = app.this.set(Arc::downgrade(&app));
         app
@@ -1182,6 +1186,8 @@ impl App {
                     .map_err(|e| bad(format!("{e:#}")))?;
                 Ok(json!(s))
             }
+            (Get, ["api", "inbox"]) => self.inbox(),
+            (Post, ["api", "inbox", id, "merge"]) => self.merge_pr(id),
             (Get, ["api", "tasks"]) => self.tasks(query_param(query, "project").as_deref()),
             (Post, ["api", "tasks"]) => self.create_task(body),
             (Get, ["api", "tasks", id]) => Ok(json!(self.task(id)?.2)),
@@ -1380,6 +1386,44 @@ impl App {
         }
         out.sort_by(|a, b| a.0.total_cmp(&b.0));
         Ok(json!(out.into_iter().map(|(_, v)| v).collect::<Vec<_>>()))
+    }
+
+    /// Every card across every project with an open PR of harn's, waiting on
+    /// GitHub (checks, review, merge), newest-ordered-card first.
+    fn inbox(&self) -> Reply {
+        let mut out = Vec::new();
+        for p in self.reg.list()? {
+            let tasks = Board::open(&p.path).list()?;
+            for t in tasks {
+                let Some(url) = t.pr_url.clone() else {
+                    continue;
+                };
+                if t.column == Column::Done {
+                    continue;
+                }
+                let status = self.inbox.get(&url, || inbox::fetch(&url)).ok();
+                let mut v = json!(t);
+                // `project` already names the project id; add its name too.
+                v["projectName"] = json!(p.name);
+                v["pr"] = json!(status);
+                out.push((t.order, v));
+            }
+        }
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Ok(json!(out.into_iter().map(|(_, v)| v).collect::<Vec<_>>()))
+    }
+
+    /// Squash-merges a card's PR on GitHub, then marks the card done.
+    fn merge_pr(&self, id: &str) -> Reply {
+        let _g = self.lock.lock().unwrap();
+        let (_p, board, mut t) = self.task(id)?;
+        let url = t
+            .pr_url
+            .clone()
+            .ok_or_else(|| conflict("this card has no PR"))?;
+        inbox::merge(&url).map_err(|e| conflict(format!("{e:#}")))?;
+        inbox::mark_merged(&board, &mut t)?;
+        Ok(json!(t))
     }
 
     fn create_task(&self, body: &str) -> Reply {

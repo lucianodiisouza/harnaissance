@@ -11,6 +11,7 @@ pub mod context;
 pub mod eval;
 pub mod feed;
 pub mod git;
+pub mod inbox;
 pub mod index;
 pub mod inspect;
 pub mod land;

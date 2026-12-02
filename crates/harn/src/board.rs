@@ -136,6 +136,9 @@ pub struct Task {
     /// Other cards on this board that must be Done before this one runs.
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// The GitHub PR harn opened for this card, once it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
 }
 
 impl Task {
@@ -169,6 +172,7 @@ impl Task {
             priority: DEFAULT_PRIORITY,
             kind: Kind::Task,
             depends_on: Vec::new(),
+            pr_url: None,
         }
     }
 
