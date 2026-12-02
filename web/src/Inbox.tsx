@@ -1,16 +1,27 @@
+import { useState } from "react";
 import { api, usePoll, type InboxRow } from "./api";
-import { Card, ConfirmButton, Empty, Pill } from "./ui";
+import { Card, ConfirmButton, Empty, FieldError, Pill } from "./ui";
 import { go } from "./App";
 
 export function Inbox() {
   const { data, error, reload } = usePoll<InboxRow[]>("/api/inbox", 5000);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [errors, setErrors] = useState<Record<string, string>>({});
   if (!data) return <p className="muted">{error ?? "Loading…"}</p>;
   if (data.length === 0)
     return <Empty card>No open harn PRs right now. Cards with a pull request show up here once they're in Review.</Empty>;
 
   const merge = async (row: InboxRow) => {
-    await api("POST", `/api/inbox/${encodeURIComponent(row.taskId)}/merge`);
-    reload();
+    setBusy(row.taskId);
+    setErrors((e) => ({ ...e, [row.taskId]: "" }));
+    try {
+      await api("POST", `/api/inbox/${encodeURIComponent(row.taskId)}/merge`);
+      reload();
+    } catch (e) {
+      setErrors((prev) => ({ ...prev, [row.taskId]: (e as Error).message }));
+    } finally {
+      setBusy(null);
+    }
   };
 
   return (
@@ -28,7 +39,12 @@ export function Inbox() {
             </span>
             <span className="spacer" />
             {row.checksOk ? (
-              <ConfirmButton label="Approve & merge" question={`Merge "${row.title}"?`} onConfirm={() => merge(row)} />
+              <ConfirmButton
+                label="Approve & merge"
+                question={`Merge "${row.title}"?`}
+                onConfirm={() => merge(row)}
+                disabled={busy === row.taskId}
+              />
             ) : (
               <Pill tone="bad">checks failing</Pill>
             )}
@@ -40,6 +56,7 @@ export function Inbox() {
               </Pill>
             ))}
           </div>
+          {errors[row.taskId] && <FieldError>{errors[row.taskId]}</FieldError>}
         </Card>
       ))}
     </>
