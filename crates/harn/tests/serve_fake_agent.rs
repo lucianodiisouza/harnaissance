@@ -780,6 +780,33 @@ fn a_card_sent_back_goes_first_in_its_priority() {
 }
 
 #[test]
+fn review_only_runs_only_cards_sent_back_from_review() {
+    let (d, app) = gated_repo("fixed");
+    std::fs::write(d.path().join("go"), "").unwrap();
+    let reviewed = new_card(&app, "reviewed", "ready");
+    app.tick().unwrap();
+    wait_until(&app, &reviewed, |t| t["column"] == "review");
+
+    let info = call(&app, Method::Post, "/api/worker/review-only", json!(null));
+    assert_eq!(info["reviewOnly"], true);
+    let fresh = new_card(&app, "fresh", "ready");
+    chat(&app, &reviewed, "rename the file");
+    app.tick().unwrap();
+    let col = |url: &str| call(&app, Method::Get, url, json!(null))["column"].clone();
+    assert_eq!(col(&reviewed), "running");
+    assert_eq!(col(&fresh), "ready", "a new card waits in review-only mode");
+    wait_until(&app, &reviewed, |t| t["column"] == "review");
+    app.tick().unwrap();
+    assert_eq!(col(&fresh), "ready");
+
+    let info = call(&app, Method::Post, "/api/worker/all", json!(null));
+    assert_eq!(info["reviewOnly"], false);
+    app.tick().unwrap();
+    assert_eq!(col(&fresh), "running");
+    wait_until(&app, &fresh, |t| t["column"] == "review");
+}
+
+#[test]
 fn a_comment_while_running_sends_the_card_back_when_the_run_ends() {
     let (d, app) = gated_repo("fixed");
     let card = new_card(&app, "the card", "ready");

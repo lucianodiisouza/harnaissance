@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useCallback, type ReactNode } from "react";
-import { usePoll, type Group, type Project, type ServerStatus } from "./api";
+import { api, usePoll, type Group, type Project, type ServerStatus } from "./api";
 import { Board } from "./Board";
 import { Run } from "./Run";
 import { Evals } from "./Evals";
@@ -13,7 +13,7 @@ import { AddProject, SettingsDialog } from "./Dialogs";
 import { Sidebar } from "./Sidebar";
 import { Overview } from "./Overview";
 import { Switcher, useSwitcherKey } from "./Switcher";
-import { Card, Tabs, Toast } from "./ui";
+import { Button, Card, Tabs, Toast } from "./ui";
 
 function useHash() {
   const [hash, setHash] = useState(window.location.hash || "#/");
@@ -69,6 +69,7 @@ export function App() {
 
       <main className="main">
         <LimitBanner />
+        <ReviewOnlyBanner />
         <ErrorBoundary key={route.view + route.project}>
         {projects.error && !projects.data ? (
           <Offline error={projects.error} />
@@ -190,6 +191,34 @@ function Offline({ error }: { error: string }) {
       <pre>cargo run -q -- serve</pre>
       <p className="muted small">{error}</p>
     </Card>
+  );
+}
+
+/** Says the worker is in review-only mode, on every page, with the way out. */
+function ReviewOnlyBanner() {
+  const { data, reload } = usePoll<ServerStatus>("/api/status", 5000);
+  const [busy, setBusy] = useState(false);
+  if (!data?.reviewOnly) return null;
+  const off = async () => {
+    setBusy(true);
+    try {
+      await api("POST", "/api/worker/all");
+      reload();
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="limit-banner near" role="status">
+      <b>Review only</b>
+      <span>new cards wait in Ready</span>
+      <span className="limit-why">
+        Only cards sent back from Review (or retried) run. Nothing is planned from Backlog and standing goals don't fire.{" "}
+        <Button size="sm" variant="ghost" disabled={busy} onClick={off}>
+          Run all cards
+        </Button>
+      </span>
+    </div>
   );
 }
 

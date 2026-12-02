@@ -655,6 +655,24 @@ impl Registry {
         Ok(())
     }
 
+    /// Review-only mode: the worker runs only cards that already have a
+    /// branch (sent back from Review, or retried), plans nothing from
+    /// Backlog and fires no standing goals.
+    pub fn review_only(&self) -> bool {
+        self.home.join("review-only").exists()
+    }
+
+    pub fn set_review_only(&self, on: bool) -> Result<()> {
+        let path = self.home.join("review-only");
+        if on {
+            std::fs::create_dir_all(&self.home)?;
+            std::fs::write(&path, "")?;
+        } else if path.exists() {
+            std::fs::remove_file(&path)?;
+        }
+        Ok(())
+    }
+
     /// Records what an agent call cost.
     pub fn spend(&self, project: &str, what: &str, usd: f64) -> Result<()> {
         if usd <= 0.0 {
@@ -765,6 +783,19 @@ mod tests {
         assert!(!reg.remove("my-app").unwrap());
         let not_repo = tempfile::tempdir().unwrap();
         assert!(reg.add(not_repo.path(), None).is_err());
+    }
+
+    #[test]
+    fn review_only_turns_on_and_off() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Registry::new(home.path().to_path_buf());
+        assert!(!reg.review_only());
+        reg.set_review_only(true).unwrap();
+        assert!(reg.review_only());
+        reg.set_review_only(true).unwrap();
+        reg.set_review_only(false).unwrap();
+        assert!(!reg.review_only());
+        reg.set_review_only(false).unwrap();
     }
 
     #[test]

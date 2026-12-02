@@ -381,7 +381,10 @@ impl App {
         if self.hold()?.is_some() {
             return Ok(0);
         }
-        self.check_goals()?;
+        let review_only = self.reg.review_only();
+        if !review_only {
+            self.check_goals()?;
+        }
         self.check_land_retries()?;
         let max = self.reg.settings()?.max_parallel as usize;
         let free = max.saturating_sub(self.running.lock().unwrap().len());
@@ -398,9 +401,10 @@ impl App {
             let mut done = HashSet::new();
             let mut running_touches = Vec::new();
             for p in self.reg.list()? {
-                let auto_plan = Config::load(&p.path)
-                    .map(|c| c.autopilot.plan)
-                    .unwrap_or(false);
+                let auto_plan = !review_only
+                    && Config::load(&p.path)
+                        .map(|c| c.autopilot.plan)
+                        .unwrap_or(false);
                 let tasks = Board::open(&p.path).list()?;
                 let epics: HashSet<&str> = tasks
                     .iter()
@@ -416,7 +420,9 @@ impl App {
                         running_touches.push(t.touches.clone());
                     }
                     if t.column == Column::Ready && !t.is_epic() {
-                        ready.push((p.clone(), t));
+                        if !review_only || is_rework(&t) {
+                            ready.push((p.clone(), t));
+                        }
                     } else if auto_plan && unplanned(&t, &epics) {
                         backlog.push((p.clone(), t));
                     }
@@ -554,6 +560,7 @@ impl App {
             "version": version.as_ref().map(|v| &v.0),
             "dirty": version.as_ref().is_some_and(|v| v.1),
             "paused": self.reg.paused(),
+            "reviewOnly": self.reg.review_only(),
             "update": *self.update.lock().unwrap(),
         }))
     }
@@ -1575,6 +1582,7 @@ impl App {
                     "spent24h": self.reg.spent_since_day_before(now)?,
                     "dailyBudgetUsd": settings.daily_budget_usd,
                     "running": self.running.lock().unwrap().len(),
+                    "reviewOnly": self.reg.review_only(),
                     "maxParallel": settings.max_parallel,
                 }))
             }
@@ -1634,6 +1642,14 @@ impl App {
             (Post, ["api", "server", "restart"]) => self.start_update(false),
             (Post, ["api", "worker", "pause"]) => {
                 self.reg.set_paused(true)?;
+                self.server_info()
+            }
+            (Post, ["api", "worker", "review-only"]) => {
+                self.reg.set_review_only(true)?;
+                self.server_info()
+            }
+            (Post, ["api", "worker", "all"]) => {
+                self.reg.set_review_only(false)?;
                 self.server_info()
             }
             (Post, ["api", "worker", "run"]) => {
@@ -3299,6 +3315,12 @@ fn pick_ready<P: PartialEq>(
             return picked;
         }
     }
+}
+
+/// Work on a card that already ran: sent back from Review with changes, or
+/// retried after a failure. Review-only mode runs only these.
+fn is_rework(t: &Task) -> bool {
+    t.branch.is_some()
 }
 
 fn unplanned(t: &Task, epics: &HashSet<&str>) -> bool {

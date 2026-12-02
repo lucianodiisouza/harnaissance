@@ -160,6 +160,8 @@ export type ServerInfo = {
   version: string | null;
   dirty: boolean;
   paused: boolean;
+  /** Only cards sent back from Review (or retried) run; nothing is planned. */
+  reviewOnly: boolean;
   update: {
     step: "idle" | "checking" | "pulling" | "building" | "waiting" | "restarting" | "failed";
     message: string;
@@ -184,6 +186,7 @@ export type ServerStatus = {
   dailyBudgetUsd: number;
   running: number;
   maxParallel: number;
+  reviewOnly?: boolean;
 };
 
 /** Calls the harn serve API; throws the server's error message on failure. */
