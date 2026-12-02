@@ -680,12 +680,9 @@ impl App {
                     t.tokens += usage;
                     t.cost_usd += cost;
                     t.attempts += attempts;
-                    if feedback.is_some() {
-                        // A change request keeps its branch and is asked again.
-                        t.feedback = feedback;
-                    } else {
-                        let _ = clear_branch(p, t);
-                    }
+                    // The card keeps its branch and worktree so the next run
+                    // resumes the interrupted work instead of starting over.
+                    t.feedback = feedback;
                     if let Some(notes) = t.pending.take() {
                         resend(&board, t, notes);
                     }

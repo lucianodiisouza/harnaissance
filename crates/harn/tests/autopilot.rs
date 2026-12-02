@@ -292,7 +292,10 @@ fn usage_limit_pauses_the_worker_and_requeues_the_card() {
 
     let t = call(&e.app, Method::Get, &url, json!(null));
     assert_eq!(t["column"], "ready", "{t}");
-    assert!(t["branch"].is_null(), "a fresh start next time: {t}");
+    let branch = t["branch"]
+        .as_str()
+        .expect("the branch is kept so the next run resumes it")
+        .to_string();
     let s = call(&e.app, Method::Get, "/api/status", json!(null));
     assert_eq!(s["hold"]["kind"], "usage_limit", "{s}");
     assert_eq!(s["hold"]["until"], reset * 1000 + 60_000);
@@ -317,6 +320,81 @@ fn usage_limit_pauses_the_worker_and_requeues_the_card() {
     call(&e.app, Method::Post, "/api/status/resume", json!(null));
     let t = drive(&e.app, &url, |t| t["column"] == "review");
     assert_eq!(t["attempts"], 2);
+    assert_eq!(t["branch"], branch, "resumed on the same branch");
+}
+
+/// Mirrors `restart_resumes_an_autopilot_card_on_its_own_branch`: a rejected
+/// limit should leave the worktree in place rather than clearing it, so the
+/// next run picks the interrupted work back up instead of starting fresh.
+#[test]
+fn usage_limit_resumes_on_its_existing_worktree_after_the_pause() {
+    let e = setup("");
+    let reset = 4_102_444_800u64; // 2100-01-01, seconds
+    std::fs::write(e.root.join("limit"), reset.to_string()).unwrap();
+    let id = new_card(&e.app, "ready");
+    let url = format!("/api/tasks/{id}");
+    assert_eq!(e.app.tick().unwrap(), 1);
+    idle(&e.app);
+
+    let t = call(&e.app, Method::Get, &url, json!(null));
+    assert_eq!(t["column"], "ready", "{t}");
+    let worktree = PathBuf::from(t["worktree"].as_str().expect("worktree kept"));
+    assert!(worktree.exists(), "the worktree stays on disk");
+    // Marks the worktree so a fresh one created for the resumed run would
+    // not carry this file.
+    std::fs::write(worktree.join("sentinel.txt"), "partial\n").unwrap();
+
+    call(&e.app, Method::Post, "/api/status/resume", json!(null));
+    let t = drive(&e.app, &url, |t| t["column"] == "review");
+    assert_eq!(t["worktree"].as_str(), Some(worktree.to_str().unwrap()));
+    assert!(
+        worktree.join("sentinel.txt").exists(),
+        "the resumed run reused the same worktree"
+    );
+}
+
+/// A change request already pending when the limit hits must survive the
+/// pause: not dropped, and not duplicated once the card runs again.
+#[test]
+fn usage_limit_with_pending_feedback_keeps_the_feedback_once() {
+    let e = setup("");
+    std::fs::write(e.root.join("broken"), "").unwrap();
+    let id = new_card(&e.app, "ready");
+    let url = format!("/api/tasks/{id}");
+    let t = drive(&e.app, &url, |t| t["column"] == "failed");
+    let branch = t["branch"]
+        .as_str()
+        .expect("a failed card keeps its branch")
+        .to_string();
+
+    call(
+        &e.app,
+        Method::Post,
+        &format!("{url}/chat"),
+        json!({ "text": "please also handle the edge case" }),
+    );
+    let t = call(&e.app, Method::Get, &url, json!(null));
+    assert_eq!(t["column"], "ready", "{t}");
+    assert_eq!(t["feedback"], "please also handle the edge case");
+
+    std::fs::remove_file(e.root.join("broken")).unwrap();
+    let reset = 4_102_444_800u64; // 2100-01-01, seconds
+    std::fs::write(e.root.join("limit"), reset.to_string()).unwrap();
+    assert_eq!(e.app.tick().unwrap(), 1);
+    idle(&e.app);
+
+    let t = call(&e.app, Method::Get, &url, json!(null));
+    assert_eq!(t["column"], "ready", "{t}");
+    assert_eq!(t["branch"], branch, "still the same branch");
+    assert_eq!(
+        t["feedback"], "please also handle the edge case",
+        "kept, not dropped and not duplicated: {t}"
+    );
+
+    call(&e.app, Method::Post, "/api/status/resume", json!(null));
+    let t = drive(&e.app, &url, |t| t["column"] == "review");
+    assert_eq!(t["branch"], branch);
+    assert!(t["feedback"].is_null(), "consumed by the run: {t}");
 }
 
 #[test]
