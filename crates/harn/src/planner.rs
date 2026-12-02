@@ -29,6 +29,19 @@ pub struct PlannedTask {
     /// earlier subtasks this one needs the code of before it can run.
     #[serde(default)]
     pub depends_on: Vec<usize>,
+    /// Numbers of existing cards on the board (not subtasks of this split)
+    /// whose output the main task needs. Only honored on `Plan::task`.
+    #[serde(default)]
+    pub depends_on_cards: Vec<u64>,
+}
+
+/// An existing card on the board, shown to the planner so it can propose a
+/// cross-card dependency by number.
+pub struct OtherCard {
+    pub number: u64,
+    pub title: String,
+    pub column: String,
+    pub goal: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -73,7 +86,12 @@ pub fn parse_marked<T: for<'de> Deserialize<'de>>(text: &str, marker: &str) -> O
     serde_json::from_str(&rest[a..=b]).ok()
 }
 
-pub fn system_prompt(cfg: &Config, profiles: &[(String, String)], ctx: &str) -> String {
+pub fn system_prompt(
+    cfg: &Config,
+    profiles: &[(String, String)],
+    ctx: &str,
+    other_cards: &[OtherCard],
+) -> String {
     let role = cfg.role.as_ref().map(|r| r.prompt.as_str()).unwrap_or("");
     let checks: String = cfg.checks.iter().map(|c| format!("- `{c}`\n")).collect();
     let agents: String = if profiles.is_empty() {
@@ -84,12 +102,21 @@ pub fn system_prompt(cfg: &Config, profiles: &[(String, String)], ctx: &str) -> 
             .map(|(n, d)| format!("- `{n}`: {d}\n"))
             .collect()
     };
+    let cards: String = if other_cards.is_empty() {
+        "none\n".into()
+    } else {
+        other_cards
+            .iter()
+            .map(|c| format!("- #{} {} ({}) — {}\n", c.number, c.title, c.column, c.goal))
+            .collect()
+    };
     format!(
         "You are running under harn (Harnaissance), an orchestrator for coding agents.\n\
          {role}\n\n\
          The coding agent works in a fresh branch, sees the repository map and the files \
          the task names, and is done when these checks pass:\n{checks}\n\
          Agent profiles it can be given:\n{agents}\n\
+         Other cards already on this board:\n{cards}\n\
          Write the task for it:\n\
          - title: one imperative line, under 70 characters.\n\
          - body: the spec, written as described below.\n\
@@ -99,9 +126,13 @@ pub fn system_prompt(cfg: &Config, profiles: &[(String, String)], ctx: &str) -> 
          to the 0-based indices of those earlier subtasks in the \"subtasks\" array (the \
          main task is not in that array and cannot be a dependency); it will wait until \
          they land. Leave it empty when subtasks are independent.\n\
+         - When this card's own work needs the output of one of the other cards listed \
+         above, set \"depends_on_cards\" to that card's number and explain it in the \
+         spec's Context with \"Depends on #N because …\". Leave it empty otherwise.\n\
          End your answer with one line: {PLAN_MARKER} followed by JSON \
-         {{\"title\": \"...\", \"body\": \"...\", \"agent\": null, \"subtasks\": \
-         [{{\"title\": \"...\", \"body\": \"...\", \"agent\": null, \"depends_on\": [0]}}]}}.\n\n\
+         {{\"title\": \"...\", \"body\": \"...\", \"agent\": null, \"depends_on_cards\": [], \
+         \"subtasks\": [{{\"title\": \"...\", \"body\": \"...\", \"agent\": null, \
+         \"depends_on\": [0]}}]}}.\n\n\
          {spec}\n\n\
          Repository context:\n{ctx}",
         spec = crate::board::SPEC_FORMAT,
@@ -115,6 +146,7 @@ pub fn plan(
     request: &str,
     cfg: &Config,
     profiles: &[(String, String)],
+    other_cards: &[OtherCard],
     on_feed: &mut dyn FnMut(&str),
 ) -> Result<Outcome> {
     let slug = format!(
@@ -135,7 +167,7 @@ pub fn plan(
             "agent": { "command": cfg.agent.command, "model": cfg.agent.model },
         }),
     )?;
-    let system = system_prompt(cfg, profiles, &ctx.text);
+    let system = system_prompt(cfg, profiles, &ctx.text, other_cards);
     let prompt = format!("Plan this request:\n\n{request}");
     let req = agent::Request {
         prompt: &prompt,
@@ -224,10 +256,24 @@ mod tests {
     #[test]
     fn prompt_lists_profiles_and_checks() {
         let cfg = Config::default().for_agent("planner").unwrap();
-        let p = system_prompt(&cfg, &[("web".into(), "frontend".into())], "CTX");
+        let p = system_prompt(&cfg, &[("web".into(), "frontend".into())], "CTX", &[]);
         assert!(p.contains("- `web`: frontend"));
         assert!(p.contains("- `cargo test`"));
         assert!(p.contains("planner"));
         assert!(p.ends_with("CTX"));
+    }
+
+    #[test]
+    fn prompt_lists_other_cards_and_the_plan_marker_field() {
+        let cfg = Config::default().for_agent("planner").unwrap();
+        let card = OtherCard {
+            number: 11,
+            title: "Run harn as a service".into(),
+            column: "Done".into(),
+            goal: "Let harn run unattended.".into(),
+        };
+        let p = system_prompt(&cfg, &[], "CTX", &[card]);
+        assert!(p.contains("#11 Run harn as a service (Done) — Let harn run unattended."));
+        assert!(p.contains("\"depends_on_cards\": []"));
     }
 }

@@ -320,6 +320,103 @@ fn planner_implementer_reviewer_and_change_request() {
     assert_eq!(r["task"]["feedback"], "one more thing");
 }
 
+/// A planner that names other cards by number in `depends_on_cards`.
+const PLAN_DEPS_AGENT: &str = r#"#!/bin/sh
+emit() { printf '{"type":"result","is_error":false,"result":"%s","session_id":"s1","num_turns":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5}}\n' "$1"; }
+case "$*" in
+  *"Plan this request"*)
+    emit 'PLAN: {\"title\": \"Planned main\", \"body\": \"spec\", \"depends_on_cards\": [1, 3, 2, 4, 9999]}' ;;
+esac
+"#;
+
+/// A valid card number (1) ends up as the real id on `dependsOn`; a self
+/// reference (3, the card's own number), an epic (2), a number that would
+/// create a cycle (4, which already depends on the card being planned), and
+/// an unknown number (9999) are all silently dropped.
+#[test]
+fn planner_resolves_cross_card_dependencies_by_number_and_drops_the_rest() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let agent = d.path().join("fake-agent");
+    std::fs::write(&agent, PLAN_DEPS_AGENT).unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = []\nfixes = []\n[agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "demo" }),
+    );
+
+    // #1: a plain card the planned card may legally depend on.
+    let dep = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "demo", "title": "dep card" }),
+    );
+    assert_eq!(dep["number"], 1);
+    let dep_id = dep["id"].as_str().unwrap().to_string();
+
+    // #2: an epic, which cannot be a dependency.
+    let epic = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "demo", "title": "epic card", "kind": "epic" }),
+    );
+    assert_eq!(epic["number"], 2);
+
+    // #3: the card the planner is about to rewrite (its own number).
+    let main = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "demo", "title": "main card" }),
+    );
+    assert_eq!(main["number"], 3);
+    let main_id = main["id"].as_str().unwrap().to_string();
+
+    // #4: already depends on the main card, so the main card depending on
+    // it back would be a cycle.
+    let board = harn::board::Board::open(&repo);
+    let mut downstream = harn::board::Task::new(
+        "demo",
+        "downstream card",
+        "",
+        harn::board::Column::Backlog,
+        100.0,
+    );
+    downstream.depends_on = vec![main_id.clone()];
+    board.save(&mut downstream).unwrap();
+    assert_eq!(downstream.number, 4);
+
+    let url = format!("/api/tasks/{main_id}");
+    call(&app, Method::Post, &format!("{url}/plan"), json!(null));
+    let planned = wait_until(&app, &url, |t| t["planning"] == false);
+    assert_eq!(planned["title"], "Planned main", "{planned}");
+    assert_eq!(
+        planned["dependsOn"].as_array().unwrap(),
+        &vec![Value::String(dep_id)],
+        "{planned}"
+    );
+}
+
 #[test]
 fn a_missing_check_program_fails_the_card_and_is_named_before_denials() {
     let d = tempfile::tempdir().unwrap();

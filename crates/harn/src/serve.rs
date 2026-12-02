@@ -748,6 +748,17 @@ impl App {
                 said.join("\n")
             )
         };
+        let all_cards = board.list().unwrap_or_default();
+        let other_cards: Vec<planner::OtherCard> = all_cards
+            .iter()
+            .filter(|t| t.id != task.id && t.column != Column::Done && t.number > 0)
+            .map(|t| planner::OtherCard {
+                number: t.number,
+                title: t.title.clone(),
+                column: assistant::col_name(t.column).to_string(),
+                goal: board::goal_line(&t.body).unwrap_or_default(),
+            })
+            .collect();
         let outcome = Config::load(&p.path).and_then(|cfg| {
             let profiles: Vec<(String, String)> = cfg
                 .agents
@@ -755,9 +766,14 @@ impl App {
                 .map(|(n, pr)| (n.clone(), pr.description.clone()))
                 .collect();
             let pcfg = cfg.for_agent("planner")?;
-            planner::plan(&p.path, &request, &pcfg, &profiles, &mut |line| {
-                self.note_line(&task.id, line)
-            })
+            planner::plan(
+                &p.path,
+                &request,
+                &pcfg,
+                &profiles,
+                &other_cards,
+                &mut |line| self.note_line(&task.id, line),
+            )
             .map(|o| (o, cfg))
         });
         self.live.lock().unwrap().remove(&task.id);
@@ -780,6 +796,32 @@ impl App {
                 t.runs
                     .extend(o.log.file_name().map(|n| n.to_string_lossy().into_owned()));
                 t.error = None;
+                t.depends_on = o
+                    .plan
+                    .task
+                    .depends_on_cards
+                    .iter()
+                    .filter_map(|n| {
+                        all_cards
+                            .iter()
+                            .find(|c| c.number == *n && c.project == t.project)
+                    })
+                    .filter(|c| {
+                        !c.is_epic()
+                            && board::depends_on_cycle(
+                                &all_cards,
+                                &t.id,
+                                std::slice::from_ref(&c.id),
+                            )
+                            .is_none()
+                    })
+                    .map(|c| c.id.clone())
+                    .fold(Vec::new(), |mut ids, id| {
+                        if !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                        ids
+                    });
                 let queue = cfg.autopilot.queue;
                 let col = if queue {
                     Column::Ready
