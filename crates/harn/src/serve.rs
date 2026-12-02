@@ -21,6 +21,7 @@ use crate::planner;
 use crate::projects::{Project, Registry, Settings};
 use crate::run::{self, Status};
 use crate::runs;
+use crate::update;
 
 /// The latest steps of an agent at work: tool calls, its notes, failures.
 #[derive(Debug, Clone, Serialize)]
@@ -49,6 +50,10 @@ pub struct App {
     /// Set when an agent hit the provider's usage limit: no card starts
     /// until then.
     pause: Mutex<Pause>,
+    /// The web app's folder, when this server serves one.
+    web: std::sync::OnceLock<PathBuf>,
+    /// Updating and restarting this server.
+    update: Mutex<update::State>,
     /// A handle to the `Arc` this app lives in, for background work started
     /// from a request.
     this: std::sync::OnceLock<std::sync::Weak<App>>,
@@ -103,6 +108,11 @@ impl App {
             live: Mutex::new(HashMap::new()),
             drafts: Mutex::new(HashMap::new()),
             pause: Mutex::new(Pause::default()),
+            web: std::sync::OnceLock::new(),
+            update: Mutex::new(update::State {
+                step: "idle".into(),
+                ..Default::default()
+            }),
             this: std::sync::OnceLock::new(),
         });
         let _ = app.this.set(Arc::downgrade(&app));
@@ -189,6 +199,20 @@ impl App {
     /// Starts Ready tasks while there are free slots. Returns how many started.
     /// What keeps the worker from starting cards right now, if anything.
     pub fn hold(&self) -> Result<Option<Hold>> {
+        if self.update.lock().unwrap().step == "waiting" {
+            return Ok(Some(Hold {
+                kind: "restarting",
+                reason: "Restarting once the running agents finish; nothing new starts.".into(),
+                until: None,
+            }));
+        }
+        if self.reg.paused() {
+            return Ok(Some(Hold {
+                kind: "paused",
+                reason: "Paused from the board: running cards finish, nothing new starts.".into(),
+                until: None,
+            }));
+        }
         let now = crate::runlog::now_ms() as u64;
         {
             let p = self.pause.lock().unwrap();
@@ -218,6 +242,7 @@ impl App {
     }
 
     pub fn tick(self: &Arc<Self>) -> Result<usize> {
+        self.restart_when_idle();
         if self.hold()?.is_some() {
             return Ok(0);
         }
@@ -291,6 +316,112 @@ impl App {
             std::thread::spawn(move || app.plan_task(&p, &t));
         }
         Ok(n)
+    }
+
+    /// A restart waits for every agent, planner and chat reply to finish, so
+    /// none is cut off and nothing is left running behind the new process.
+    fn restart_when_idle(&self) {
+        if self.update.lock().unwrap().step != "waiting" {
+            return;
+        }
+        let busy = !self.running.lock().unwrap().is_empty()
+            || !self.live.lock().unwrap().is_empty()
+            || !self.drafts.lock().unwrap().is_empty();
+        if busy {
+            return;
+        }
+        self.set_update("restarting", "Restarting");
+        eprintln!("harn serve: restarting");
+        if let Err(e) = update::restart() {
+            self.fail_update(&e);
+        }
+    }
+
+    fn set_update(&self, step: &str, message: &str) {
+        let mut u = self.update.lock().unwrap();
+        u.step = step.into();
+        u.message = message.into();
+        u.log.clear();
+    }
+
+    fn fail_update(&self, e: &anyhow::Error) {
+        let text = format!("{e:#}");
+        let mut lines = text.lines();
+        let mut u = self.update.lock().unwrap();
+        u.step = "failed".into();
+        u.message = lines.next().unwrap_or_default().to_string();
+        u.log = lines.map(str::to_string).collect();
+    }
+
+    fn server_info(&self) -> Reply {
+        let src = update::Source::of_this_binary();
+        let version = src.as_ref().and_then(|s| update::version(&s.repo).ok());
+        Ok(json!({
+            "source": src.as_ref().map(|s| s.repo.display().to_string()),
+            "version": version.as_ref().map(|v| &v.0),
+            "dirty": version.as_ref().is_some_and(|v| v.1),
+            "paused": self.reg.paused(),
+            "update": *self.update.lock().unwrap(),
+        }))
+    }
+
+    fn check_update(&self) -> Reply {
+        let src = update::Source::of_this_binary()
+            .ok_or_else(|| conflict("this harn does not run from a source checkout"))?;
+        let n = update::behind(&src.repo).map_err(|e| Fail(502, format!("{e:#}")))?;
+        let mut u = self.update.lock().unwrap();
+        u.behind = Some(n);
+        if u.step == "idle" || u.step == "failed" {
+            u.message = if n == 0 {
+                "Up to date.".into()
+            } else {
+                format!("{n} new commit{} upstream.", if n == 1 { "" } else { "s" })
+            };
+        }
+        drop(u);
+        self.server_info()
+    }
+
+    /// Pulls and builds in the background, then restarts once idle. With
+    /// `pull` false it only restarts.
+    fn start_update(&self, pull: bool) -> Reply {
+        let src = update::Source::of_this_binary()
+            .ok_or_else(|| conflict("this harn does not run from a source checkout"))?;
+        {
+            let u = self.update.lock().unwrap();
+            if !matches!(u.step.as_str(), "idle" | "failed") {
+                return Err(conflict(format!("already {}", u.step)));
+            }
+        }
+        if !pull {
+            self.set_update("waiting", "Restarting once the running agents finish");
+            return self.server_info();
+        }
+        self.set_update("pulling", "Pulling the latest commits");
+        let app = self
+            .this
+            .get()
+            .and_then(|w| w.upgrade())
+            .ok_or_else(|| Fail(500, "server not ready".into()))?;
+        std::thread::spawn(move || {
+            let web = app.web.get().cloned();
+            let res = update::pull_and_build(&src, web.as_deref(), &mut |step, msg| {
+                app.set_update(step, msg)
+            });
+            match res {
+                Ok(()) => {
+                    let mut u = app.update.lock().unwrap();
+                    u.behind = Some(0);
+                    drop(u);
+                    app.set_update(
+                        "waiting",
+                        "Built. Restarting once the running agents finish",
+                    );
+                }
+                Err(e) => app.fail_update(&e),
+            }
+        });
+        self.server_info()
     }
 
     fn run_task(&self, p: &Project, task: &Task) {
@@ -924,6 +1055,18 @@ impl App {
                     "running": self.running.lock().unwrap().len(),
                     "maxParallel": settings.max_parallel,
                 }))
+            }
+            (Get, ["api", "server"]) => self.server_info(),
+            (Post, ["api", "server", "check"]) => self.check_update(),
+            (Post, ["api", "server", "update"]) => self.start_update(true),
+            (Post, ["api", "server", "restart"]) => self.start_update(false),
+            (Post, ["api", "worker", "pause"]) => {
+                self.reg.set_paused(true)?;
+                self.server_info()
+            }
+            (Post, ["api", "worker", "run"]) => {
+                self.reg.set_paused(false)?;
+                self.server_info()
             }
             (Post, ["api", "status", "resume"]) => {
                 let mut p = self.pause.lock().unwrap();
@@ -1647,6 +1790,9 @@ pub fn serve(addr: &str, home: PathBuf, web: Option<PathBuf>) -> Result<()> {
     // work the first one is doing.
     let server = Server::http(addr).map_err(|e| anyhow!("cannot listen on {addr}: {e}"))?;
     let app = App::new(home);
+    if let Some(w) = &web {
+        let _ = app.web.set(w.clone());
+    }
     app.recover()?;
     eprintln!("harn serve: http://{addr}");
     {
