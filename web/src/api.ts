@@ -94,6 +94,8 @@ export type Task = {
   kind: "task" | "epic";
   /** Other cards on this board that must be Done before this one runs. */
   dependsOn: string[];
+  /** 1-based position among this project's Ready cards; null off the Ready column. */
+  queuePosition: number | null;
 };
 
 export type AgentProfile = {

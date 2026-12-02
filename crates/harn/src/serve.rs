@@ -1350,10 +1350,25 @@ impl App {
             if project.is_some_and(|id| id != p.id && id != "all") {
                 continue;
             }
-            out.extend(Board::open(&p.path).list()?);
+            let tasks = Board::open(&p.path).list()?;
+            let mut ready: Vec<&Task> =
+                tasks.iter().filter(|t| t.column == Column::Ready).collect();
+            ready.sort_by(|a, b| board::queue_cmp(a, b));
+            let position: HashMap<String, usize> = ready
+                .into_iter()
+                .enumerate()
+                .map(|(i, t)| (t.id.clone(), i + 1))
+                .collect();
+            for t in tasks {
+                let order = t.order;
+                let pos = position.get(&t.id).copied();
+                let mut v = json!(t);
+                v["queuePosition"] = json!(pos);
+                out.push((order, v));
+            }
         }
-        out.sort_by(|a, b| a.order.total_cmp(&b.order));
-        Ok(json!(out))
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Ok(json!(out.into_iter().map(|(_, v)| v).collect::<Vec<_>>()))
     }
 
     fn create_task(&self, body: &str) -> Reply {
@@ -2151,15 +2166,46 @@ fn resend(board: &Board, t: &mut Task, notes: String) {
 /// A Backlog card autopilot may plan: nobody worked on it yet (no planner or
 /// agent run, no error) and it was not split off another card (a card in an
 /// epic is fine).
-/// Orders Ready tasks by the worker's queue order and takes the first `free`
-/// of them whose dependencies (if any) are all Done.
-fn pick_ready<P>(mut ready: Vec<(P, Task)>, done: &HashSet<String>, free: usize) -> Vec<(P, Task)> {
-    ready.sort_by(|a, b| board::queue_cmp(&a.1, &b.1));
-    ready
+/// Takes Ready tasks whose dependencies (if any) are all Done, round-robin
+/// across projects: one card per project per round, in each project's queue
+/// order, so a project with many Ready cards does not fill every free slot
+/// before another project's card gets a turn.
+fn pick_ready<P: PartialEq>(
+    ready: Vec<(P, Task)>,
+    done: &HashSet<String>,
+    free: usize,
+) -> Vec<(P, Task)> {
+    let eligible: Vec<(P, Task)> = ready
         .into_iter()
         .filter(|(_, t)| t.depends_on.iter().all(|d| done.contains(d)))
-        .take(free)
-        .collect()
+        .collect();
+    let mut groups: Vec<Vec<(P, Task)>> = Vec::new();
+    for item in eligible {
+        match groups.iter_mut().find(|g| g[0].0 == item.0) {
+            Some(g) => g.push(item),
+            None => groups.push(vec![item]),
+        }
+    }
+    for g in &mut groups {
+        g.sort_by(|a, b| board::queue_cmp(&a.1, &b.1));
+    }
+    let mut iters: Vec<_> = groups.into_iter().map(|g| g.into_iter()).collect();
+    let mut picked = Vec::new();
+    loop {
+        let mut any = false;
+        for it in iters.iter_mut() {
+            if picked.len() == free {
+                return picked;
+            }
+            if let Some(item) = it.next() {
+                picked.push(item);
+                any = true;
+            }
+        }
+        if !any {
+            return picked;
+        }
+    }
 }
 
 fn unplanned(t: &Task, epics: &HashSet<&str>) -> bool {
@@ -2249,6 +2295,20 @@ mod tests {
         assert_eq!(picked.len(), 1);
     }
 
+    #[test]
+    fn pick_ready_round_robins_across_projects() {
+        let done = HashSet::new();
+        let mut ready = Vec::new();
+        for proj in ["a", "b"] {
+            for i in 1..=3 {
+                ready.push((proj, Task::new("p", proj, "", Column::Ready, i as f64)));
+            }
+        }
+        let picked = pick_ready(ready, &done, 2);
+        assert_eq!(picked.len(), 2);
+        assert_ne!(picked[0].0, picked[1].0);
+    }
+
     /// A server with one project (`p`) backed by a fresh board, under a
     /// throwaway home dir.
     fn test_app() -> (tempfile::TempDir, Arc<App>) {
@@ -2322,5 +2382,30 @@ mod tests {
 
         let out = app.patch_task(&t.id, &json!({ "dependsOn": [dep.id] }).to_string());
         assert_eq!(fail(out).0, 409);
+    }
+
+    #[test]
+    fn tasks_reports_each_ready_card_s_queue_position() {
+        let (_home, app) = test_app();
+        let board = Board::open(&app.reg.get("p").unwrap().unwrap().path);
+        let mut a = Task::new("p", "a", "", Column::Ready, 1.0);
+        board.save(&mut a).unwrap();
+        let mut b = Task::new("p", "b", "", Column::Ready, 2.0);
+        board.save(&mut b).unwrap();
+        let mut c = Task::new("p", "c", "", Column::Ready, 3.0);
+        board.save(&mut c).unwrap();
+
+        let out = app.tasks(None).unwrap();
+        let pos = |id: &str| {
+            out.as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == id)
+                .unwrap()["queuePosition"]
+                .clone()
+        };
+        assert_eq!(pos(&a.id), json!(1));
+        assert_eq!(pos(&b.id), json!(2));
+        assert_eq!(pos(&c.id), json!(3));
     }
 }

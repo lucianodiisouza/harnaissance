@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api, useAgents, usePoll, type Column, type Priority, type Project, type RunDetail, type ServerStatus, type Task } from "./api";
-import { tokens, usd } from "./format";
+import { ordinal, tokens, usd } from "./format";
 import { go } from "./App";
 import { NewTask } from "./Dialogs";
 import { TaskPanel } from "./TaskPanel";
@@ -495,6 +495,9 @@ function Card({
       )}
       {waitingOn.length > 0 && (
         <div className="status-line waiting">waiting on {waitingOn.join(", ")}</div>
+      )}
+      {t.column === "ready" && t.queuePosition !== null && t.queuePosition > 2 && (
+        <div className="status-line">{ordinal(t.queuePosition)} in queue</div>
       )}
       {t.feedback && t.column === "ready" && <div className="status-line feedback">change request: {t.feedback}</div>}
       {t.pending && t.column === "running" && <div className="status-line feedback">after this run: {t.pending}</div>}
