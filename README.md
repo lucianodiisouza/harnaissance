@@ -110,13 +110,15 @@ The web app is where you organize and run the work. `harn serve` manages several
 | Column | What happens |
 |---|---|
 | Backlog | Drafts. Edit, reorder, nothing runs. |
-| Ready | The queue. A worker takes cards from the top, up to `maxParallel` agents at once across all projects (Settings, default 2). |
+| Ready | The queue. A worker takes cards by priority, then from the top, up to `maxParallel` agents at once across all projects (Settings, default 2). |
 | Running | `harn run` on the card's title and details. The card shows the agent's latest action; open it for the live feed. |
 | Review | Checks passed. Open the card for the diff, then Merge (into the branch checked out in the repo) or Discard back to the backlog. |
 | Failed | Out of attempts, agent error, or the server stopped. Edit and Retry, or Discard. |
 | Done | Merged. |
 
 Drag cards between Backlog and Ready and within them; the other moves happen on their own or through the card's buttons. Each project also has a Config tab (its `harn.toml`) and an Evals tab.
+
+**Keeping track of the team.** Every card has a number that never changes (`#12`, or `WEB-12` with `[board] prefix = "WEB"` in `harn.toml`, also set in Config), shown on the card and used in its link (`#/p/<project>/t/12`). A card has a priority, P0 (urgent) to P3 (low), P2 by default: Ready and autopilot's Backlog planning go by priority first, then by the board's order, and a card dragged among cards of another priority takes theirs. A card can be an **epic**: it never runs and is not planned, it groups the cards whose parent it is (the planner's split-off cards stay under their card, so epic > task > subtask), shows how many are done, and moves to Done with its last card. The bar above the board searches by text or number, filters by priority, agent and epic, sorts by priority, newest or recently updated, and groups each column by epic. The **Team** view shows each agent and its load, what is running with its latest step, what comes next in Ready, what waits for you in Review, what failed, and each epic's progress.
 
 Each card is a conversation. It holds your messages, the planner's spec, a summary of each run, the reviewer's comments and every status change, and shows what the agent is doing while it runs. What you type goes to whoever holds the card:
 
@@ -149,7 +151,7 @@ max_cost_usd = 3          # stop a card once its runs cost this much (0: no cap)
 
 [autopilot]
 queue = true              # cards the planner wrote, and their subtasks, go straight to Ready
-plan = true               # when Ready runs dry, plan the top Backlog card (one at a time; needs queue)
+plan = true               # when Ready runs dry, plan the next Backlog card by priority (one at a time; needs queue; never an epic)
 land = "merge"            # merge a card on its own once checks pass and the reviewer approves
 
 [review]

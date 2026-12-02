@@ -3,7 +3,7 @@
 The web front (`web/`) is React + [shadcn/ui](https://ui.shadcn.com) (Tailwind v4 + Radix). Three layers:
 
 - **Tokens**: `web/src/ui/tokens.css`, CSS custom properties for colour (per theme), type, spacing, radius, shadow, motion and layers. shadcn's variables are defined from them.
-- **shadcn primitives**: `web/src/components/ui/` (Button, Badge, Input, Textarea, Dialog, Tabs, Tooltip), styled with Tailwind utilities that read the tokens. `components.json` is set up, so `npx shadcn add <name>` drops new ones in the same place.
+- **shadcn primitives**: `web/src/components/ui/` (Button, Badge, Input, Textarea, Dialog, Tabs, Tooltip, Popover), styled with Tailwind utilities that read the tokens. `components.json` is set up, so `npx shadcn add <name>` drops new ones in the same place.
 - **App components**: `web/src/ui/`, exported from `web/src/ui/index.ts`. Screens import only from here. Most wrap a primitive in the app's terms (`Pill`, `Chip`, `Tag`, `Modal`, `Drawer`, `Hint`, `Field`, `MoneyInput`…); the rest are the app's own pieces with plain CSS next to them (messages, lists, cards, composer, toast).
 
 Screens (`Board.tsx`, `TaskPanel.tsx`, `Chat.tsx`, …) are built from `ui/`. A screen's own `.css` next to it holds layout and per-screen tweaks. `web/src/styles.css` holds the reset (in `@layer base`), a few text utilities and the app shell.
@@ -59,6 +59,8 @@ Two shadcn names already exist here with another meaning: `--muted` is our muted
 | More about something on hover (in place of `title=`) | `Hint` | shadcn Tooltip (`TooltipProvider` in `main.tsx`) |
 | Forms | `Form`, `FormSep`, `Field` (label, `optional`, `hint`, `error`), `FieldError`, `Input`, `Textarea` (`code`), `MoneyInput` (`prefix`/`unit`) | shadcn Input, Textarea |
 | Picking one of a few options, all visible | `Choice`, `ChoicePill` | Button |
+| Picking one of many options (an agent, an epic, a sort order, a filter) | `Picker` (`active` when it narrows something, `bare` under a field label) | shadcn Popover |
+| A card's priority; an epic's cards done out of all | `Priority`, `Progress` | shadcn Badge; own CSS |
 | Dialogs; the card side panel (a full screen on a phone) | `Modal` (`wide`), `Drawer` | shadcn Dialog (Escape, outside click, focus trap) |
 | Switching views: a page's (`pill`, links), a panel's (`line`), the phone board's columns (`chips`) | `Tabs` | shadcn Tabs |
 | A pickable list of rows; a divided list; a link to another card | `List`, `Row`, `ListEmpty`, `LinkRow` | Button (rows) |
@@ -68,7 +70,7 @@ Two shadcn names already exist here with another meaning: `--muted` is our muted
 | Conversations | `Thread`, `Message`, `MessageHead`, `Kind`, `Bubble`, `Typing`, `Verdict`, `Comments`, `SystemNote`, `BoardActions`, `Composer`, `ComposerClosed` | own CSS; Composer uses Textarea and Button |
 | Others | `BackLink`, `CodeBlock`, `ErrorBlock`, `Dot`, `Pulse` | own CSS |
 
-Not used yet: shadcn **Select**, **DropdownMenu** and **Popover** have no counterpart in the app today. `Choice` shows every option as a pill on purpose, so it is a radio group, not a select. Swapping it for a Select would change the look. Add those with `npx shadcn add select` (etc.) when a screen needs one, and style them with the tokens like the others.
+shadcn **Popover** is in (`components/ui/popover.tsx`) for `Picker`. Not used yet: **Select** and **DropdownMenu**. `Choice` shows every option as a pill on purpose, so it is a radio group, not a select; `Picker` is the select for lists too long for pills. Add the others with `npx shadcn add select` (etc.) when a screen needs one, and style them with the tokens like the others.
 
 ## Rules
 
