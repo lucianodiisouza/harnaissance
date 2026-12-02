@@ -83,6 +83,9 @@ impl Default for ReviewConfig {
 pub struct Autopilot {
     /// Cards the planner wrote, and their subtasks, go straight to Ready.
     pub queue: bool,
+    /// The worker plans Backlog cards itself, one at a time and only when the
+    /// queue runs dry, top of the Backlog first. Needs `queue`.
+    pub plan: bool,
     /// What happens when a card passes: wait in Review for a person, or
     /// merge on its own when the reviewer approved.
     pub land: Land,
@@ -211,6 +214,10 @@ impl Config {
             "max_cost_usd cannot be negative"
         );
         anyhow::ensure!(
+            !config.autopilot.plan || config.autopilot.queue,
+            "autopilot.plan = true needs autopilot.queue = true: planned cards would pile up in Backlog"
+        );
+        anyhow::ensure!(
             config.autopilot.land != Land::Merge || config.review.enabled,
             "autopilot.land = \"merge\" needs [review] enabled: harn merges only what the reviewer approved"
         );
@@ -283,6 +290,8 @@ impl Config {
 #[serde(rename_all = "camelCase")]
 pub struct Knobs {
     pub queue: bool,
+    #[serde(default)]
+    pub plan: bool,
     pub land: Land,
     pub review: bool,
     pub max_cost_usd: f64,
@@ -294,6 +303,7 @@ impl Config {
     pub fn knobs(&self) -> Knobs {
         Knobs {
             queue: self.autopilot.queue,
+            plan: self.autopilot.plan,
             land: self.autopilot.land,
             review: self.review.enabled,
             max_cost_usd: self.max_cost_usd,
@@ -355,6 +365,7 @@ pub fn set_knobs(text: &str, k: &Knobs) -> Result<String> {
         value(k.queue),
         !k.queue,
     );
+    put(&mut doc, Some("autopilot"), "plan", value(k.plan), !k.plan);
     let land = match k.land {
         Land::Review => "review",
         Land::Merge => "merge",
@@ -600,6 +611,21 @@ mod tests {
         assert!(!set_knobs(&out, &k).unwrap().contains("max_cost_usd"));
         k.review = false;
         assert!(set_knobs(&out, &k).is_err());
+        k.review = true;
+        k.plan = true;
+        let out = set_knobs(&out, &k).unwrap();
+        assert!(out.contains("plan = true"));
+        // Planning on its own without queueing is refused.
+        k.queue = false;
+        assert!(set_knobs(&out, &k).is_err());
+    }
+
+    #[test]
+    fn autopilot_plan_needs_queue() {
+        assert!(Config::parse("[autopilot]\nplan = true").is_err());
+        let c = Config::parse("[autopilot]\nqueue = true\nplan = true").unwrap();
+        assert!(c.autopilot.plan);
+        assert!(!Config::default().autopilot.plan);
     }
 
     #[test]

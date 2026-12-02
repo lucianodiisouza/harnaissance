@@ -160,6 +160,63 @@ fn autopilot_plans_queues_runs_and_merges() {
 }
 
 #[test]
+fn autopilot_plans_the_backlog_one_card_at_a_time() {
+    let e = setup("[autopilot]\nqueue = true\nplan = true");
+    let first = new_card(&e.app, "backlog");
+    let second = new_card(&e.app, "backlog");
+    let get = |id: &str| {
+        call(
+            &e.app,
+            Method::Get,
+            &format!("/api/tasks/{id}"),
+            json!(null),
+        )
+    };
+
+    // Ready is empty: the worker plans the top card only, and starts nothing.
+    assert_eq!(e.app.tick().unwrap(), 0);
+    assert_eq!(get(&first)["planning"], true);
+    assert_eq!(get(&second)["planning"], false);
+    e.app.tick().unwrap();
+    assert_eq!(get(&second)["planning"], false, "one plan at a time");
+
+    // Planned, queued and run; then the next card is planned the same way.
+    drive(&e.app, &format!("/api/tasks/{first}"), |t| {
+        t["column"] == "review"
+    });
+    let t = drive(&e.app, &format!("/api/tasks/{second}"), |t| {
+        t["column"] != "backlog" && t["planning"] == false
+    });
+    assert_eq!(t["title"], "Make done.txt say fixed");
+    let chat = call(
+        &e.app,
+        Method::Get,
+        &format!("/api/tasks/{second}/chat"),
+        json!(null),
+    );
+    assert!(chat.as_array().unwrap().iter().any(|c| c["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("Autopilot is planning it")));
+    idle(&e.app);
+}
+
+#[test]
+fn without_autopilot_plan_the_backlog_waits() {
+    let e = setup("[autopilot]\nqueue = true");
+    let id = new_card(&e.app, "backlog");
+    assert_eq!(e.app.tick().unwrap(), 0);
+    let t = call(
+        &e.app,
+        Method::Get,
+        &format!("/api/tasks/{id}"),
+        json!(null),
+    );
+    assert_eq!(t["planning"], false);
+    assert_eq!(t["column"], "backlog");
+}
+
+#[test]
 fn usage_limit_pauses_the_worker_and_requeues_the_card() {
     let e = setup("");
     let reset = 4_102_444_800u64; // 2100-01-01, seconds

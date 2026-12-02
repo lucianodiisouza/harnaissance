@@ -149,6 +149,7 @@ max_cost_usd = 3          # stop a card once its runs cost this much (0: no cap)
 
 [autopilot]
 queue = true              # cards the planner wrote, and their subtasks, go straight to Ready
+plan = true               # when Ready runs dry, plan the top Backlog card (one at a time; needs queue)
 land = "merge"            # merge a card on its own once checks pass and the reviewer approves
 
 [review]
@@ -158,6 +159,8 @@ enabled = true            # required by land = "merge": harn merges only what th
 timeout_minutes = 45      # stop one agent call after this long (0: never)
 idle_minutes = 10         # stop it when it prints nothing for this long: stuck
 ```
+
+With `plan = true` the Backlog is the to-do list: whenever a worker slot is free and Ready is empty, the planner takes the top Backlog card that nobody touched yet (no runs, no error, not split off another card), one card at a time across all projects, and queues it. Planning keeps pace with the work instead of planning everything up front, so reorder the Backlog to set the priority. A card the planner fails on keeps its error and is skipped; write to it to plan it again.
 
 `land = "merge"` merges into the branch checked out in the repository. To review the night's work in the morning, check out an integration branch (say `harn/integration`) before you leave and merge that one yourself.
 

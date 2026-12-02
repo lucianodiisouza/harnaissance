@@ -96,7 +96,7 @@ export type AgentProfile = {
 export type AgentsInfo = {
   agents: AgentProfile[];
   review: { enabled: boolean; agent: string; maxRounds: number };
-  autopilot: { queue: boolean; land: "review" | "merge" };
+  autopilot: { queue: boolean; plan?: boolean; land: "review" | "merge" };
   maxCostUsd: number;
 };
 
