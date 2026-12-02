@@ -112,7 +112,22 @@ export type Project = {
 
 export type Settings = { maxParallel: number; dailyBudgetUsd: number };
 
-export type Hold = { kind: "usage_limit" | "budget"; reason: string; until: number | null };
+export type Hold = { kind: "usage_limit" | "budget" | "paused" | "restarting"; reason: string; until: number | null };
+
+/** This harn server: its checkout, version, the worker pause and an update in progress. */
+export type ServerInfo = {
+  /** The source checkout it runs from; null when it does not run from one (no updates then). */
+  source: string | null;
+  version: string | null;
+  dirty: boolean;
+  paused: boolean;
+  update: {
+    step: "idle" | "checking" | "pulling" | "building" | "waiting" | "restarting" | "failed";
+    message: string;
+    behind: number | null;
+    log: string[];
+  };
+};
 export type ServerStatus = {
   hold: Hold | null;
   spent24h: number;

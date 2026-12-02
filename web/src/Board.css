@@ -6,6 +6,7 @@
 .hold-chip:not(:has(.hold-act)) { padding-right: 11px; }
 .hold-act { font: var(--weight-medium) var(--text-xs) var(--sans); color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-chip); padding: var(--sp-2) var(--sp-10); min-height: 22px; }
 .hold-act:hover { border-color: var(--border-strong); }
+.pause-btn { min-height: 28px; }
 
 .board { display: grid; grid-template-columns: repeat(6, minmax(176px, 1fr)); gap: var(--sp-12); flex: 1; min-height: 0; overflow-x: auto; padding-bottom: var(--sp-8); align-items: start; }
 .col { background: var(--col); border: 1px solid var(--divider); border-radius: var(--radius-card); padding: var(--sp-10); display: flex; flex-direction: column; min-height: 220px; transition: border-color var(--dur-base), background var(--dur-base), opacity var(--dur-base); }
