@@ -1606,7 +1606,7 @@ impl App {
                 board.post(id, &ChatEntry::new("you", "message", &text))?;
                 t.feedback = Some(text.clone());
                 t.column = Column::Ready;
-                t.order = board.next_order(Column::Ready)?;
+                t.order = board.front_order(t.priority, &t.id)?;
                 board.save(&mut t)?;
             }
             Column::Ready => {
@@ -1651,7 +1651,7 @@ impl App {
         t.feedback = Some(text.trim().into());
         board.post(id, &ChatEntry::new("you", "message", text.trim()))?;
         t.column = Column::Ready;
-        t.order = board.next_order(Column::Ready)?;
+        t.order = board.front_order(t.priority, &t.id)?;
         board.save(&mut t)?;
         Ok(json!(t))
     }

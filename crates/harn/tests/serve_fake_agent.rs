@@ -519,3 +519,102 @@ fn a_refused_push_keeps_the_commits_and_says_why() {
         sh(&repo, "git rev-parse HEAD")
     );
 }
+
+/// A repo whose fake agent waits for `<dir>/go` before writing `word` to
+/// done.txt; the check wants "fixed". No reviewer, one attempt.
+fn gated_repo(word: &str) -> (tempfile::TempDir, std::sync::Arc<App>) {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let agent = d.path().join("fake-agent");
+    let go = d.path().join("go");
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\nwhile [ ! -f '{}' ]; do sleep 0.05; done\necho {word} > done.txt\necho '{RESULT}'\n",
+            go.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = [\"grep -q fixed done.txt\"]\nfixes = []\nmax_attempts = 1\n\
+             [review]\nenabled = false\n[agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    (d, app)
+}
+
+fn new_card(app: &App, title: &str, column: &str) -> String {
+    let t = call(
+        app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "demo", "title": title }),
+    );
+    let url = format!("/api/tasks/{}", t["id"].as_str().unwrap());
+    if column != "backlog" {
+        call(app, Method::Patch, &url, json!({ "column": column }));
+    }
+    url
+}
+
+fn chat(app: &App, url: &str, text: &str) -> Value {
+    call(
+        app,
+        Method::Post,
+        &format!("{url}/chat"),
+        json!({ "text": text }),
+    )
+}
+
+#[test]
+fn a_card_sent_back_goes_first_in_its_priority() {
+    let (d, app) = gated_repo("fixed");
+    std::fs::write(d.path().join("go"), "").unwrap();
+    let card = new_card(&app, "the card", "ready");
+    app.tick().unwrap();
+    wait_until(&app, &card, |t| t["column"] == "review");
+    // Two cards queue behind it while it waits in Review.
+    let a = new_card(&app, "queued a", "ready");
+    let b = new_card(&app, "queued b", "ready");
+    let order = |url: &str| {
+        call(&app, Method::Get, url, json!(null))["order"]
+            .as_f64()
+            .unwrap()
+    };
+
+    let t = chat(&app, &card, "rename the file")["task"].clone();
+    assert_eq!(t["column"], "ready");
+    assert_eq!(t["feedback"], "rename the file");
+    assert!(
+        order(&card) < order(&a).min(order(&b)),
+        "a reviewed card goes first"
+    );
+
+    // Two slots: the next tick takes it and only one of the cards queued
+    // before it.
+    app.tick().unwrap();
+    let col = |url: &str| call(&app, Method::Get, url, json!(null))["column"].clone();
+    assert_eq!(col(&card), "running");
+    assert_eq!(
+        [col(&a), col(&b)].iter().filter(|c| **c == "ready").count(),
+        1
+    );
+}

@@ -372,6 +372,19 @@ impl Board {
             + 1.0)
     }
 
+    /// An order that puts a card first among the Ready cards of its
+    /// priority (the queue sorts by priority, then order): work that already
+    /// has a branch and context is cheaper to finish, and may unblock others.
+    pub fn front_order(&self, priority: u8, except: &str) -> Result<f64> {
+        let first = self
+            .list()?
+            .iter()
+            .filter(|t| t.column == Column::Ready && t.priority == priority && t.id != except)
+            .map(|t| t.order)
+            .fold(f64::INFINITY, f64::min);
+        Ok(if first.is_finite() { first - 1.0 } else { 0.0 })
+    }
+
     /// The last number given, kept in `.seq` so a deleted card's number is
     /// never given again. Without the file, numbers the cards that have none.
     fn seq(&self) -> Result<u64> {
