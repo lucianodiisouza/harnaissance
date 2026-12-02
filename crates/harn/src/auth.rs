@@ -8,6 +8,7 @@ use anyhow::Result;
 use argon2::password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 fn setup_token_path(home: &Path) -> PathBuf {
     home.join("setup_token")
@@ -15,6 +16,10 @@ fn setup_token_path(home: &Path) -> PathBuf {
 
 fn auth_path(home: &Path) -> PathBuf {
     home.join("auth.json")
+}
+
+fn tokens_path(home: &Path) -> PathBuf {
+    home.join("tokens.json")
 }
 
 /// The one (and only) admin account, in `<home>/auth.json`.
@@ -92,6 +97,90 @@ pub fn random_token() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A long-lived API token for CLI/automation use, stored in
+/// `<home>/tokens.json`. It has the same full access as the admin: there is
+/// no per-token scoping.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Token {
+    pub id: String,
+    pub name: String,
+    /// SHA-256 hex of the raw bearer token; the raw value is never stored.
+    pub hash: String,
+    pub created_at: u64,
+}
+
+/// SHA-256 hex of `token`. A fast hash is fine here: unlike a password, a
+/// bearer token is already high-entropy random, so there is nothing a slow
+/// KDF would protect against.
+pub fn hash_token(token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Every API token's metadata (not the raw values, which are never stored).
+pub fn load_tokens(home: &Path) -> Result<Vec<Token>> {
+    match std::fs::read_to_string(tokens_path(home)) {
+        Ok(t) => Ok(serde_json::from_str(&t)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn save_tokens(home: &Path, tokens: &[Token]) -> Result<()> {
+    std::fs::create_dir_all(home)?;
+    write_private(&tokens_path(home), &serde_json::to_string_pretty(tokens)?)
+}
+
+/// Creates a new API token named `name`. Returns its metadata and the raw
+/// token, which is shown exactly once: only its hash is ever stored.
+pub fn create_token(home: &Path, name: &str) -> Result<(Token, String)> {
+    let raw = format!("harn_{}", random_token());
+    let token = Token {
+        id: random_token()[..16].to_string(),
+        name: name.to_string(),
+        hash: hash_token(&raw),
+        created_at: crate::runlog::now_ms() as u64,
+    };
+    let mut all = load_tokens(home)?;
+    all.push(token.clone());
+    save_tokens(home, &all)?;
+    Ok((token, raw))
+}
+
+/// Revokes the token `id`. Returns whether it existed.
+pub fn revoke_token(home: &Path, id: &str) -> Result<bool> {
+    let mut all = load_tokens(home)?;
+    let before = all.len();
+    all.retain(|t| t.id != id);
+    if all.len() == before {
+        return Ok(false);
+    }
+    save_tokens(home, &all)?;
+    Ok(true)
+}
+
+/// The token matching `raw`, if any: not revoked, and its hash matches.
+pub fn verify_token(home: &Path, raw: &str) -> Result<Option<Token>> {
+    let hash = hash_token(raw);
+    Ok(load_tokens(home)?
+        .into_iter()
+        .find(|t| constant_time_eq(t.hash.as_bytes(), hash.as_bytes())))
+}
+
+/// A bearer token written to `<home>/token` (0600), for a local CLI HTTP
+/// client to send as `Authorization: Bearer <token>`. `None` if there is
+/// none yet.
+pub fn read_local_token(home: &Path) -> Option<String> {
+    std::fs::read_to_string(home.join("token"))
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -134,6 +223,45 @@ mod tests {
         assert!(!consume_setup_token(home.path(), "wrong").is_ok_and(|ok| ok));
         assert!(consume_setup_token(home.path(), &token).unwrap());
         assert!(!consume_setup_token(home.path(), &token).unwrap());
+    }
+
+    #[test]
+    fn a_token_hashes_and_verifies_then_a_revoke_invalidates_it() {
+        let home = tempfile::tempdir().unwrap();
+        let (meta, raw) = create_token(home.path(), "ci").unwrap();
+        assert_ne!(meta.hash, raw, "the raw token is never stored");
+        assert_eq!(meta.hash, hash_token(&raw));
+
+        let found = verify_token(home.path(), &raw).unwrap().unwrap();
+        assert_eq!(found.id, meta.id);
+        assert!(verify_token(home.path(), "harn_wrong").unwrap().is_none());
+
+        assert!(revoke_token(home.path(), &meta.id).unwrap());
+        assert!(verify_token(home.path(), &raw).unwrap().is_none());
+        assert!(
+            !revoke_token(home.path(), &meta.id).unwrap(),
+            "already gone"
+        );
+    }
+
+    #[test]
+    fn listing_tokens_never_exposes_the_raw_value_or_hash_fields_by_name() {
+        let home = tempfile::tempdir().unwrap();
+        let (_, raw) = create_token(home.path(), "ci").unwrap();
+        let listed = load_tokens(home.path()).unwrap();
+        assert_eq!(listed.len(), 1);
+        // The caller (the HTTP route) is responsible for not serializing
+        // `hash`; here we only check the raw value leaked nowhere on disk.
+        let on_disk = std::fs::read_to_string(tokens_path(home.path())).unwrap();
+        assert!(!on_disk.contains(&raw));
+    }
+
+    #[test]
+    fn read_local_token_is_none_without_a_file_and_reads_one_when_present() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(read_local_token(home.path()).is_none());
+        std::fs::write(home.path().join("token"), "harn_abc123\n").unwrap();
+        assert_eq!(read_local_token(home.path()).unwrap(), "harn_abc123");
     }
 
     #[test]

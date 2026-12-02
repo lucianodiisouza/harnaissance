@@ -99,11 +99,14 @@ fn login_backoff_secs(failures: u32) -> u64 {
     1u64 << (failures - LOGIN_BACKOFF_THRESHOLD).min(6)
 }
 
-/// The request's `Cookie` and `X-CSRF-Token` headers, as seen by `respond()`.
+/// The request's `Cookie`, `X-CSRF-Token` and `Authorization` headers, as
+/// seen by `respond()`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Auth<'a> {
     pub cookie: Option<&'a str>,
     pub csrf: Option<&'a str>,
+    /// The token after `Bearer `, not the whole header.
+    pub bearer: Option<&'a str>,
 }
 
 /// A project's push to its remote: running now, or how the last one ended.
@@ -1203,15 +1206,22 @@ impl App {
             ["api", "auth", "setup"] | ["api", "auth", "login"]
         );
         if settings.auth.mode == AuthMode::Password && !open_route {
-            let session = auth
-                .cookie
-                .and_then(|c| cookie_value(c, "harn_session"))
-                .and_then(|id| self.valid_session(&id))
-                .ok_or_else(|| Fail(401, "login required".into()))?;
-            if matches!(method, Post | Put | Patch | Delete) {
-                let given = auth.csrf.unwrap_or("");
-                if given.is_empty() || given != session.csrf {
-                    return Err(Fail(403, "missing or invalid X-CSRF-Token".into()));
+            // A valid bearer token is a full stand-in for a session: no
+            // cookie, and (being non-cookie auth) no CSRF check either.
+            let bearer_ok = auth.bearer.is_some_and(|t| {
+                matches!(crate::auth::verify_token(self.reg.home(), t), Ok(Some(_)))
+            });
+            if !bearer_ok {
+                let session = auth
+                    .cookie
+                    .and_then(|c| cookie_value(c, "harn_session"))
+                    .and_then(|id| self.valid_session(&id))
+                    .ok_or_else(|| Fail(401, "login required".into()))?;
+                if matches!(method, Post | Put | Patch | Delete) {
+                    let given = auth.csrf.unwrap_or("");
+                    if given.is_empty() || given != session.csrf {
+                        return Err(Fail(403, "missing or invalid X-CSRF-Token".into()));
+                    }
                 }
             }
         }
@@ -1220,6 +1230,9 @@ impl App {
             (Post, ["api", "auth", "setup"]) => self.auth_setup(body),
             (Post, ["api", "auth", "login"]) => self.auth_login(body, &settings, extra),
             (Post, ["api", "auth", "logout"]) => self.auth_logout(auth, extra),
+            (Get, ["api", "auth", "tokens"]) => self.list_tokens(),
+            (Post, ["api", "auth", "tokens"]) => self.create_token(body),
+            (Delete, ["api", "auth", "tokens", id]) => self.revoke_token(id),
             (Get, ["api", "projects"]) => self.projects(),
             (Post, ["api", "projects"]) => self.add_project(body),
             (Post, ["api", "projects", "inspect"]) => self.inspect_project(body),
@@ -1523,6 +1536,36 @@ impl App {
             "harn_session=; HttpOnly; Secure; SameSite=Strict; Max-Age=0".into(),
         ));
         Ok(json!({ "ok": true }))
+    }
+
+    fn list_tokens(&self) -> Reply {
+        let tokens = crate::auth::load_tokens(self.reg.home())?;
+        Ok(json!(tokens
+            .into_iter()
+            .map(|t| json!({ "id": t.id, "name": t.name, "createdAt": t.created_at }))
+            .collect::<Vec<_>>()))
+    }
+
+    fn create_token(&self, body: &str) -> Reply {
+        #[derive(Deserialize)]
+        struct B {
+            name: String,
+        }
+        let b: B = parse(body)?;
+        let name = b.name.trim();
+        if name.is_empty() {
+            return Err(bad("a name is required"));
+        }
+        let (meta, raw) = crate::auth::create_token(self.reg.home(), name)?;
+        Ok(json!({ "id": meta.id, "name": meta.name, "token": raw }))
+    }
+
+    fn revoke_token(&self, id: &str) -> Reply {
+        if crate::auth::revoke_token(self.reg.home(), id)? {
+            Ok(json!({ "ok": true }))
+        } else {
+            Err(not_found())
+        }
     }
 
     fn project(&self, id: &str) -> std::result::Result<Project, Fail> {
@@ -2357,6 +2400,7 @@ fn respond(app: &App, web: Option<&Path>, mut req: Request) {
         let auth = Auth {
             cookie: req_header(&req, "Cookie"),
             csrf: req_header(&req, "X-CSRF-Token"),
+            bearer: req_header(&req, "Authorization").and_then(|h| h.strip_prefix("Bearer ")),
         };
         let (code, value, extra) = app.handle_authed(req.method(), &url, &body, auth);
         let mut res = Response::from_string(value.to_string())
