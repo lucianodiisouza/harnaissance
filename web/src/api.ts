@@ -86,6 +86,8 @@ export type Task = {
   planning: boolean;
   review: { verdict: "approve" | "changes" | "unknown"; comments: string[]; round: number } | null;
   feedback: string | null;
+  /** Notes left while it ran; they send it back to Ready when the run ends. */
+  pending?: string | null;
   /** The epic this card is in, or the card the planner split it from. */
   parent: string | null;
   priority: Priority;

@@ -263,9 +263,9 @@ const COMPOSER: Record<Task["column"], { placeholder: string; send: string; hint
     hint: "Goes into the task details.",
   },
   running: {
-    placeholder: "Leave a note…",
-    send: "Add note",
-    hint: "The agent is mid-run and won't see this. Ask for changes once it lands in Review.",
+    placeholder: "Ask for changes…",
+    send: "Save for the agent",
+    hint: "Saved for when this run ends: then the card goes back to Ready, first in line, with your notes.",
   },
   review: {
     placeholder: "Ask for changes…",

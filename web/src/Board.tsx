@@ -497,6 +497,7 @@ function Card({
         <div className="status-line waiting">waiting on {waitingOn.join(", ")}</div>
       )}
       {t.feedback && t.column === "ready" && <div className="status-line feedback">change request: {t.feedback}</div>}
+      {t.pending && t.column === "running" && <div className="status-line feedback">after this run: {t.pending}</div>}
       {t.column === "review" && t.review && (
         <div className={`status-line ${t.review.verdict === "approve" ? "approved" : "changes"}`}>
           {t.review.verdict === "approve"
