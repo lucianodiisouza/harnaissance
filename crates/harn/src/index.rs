@@ -219,11 +219,25 @@ fn skip_generics(s: &str) -> &str {
     rest
 }
 
-fn strip_prefixes<'a>(mut line: &'a str, prefixes: &[&str]) -> &'a str {
+/// Strips a leading `pub`, `pub(crate)`, `pub(super)` or `pub(in path)`
+/// visibility modifier, then a leading `async `, repeating until neither
+/// matches.
+fn strip_prefixes(mut line: &str) -> &str {
     loop {
         let mut stripped = false;
-        for p in prefixes {
-            if let Some(rest) = line.strip_prefix(p) {
+        if let Some(after) = line.strip_prefix("pub") {
+            if let Some(rest) = after.strip_prefix('(') {
+                if let Some(idx) = rest.find(')') {
+                    line = rest[idx + 1..].trim_start();
+                    stripped = true;
+                }
+            } else if after.is_empty() || after.starts_with(char::is_whitespace) {
+                line = after.trim_start();
+                stripped = true;
+            }
+        }
+        if !stripped {
+            if let Some(rest) = line.strip_prefix("async ") {
                 line = rest.trim_start();
                 stripped = true;
             }
@@ -240,7 +254,26 @@ const RUST_KEYWORDS: &[&str] = &[
 ];
 
 fn rust_symbol(line: &str) -> Option<Symbol> {
-    let rest = strip_prefixes(line.trim_start(), &["pub(crate) ", "pub ", "async "]);
+    let rest = strip_prefixes(line.trim_start());
+    // `const fn` is a function, not a const item; treat it as `fn` before
+    // the keyword scan below, which would otherwise match `const` first
+    // and read the name as the literal word `fn`.
+    if let Some(after) = rest.strip_prefix("const") {
+        if after.starts_with(char::is_whitespace) {
+            let after = after.trim_start();
+            if let Some(after_fn) = after.strip_prefix("fn") {
+                if after_fn.starts_with(char::is_whitespace) {
+                    if let Some(name) = ident_at(after_fn) {
+                        return Some(Symbol {
+                            kind: "fn".to_string(),
+                            name,
+                            line: 0,
+                        });
+                    }
+                }
+            }
+        }
+    }
     for kw in RUST_KEYWORDS {
         let Some(after) = rest.strip_prefix(kw) else {
             continue;
@@ -467,6 +500,10 @@ impl<T> Foo<T> {
 }
 const N: u32 = 1;
 pub(crate) type Alias = u32;
+pub const fn foo_const() {}
+pub(super) fn bar() {}
+pub(in crate::x) fn baz() {}
+pub(super) const fn qux() {}
 ";
         let s = syms("x.rs", content);
         assert_eq!(
@@ -516,6 +553,26 @@ pub(crate) type Alias = u32;
                     kind: "type".into(),
                     name: "Alias".into(),
                     line: 10
+                },
+                Symbol {
+                    kind: "fn".into(),
+                    name: "foo_const".into(),
+                    line: 11
+                },
+                Symbol {
+                    kind: "fn".into(),
+                    name: "bar".into(),
+                    line: 12
+                },
+                Symbol {
+                    kind: "fn".into(),
+                    name: "baz".into(),
+                    line: 13
+                },
+                Symbol {
+                    kind: "fn".into(),
+                    name: "qux".into(),
+                    line: 14
                 },
             ]
         );
