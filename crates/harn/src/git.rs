@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 use anyhow::{bail, Context, Result};
 
@@ -67,9 +68,20 @@ pub struct Worktree {
     pub base: String,
 }
 
+/// Serializes `git worktree add` calls process-wide. `App::tick` (serve.rs)
+/// spawns one thread per picked task and each calls `create_worktree`; without
+/// this lock, concurrent calls race both on picking a free branch/path name
+/// (the check-then-act below) and inside `git` itself, which can corrupt its
+/// own `.git/worktrees/<name>/commondir` bookkeeping when two `worktree add`
+/// run at once against the same repo (verified in
+/// `concurrent_create_worktree_with_distinct_slugs_all_succeed`, which fails
+/// intermittently without this lock even though every slug is distinct).
+static WORKTREE_LOCK: Mutex<()> = Mutex::new(());
+
 /// Creates branch `harn/<slug>` (or `harn/<slug>-2`, `-3`… if taken) from `base`
 /// (a resolved commit hash), checked out in `<root>/.harn/worktrees/<name>`.
 pub fn create_worktree(root: &Path, slug: &str, base: &str) -> Result<Worktree> {
+    let _guard = WORKTREE_LOCK.lock().unwrap();
     exclude_harn_dir(root)?;
     let base = base.to_string();
     let mut name = slug.to_string();
@@ -316,6 +328,69 @@ pub(crate) mod tests {
         remove_worktree(&root, &wt).unwrap();
         assert!(!wt.path.exists());
         assert!(!branch_exists(&root, &wt.branch));
+    }
+
+    /// Mirrors `max_parallel`'s cap: this many tasks can be picked at once,
+    /// each calling `create_worktree` for its own card.
+    #[test]
+    fn concurrent_create_worktree_with_distinct_slugs_all_succeed() {
+        let repo = temp_repo();
+        let root = repo_root(repo.path()).unwrap();
+        let base = head(&root).unwrap();
+
+        let results: Vec<_> = std::thread::scope(|scope| {
+            (0..16)
+                .map(|i| {
+                    let root = &root;
+                    let base = &base;
+                    scope.spawn(move || create_worktree(root, &format!("task-{i}"), base))
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect()
+        });
+
+        let worktrees: Vec<Worktree> = results
+            .into_iter()
+            .map(|r| r.expect("distinct slugs never collide, even run concurrently"))
+            .collect();
+        let branches: HashSet<_> = worktrees.iter().map(|w| w.branch.clone()).collect();
+        let paths: HashSet<_> = worktrees.iter().map(|w| w.path.clone()).collect();
+        assert_eq!(branches.len(), 16, "every branch is distinct");
+        assert_eq!(paths.len(), 16, "every path is distinct");
+    }
+
+    /// The actual race window: two task IDs are always unique in practice, but
+    /// if the same slug were ever reused concurrently, `WORKTREE_LOCK`
+    /// serializes the whole check-then-act-and-add sequence per call, so the
+    /// retry loop's `-2`, `-3`… fallback always sees an up-to-date picture and
+    /// every call still succeeds with a distinct branch.
+    #[test]
+    fn concurrent_create_worktree_with_the_same_slug_all_succeed() {
+        let repo = temp_repo();
+        let root = repo_root(repo.path()).unwrap();
+        let base = head(&root).unwrap();
+
+        let results: Vec<_> = std::thread::scope(|scope| {
+            (0..16)
+                .map(|_| {
+                    let root = &root;
+                    let base = &base;
+                    scope.spawn(move || create_worktree(root, "dup", base))
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect()
+        });
+
+        let worktrees: Vec<Worktree> = results
+            .into_iter()
+            .map(|r| r.expect("the lock serializes same-slug retries so every call succeeds"))
+            .collect();
+        let branches: HashSet<_> = worktrees.iter().map(|w| w.branch.clone()).collect();
+        assert_eq!(branches.len(), 16, "every branch is distinct");
     }
 
     #[test]
