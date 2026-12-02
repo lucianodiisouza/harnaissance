@@ -388,3 +388,134 @@ fn a_missing_check_program_fails_the_card_and_is_named_before_denials() {
     assert_eq!(denials["missing"]["command"], "harn-no-such-tool --check");
     assert_eq!(denials["denials"].as_array().unwrap().len(), 1);
 }
+
+/// A repo with a bare `origin`, a fake agent that writes done.txt, and
+/// `[autopilot] push = <push>`. Returns (tempdir, repo, bare, app).
+fn pushing_repo(
+    push: &str,
+) -> (
+    tempfile::TempDir,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::sync::Arc<App>,
+) {
+    let d = tempfile::tempdir().unwrap();
+    let (repo, bare) = (d.path().join("repo"), d.path().join("origin.git"));
+    std::fs::create_dir(&repo).unwrap();
+    let agent = d.path().join("fake-agent");
+    std::fs::write(
+        &agent,
+        format!("#!/bin/sh\necho fixed > done.txt\necho '{RESULT}'\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = [\"grep -q fixed done.txt\"]\nfixes = []\n[review]\nenabled = false\n\
+             [autopilot]\npush = \"{push}\"\n[agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        &format!(
+            "git init -q --bare -b main {b} && git init -q -b main && git config user.email t@e.com \
+             && git config user.name t && git config commit.gpgsign false && git add -A \
+             && git commit -qm init && git remote add origin {b} && git push -q -u origin main",
+            b = bare.display()
+        ),
+    );
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    (d, repo, bare, app)
+}
+
+/// Runs one card to Review and merges it.
+fn run_and_merge(app: &std::sync::Arc<App>) {
+    let t = call(
+        app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "demo", "title": "fix it" }),
+    );
+    let url = format!("/api/tasks/{}", t["id"].as_str().unwrap());
+    call(app, Method::Patch, &url, json!({ "column": "ready" }));
+    app.tick().unwrap();
+    let t = wait_until(app, &url, |t| t["column"] != "running");
+    assert_eq!(t["column"], "review", "{t}");
+    call(app, Method::Post, &format!("{url}/merge"), json!(null));
+}
+
+#[test]
+fn auto_push_sends_the_merge_to_the_remote() {
+    let (_d, repo, bare, app) = pushing_repo("auto");
+    run_and_merge(&app);
+    let state = wait_until(&app, "/api/projects/demo/push", |s| {
+        s["run"]["pushing"] == false && s["run"]["at"].is_number()
+    });
+    assert_eq!(state["mode"], "auto");
+    assert!(state["run"]["error"].is_null(), "{state}");
+    assert_eq!(state["state"]["ahead"], 0);
+    assert_eq!(
+        sh(&bare, "git rev-parse main"),
+        sh(&repo, "git rev-parse HEAD")
+    );
+    assert!(sh(&repo, "git log -1 --format=%s").starts_with("harn:"));
+}
+
+#[test]
+fn manual_push_waits_for_the_button() {
+    let (_d, repo, bare, app) = pushing_repo("manual");
+    let before = sh(&bare, "git rev-parse main");
+    run_and_merge(&app);
+    let state = call(&app, Method::Get, "/api/projects/demo/push", json!(null));
+    assert_eq!(state["mode"], "manual");
+    assert_eq!(state["state"]["ahead"], 1);
+    assert!(state["run"]["at"].is_null());
+    assert_eq!(sh(&bare, "git rev-parse main"), before);
+
+    call(&app, Method::Post, "/api/projects/demo/push", json!(null));
+    let state = wait_until(&app, "/api/projects/demo/push", |s| {
+        s["run"]["at"].is_number()
+    });
+    assert_eq!(state["state"]["ahead"], 0, "{state}");
+    assert_eq!(
+        sh(&bare, "git rev-parse main"),
+        sh(&repo, "git rev-parse HEAD")
+    );
+}
+
+#[test]
+fn a_refused_push_keeps_the_commits_and_says_why() {
+    let (_d, repo, bare, app) = pushing_repo("auto");
+    // The remote refuses every update to main.
+    std::fs::write(
+        bare.join("hooks/pre-receive"),
+        "#!/bin/sh\necho 'main is protected' >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        bare.join("hooks/pre-receive"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    run_and_merge(&app);
+    let state = wait_until(&app, "/api/projects/demo/push", |s| {
+        s["run"]["at"].is_number()
+    });
+    let error = state["run"]["error"].as_str().unwrap();
+    assert!(error.contains("could not push main to origin"), "{error}");
+    assert!(error.contains("main is protected"), "{error}");
+    assert_eq!(state["state"]["ahead"], 1);
+    assert_ne!(
+        sh(&bare, "git rev-parse main"),
+        sh(&repo, "git rev-parse HEAD")
+    );
+}

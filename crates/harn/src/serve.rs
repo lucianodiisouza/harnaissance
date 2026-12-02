@@ -19,6 +19,7 @@ use crate::config::{self, Config};
 use crate::git;
 use crate::planner;
 use crate::projects::{Project, Registry, Settings};
+use crate::remote;
 use crate::run::{self, Status};
 use crate::runs;
 use crate::update;
@@ -57,6 +58,19 @@ pub struct App {
     /// A handle to the `Arc` this app lives in, for background work started
     /// from a request.
     this: std::sync::OnceLock<std::sync::Weak<App>>,
+    /// The last push of each project, by project id.
+    pushes: Mutex<HashMap<String, PushRun>>,
+}
+
+/// A project's push to its remote: running now, or how the last one ended.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushRun {
+    pub pushing: bool,
+    pub error: Option<String>,
+    pub message: Option<String>,
+    /// Epoch ms the last push ended.
+    pub at: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -114,6 +128,7 @@ impl App {
                 ..Default::default()
             }),
             this: std::sync::OnceLock::new(),
+            pushes: Mutex::new(HashMap::new()),
         });
         let _ = app.this.set(Arc::downgrade(&app));
         app
@@ -329,7 +344,8 @@ impl App {
         }
         let busy = !self.running.lock().unwrap().is_empty()
             || !self.live.lock().unwrap().is_empty()
-            || !self.drafts.lock().unwrap().is_empty();
+            || !self.drafts.lock().unwrap().is_empty()
+            || self.pushes.lock().unwrap().values().any(|p| p.pushing);
         if busy {
             return;
         }
@@ -1023,6 +1039,12 @@ impl App {
                     .map_err(anyhow::Error::from)?;
                 Ok(json!({ "ok": true }))
             }
+            (Get, ["api", "projects", id, "push"]) => self.push_state(&self.project(id)?),
+            (Post, ["api", "projects", id, "push"]) => {
+                let p = self.project(id)?;
+                self.start_push(&p)?;
+                self.push_state(&p)
+            }
             (Get, ["api", "projects", id, "knobs"]) => {
                 let p = self.project(id)?;
                 let cfg = Config::load(&p.path).map_err(|e| bad(format!("{e:#}")))?;
@@ -1435,6 +1457,75 @@ impl App {
         Ok(json!({ "ok": true }))
     }
 
+    /// The project's branch against its remote, and the last push.
+    fn push_state(&self, p: &Project) -> Reply {
+        let mode = Config::load(&p.path)
+            .map(|c| c.autopilot.push)
+            .unwrap_or_default();
+        let state = if mode == config::Push::Off {
+            None
+        } else {
+            remote::state(&p.path, remote::REMOTE).unwrap_or(None)
+        };
+        let run = self
+            .pushes
+            .lock()
+            .unwrap()
+            .get(&p.id)
+            .cloned()
+            .unwrap_or_default();
+        Ok(json!({ "mode": mode, "state": state, "run": run }))
+    }
+
+    /// Pushes in the background; one push per project at a time. The board
+    /// polls `push_state` for the outcome.
+    fn start_push(&self, p: &Project) -> std::result::Result<(), Fail> {
+        let cfg = Config::load(&p.path).map_err(|e| bad(format!("{e:#}")))?;
+        if cfg.autopilot.push == config::Push::Off {
+            return Err(conflict(
+                "pushing is off for this project ([autopilot] push)",
+            ));
+        }
+        if remote::state(&p.path, remote::REMOTE)?.is_none() {
+            return Err(conflict(format!(
+                "no `{}` remote, or no branch checked out",
+                remote::REMOTE
+            )));
+        }
+        {
+            let mut all = self.pushes.lock().unwrap();
+            let run = all.entry(p.id.clone()).or_default();
+            if run.pushing {
+                return Err(conflict("already pushing"));
+            }
+            run.pushing = true;
+        }
+        let app = self
+            .this
+            .get()
+            .and_then(|w| w.upgrade())
+            .ok_or_else(|| Fail(500, "server not ready".into()))?;
+        let p = p.clone();
+        std::thread::spawn(move || {
+            let res = remote::push(&p.path, remote::REMOTE, &cfg.checks);
+            let mut all = app.pushes.lock().unwrap();
+            let run = all.entry(p.id.clone()).or_default();
+            run.pushing = false;
+            run.at = Some(crate::runlog::now_ms() as u64);
+            match res {
+                Ok(m) => {
+                    run.message = Some(m);
+                    run.error = None;
+                }
+                Err(e) => {
+                    run.message = None;
+                    run.error = Some(format!("{e:#}"));
+                }
+            }
+        });
+        Ok(())
+    }
+
     fn merge_task(&self, id: &str) -> Reply {
         let _g = self.lock.lock().unwrap();
         let (p, board, mut t) = self.task(id)?;
@@ -1460,6 +1551,9 @@ impl App {
         )?;
         close_epics(&board);
         notify_unblocked(&board, id, &t.title);
+        if Config::load(&p.path).is_ok_and(|c| c.autopilot.push == config::Push::Auto) {
+            let _ = self.start_push(&p);
+        }
         Ok(json!({ "task": t, "head": head }))
     }
 
