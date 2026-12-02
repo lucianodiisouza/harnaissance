@@ -127,6 +127,7 @@ fn setup_login_and_logout() {
         Auth {
             cookie: Some(&cookie),
             csrf: None,
+            bearer: None,
         },
     );
     assert_eq!(code, 200);
@@ -140,6 +141,7 @@ fn setup_login_and_logout() {
         Auth {
             cookie: Some(&cookie),
             csrf: None,
+            bearer: None,
         },
     );
     assert_eq!(code, 403);
@@ -153,6 +155,7 @@ fn setup_login_and_logout() {
         Auth {
             cookie: Some(&cookie),
             csrf: Some("garbage"),
+            bearer: None,
         },
     );
     assert_eq!(code, 403);
@@ -166,6 +169,7 @@ fn setup_login_and_logout() {
         Auth {
             cookie: Some(&cookie),
             csrf: Some(&csrf),
+            bearer: None,
         },
     );
     assert_eq!(code, 200);
@@ -178,6 +182,7 @@ fn setup_login_and_logout() {
         Auth {
             cookie: Some(&cookie),
             csrf: Some(&csrf),
+            bearer: None,
         },
     );
     assert_eq!(code, 200);
@@ -189,6 +194,7 @@ fn setup_login_and_logout() {
         Auth {
             cookie: Some(&cookie),
             csrf: None,
+            bearer: None,
         },
     );
     assert_eq!(code, 401, "the old cookie no longer works");
@@ -254,4 +260,125 @@ fn repeated_failures_are_rate_limited_then_reset_by_a_success() {
     for _ in 0..4 {
         assert_eq!(bad_login(), 401, "the reset counter is not blocked yet");
     }
+}
+
+#[test]
+fn an_api_token_authenticates_like_a_session_until_it_is_revoked() {
+    let d = tempfile::tempdir().unwrap();
+    let app = App::new(d.path().join("home"));
+    set_password_mode(&app);
+    let token = auth::create_setup_token(app.reg.home()).unwrap();
+    call(
+        &app,
+        Method::Post,
+        "/api/auth/setup",
+        json!({ "token": token, "username": "admin", "password": "hunter22" }),
+        Auth::default(),
+    );
+    let (_, v, extra) = app.handle_authed(
+        &Method::Post,
+        "/api/auth/login",
+        &json!({ "username": "admin", "password": "hunter22" }).to_string(),
+        Auth::default(),
+    );
+    let csrf = v["csrf"].as_str().unwrap().to_string();
+    let cookie = cookie_header(&extra.iter().find(|(k, _)| k == "Set-Cookie").unwrap().1);
+    let session = Auth {
+        cookie: Some(&cookie),
+        csrf: Some(&csrf),
+        bearer: None,
+    };
+
+    // Creating a token needs a session, same as any other mutating route.
+    let (code, _) = call(
+        &app,
+        Method::Post,
+        "/api/auth/tokens",
+        json!({ "name": "ci" }),
+        Auth::default(),
+    );
+    assert_eq!(code, 401);
+
+    let (code, v) = call(
+        &app,
+        Method::Post,
+        "/api/auth/tokens",
+        json!({ "name": "ci" }),
+        session,
+    );
+    assert_eq!(code, 200);
+    let id = v["id"].as_str().unwrap().to_string();
+    let raw = v["token"].as_str().unwrap().to_string();
+    assert!(raw.starts_with("harn_"));
+
+    // The listing never shows the raw token or its hash.
+    let (code, v) = call(&app, Method::Get, "/api/auth/tokens", Value::Null, session);
+    assert_eq!(code, 200);
+    assert_eq!(v[0]["id"], json!(id));
+    assert!(v[0].get("token").is_none());
+    assert!(v[0].get("hash").is_none());
+
+    // The bearer token alone, with no cookie, authenticates a GET...
+    let (code, _) = call(
+        &app,
+        Method::Get,
+        "/api/projects",
+        Value::Null,
+        Auth {
+            cookie: None,
+            csrf: None,
+            bearer: Some(&raw),
+        },
+    );
+    assert_eq!(code, 200);
+
+    // ...and a mutating route, with no CSRF token needed.
+    let (code, _) = call(
+        &app,
+        Method::Post,
+        "/api/worker/pause",
+        Value::Null,
+        Auth {
+            cookie: None,
+            csrf: None,
+            bearer: Some(&raw),
+        },
+    );
+    assert_eq!(code, 200);
+
+    // An unknown bearer token is unauthorized.
+    let (code, _) = call(
+        &app,
+        Method::Get,
+        "/api/projects",
+        Value::Null,
+        Auth {
+            cookie: None,
+            csrf: None,
+            bearer: Some("harn_nope"),
+        },
+    );
+    assert_eq!(code, 401);
+
+    // Revoking it needs a session too, and then the token no longer works.
+    let (code, _) = call(
+        &app,
+        Method::Delete,
+        &format!("/api/auth/tokens/{id}"),
+        Value::Null,
+        session,
+    );
+    assert_eq!(code, 200);
+    let (code, _) = call(
+        &app,
+        Method::Get,
+        "/api/projects",
+        Value::Null,
+        Auth {
+            cookie: None,
+            csrf: None,
+            bearer: Some(&raw),
+        },
+    );
+    assert_eq!(code, 401, "the revoked token no longer authenticates");
 }
