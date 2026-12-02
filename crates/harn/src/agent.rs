@@ -97,6 +97,12 @@ impl Collector {
                     self.result = Some(r);
                 }
             }
+            Some("rate_limit_event") => {
+                let now = crate::runlog::now_ms() as u64;
+                if let Some(r) = RateLimit::parse(&event["rate_limit_info"], now) {
+                    *RATE_LIMIT.lock().unwrap() = Some(r);
+                }
+            }
             _ => {}
         }
     }
@@ -256,6 +262,63 @@ where
         .collect();
     vars.sort();
     vars
+}
+
+/// What the CLI last said about the plan's usage limit (`rate_limit_event`
+/// in its stream). It comes with the calls it makes anyway, so knowing it is
+/// free; harn never estimates usage itself.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimit {
+    /// "allowed", "allowed_warning" (near the limit) or "rejected".
+    pub status: String,
+    /// Epoch ms the window resets, when given.
+    pub resets_at: Option<u64>,
+    /// The window, e.g. "five_hour" or "seven_day".
+    pub kind: Option<String>,
+    /// How much of the window is used, 0 to 1, when given.
+    pub utilization: Option<f64>,
+    /// Epoch ms it was seen.
+    pub at: u64,
+}
+
+static RATE_LIMIT: std::sync::Mutex<Option<RateLimit>> = std::sync::Mutex::new(None);
+
+impl RateLimit {
+    pub fn parse(info: &Value, now: u64) -> Option<Self> {
+        let status = info["status"].as_str()?.to_string();
+        let resets_at = info["resetsAt"].as_f64().map(|t| t as u64).map(|t| {
+            if t < 1_000_000_000_000 {
+                t * 1000
+            } else {
+                t
+            }
+        });
+        let utilization = info["utilization"]
+            .as_f64()
+            .map(|u| if u > 1.0 { u / 100.0 } else { u });
+        Some(Self {
+            status,
+            resets_at,
+            kind: info["rateLimitType"].as_str().map(String::from),
+            utilization,
+            at: now,
+        })
+    }
+
+    /// Near the limit or at it, and the window has not reset yet.
+    pub fn worth_showing(&self, now: u64) -> bool {
+        self.status != "allowed" && self.resets_at.is_none_or(|r| r > now)
+    }
+}
+
+/// The last `rate_limit_event` any agent call printed, while it still matters.
+pub fn rate_limit(now: u64) -> Option<RateLimit> {
+    RATE_LIMIT
+        .lock()
+        .unwrap()
+        .clone()
+        .filter(|r| r.worth_showing(now))
 }
 
 /// If an agent error is the provider's usage or rate limit, when it resets:
@@ -513,6 +576,26 @@ mod tests {
         assert!(!r.is_error);
         assert_eq!(r.usage.total(), 6210);
         assert!((r.total_cost_usd - 0.0123).abs() < 1e-9);
+    }
+
+    #[test]
+    fn reads_the_rate_limit_event() {
+        let ev = serde_json::json!({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "allowed_warning", "resetsAt": 1767225600, "rateLimitType": "five_hour", "utilization": 0.91
+        }});
+        let r = RateLimit::parse(&ev["rate_limit_info"], 1).unwrap();
+        assert_eq!(r.resets_at, Some(1_767_225_600_000));
+        assert_eq!(r.kind.as_deref(), Some("five_hour"));
+        assert!(r.worth_showing(1_767_225_599_000));
+        assert!(!r.worth_showing(1_767_225_600_001), "reset passed");
+        let ok = RateLimit::parse(&serde_json::json!({"status": "allowed"}), 1).unwrap();
+        assert!(!ok.worth_showing(1));
+        assert_eq!(RateLimit::parse(&serde_json::json!({}), 1), None);
+
+        // The collector keeps the last one for the whole process.
+        let mut c = Collector::default();
+        c.push(&ev);
+        assert_eq!(rate_limit(1).unwrap().status, "allowed_warning");
     }
 
     #[test]
