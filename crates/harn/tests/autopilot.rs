@@ -8,6 +8,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use harn::board::{Board, Column, Task};
 use harn::serve::App;
 use serde_json::{json, Value};
 use tiny_http::Method;
@@ -489,4 +490,174 @@ fn a_standing_goal_fires_on_schedule_and_refills_the_backlog() {
     wait_scheduled_runs(&e.app, &sid, 2);
     let tasks = call(&e.app, Method::Get, "/api/tasks?project=p", json!(null));
     assert_eq!(tasks.as_array().unwrap().len(), 2, "{tasks}");
+}
+
+/// A card approved for autopilot merge whose branch now conflicts with the
+/// base: instead of rotting in Review, it is sent back to Ready with
+/// feedback asking the agent to rebase, and the attempt is counted.
+#[test]
+fn a_merge_conflict_requeues_the_card_for_a_rebase() {
+    let e = setup("[review]\nenabled = true\n[autopilot]\nland = \"merge\"");
+    std::fs::write(e.repo.join("done.txt"), "orig\n").unwrap();
+    git(&e.repo, "git add -A && git commit -qm orig");
+
+    git(&e.repo, "git checkout -qb harn/conflict");
+    std::fs::write(e.repo.join("done.txt"), "branch\n").unwrap();
+    git(&e.repo, "git add -A && git commit -qm branch");
+    git(&e.repo, "git checkout -q main");
+    std::fs::write(e.repo.join("done.txt"), "main\n").unwrap();
+    git(&e.repo, "git add -A && git commit -qm main-change");
+
+    let board = Board::open(&e.repo);
+    let mut t = Task::new("p", "conflicting card", "", Column::Review, 1.0);
+    t.branch = Some("harn/conflict".into());
+    // In the past: due for an automatic retry on the very first tick.
+    t.land_retry_at = Some(1);
+    board.save(&mut t).unwrap();
+    let url = format!("/api/tasks/{}", t.id);
+
+    // Requeued for a rebase, then (since nothing but harn drives it) picked
+    // up again right away: a fresh run, this time against the real conflict,
+    // so it lands after all.
+    let out = drive(&e.app, &url, |v| v["column"] == "done");
+    assert_ne!(
+        out["branch"], "harn/conflict",
+        "the old, still-conflicting branch was abandoned"
+    );
+
+    let chat = call(&e.app, Method::Get, &format!("{url}/chat"), json!(null));
+    let texts: Vec<&str> = chat
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["text"].as_str().unwrap())
+        .collect();
+    assert!(
+        texts.iter().any(|t| t.contains("Conflicts with main")
+            && t.contains("sent back to rebase (attempt 1/5)")),
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.starts_with("Autopilot merged it")),
+        "{texts:?}"
+    );
+    assert_eq!(git(&e.repo, "cat done.txt"), "fixed");
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// A transient merge failure (here: the branch is gone) is not the card's
+/// fault either: it is retried with backoff, left in Review, instead of
+/// being sent back to the agent like a real conflict.
+#[test]
+fn a_transient_land_failure_retries_with_backoff() {
+    let e = setup("[review]\nenabled = true\n[autopilot]\nland = \"merge\"");
+    let board = Board::open(&e.repo);
+    let mut t = Task::new("p", "branch disappeared", "", Column::Review, 1.0);
+    // No branch at all: `try_land` bails with a plain message, not a
+    // `LandError::Conflict`, so this is the transient path.
+    t.land_retry_at = Some(1);
+    board.save(&mut t).unwrap();
+    let url = format!("/api/tasks/{}", t.id);
+
+    let out = drive(&e.app, &url, |v| v["landAttempts"] == 1);
+    assert_eq!(out["column"], "review", "stays put, no person needed yet");
+    let retry_at = out["landRetryAt"].as_u64().expect("a retry is scheduled");
+    assert!(retry_at > now_ms(), "the retry is in the future");
+
+    let chat = call(&e.app, Method::Get, &format!("{url}/chat"), json!(null));
+    let texts: Vec<&str> = chat
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["text"].as_str().unwrap())
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Could not merge it") && t.contains("attempt 1/5")),
+        "{texts:?}"
+    );
+}
+
+/// After enough failed transient retries, autopilot stops trying and leaves
+/// the card for a person instead of retrying forever.
+#[test]
+fn autopilot_gives_up_after_too_many_land_retries() {
+    let e = setup("[review]\nenabled = true\n[autopilot]\nland = \"merge\"");
+    let board = Board::open(&e.repo);
+    let mut t = Task::new("p", "branch disappeared", "", Column::Review, 1.0);
+    t.land_attempts = 5; // already at the cap
+    t.land_retry_at = Some(1);
+    board.save(&mut t).unwrap();
+    let url = format!("/api/tasks/{}", t.id);
+
+    let out = drive(&e.app, &url, |v| v["landAttempts"] == 6);
+    assert_eq!(out["column"], "review", "left for a person");
+    assert!(out["landRetryAt"].is_null(), "stops retrying on its own");
+
+    let chat = call(&e.app, Method::Get, &format!("{url}/chat"), json!(null));
+    let texts: Vec<&str> = chat
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["text"].as_str().unwrap())
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("could not merge it after 5 attempts")
+                && t.contains("waits in Review")),
+        "{texts:?}"
+    );
+}
+
+/// Same cap, for the rebase-requeue path: after enough conflicting rebases,
+/// autopilot stops sending the card back and leaves it in Review instead.
+#[test]
+fn autopilot_gives_up_after_too_many_rebase_requeues() {
+    let e = setup("[review]\nenabled = true\n[autopilot]\nland = \"merge\"");
+    std::fs::write(e.repo.join("done.txt"), "orig\n").unwrap();
+    git(&e.repo, "git add -A && git commit -qm orig");
+    git(&e.repo, "git checkout -qb harn/conflict");
+    std::fs::write(e.repo.join("done.txt"), "branch\n").unwrap();
+    git(&e.repo, "git add -A && git commit -qm branch");
+    git(&e.repo, "git checkout -q main");
+    std::fs::write(e.repo.join("done.txt"), "main\n").unwrap();
+    git(&e.repo, "git add -A && git commit -qm main-change");
+
+    let board = Board::open(&e.repo);
+    let mut t = Task::new("p", "conflicting card", "", Column::Review, 1.0);
+    t.branch = Some("harn/conflict".into());
+    t.land_attempts = 5; // already at the cap
+    t.land_retry_at = Some(1);
+    board.save(&mut t).unwrap();
+    let url = format!("/api/tasks/{}", t.id);
+
+    let out = drive(&e.app, &url, |v| v["landAttempts"] == 6);
+    assert_eq!(
+        out["column"], "review",
+        "left in review for a person, not requeued again"
+    );
+    assert!(out["feedback"].is_null(), "no new feedback was sent");
+
+    let chat = call(&e.app, Method::Get, &format!("{url}/chat"), json!(null));
+    let texts: Vec<&str> = chat
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["text"].as_str().unwrap())
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Still conflicts with main")
+                && t.contains("after 5 automatic rebases")),
+        "{texts:?}"
+    );
 }

@@ -159,7 +159,35 @@ fn not_found() -> Fail {
     Fail(404, "not found".into())
 }
 
+/// A marker so [`merge_task`] can tell "the task is gone" (404) apart from
+/// every other failure of [`App::try_land`] (409), which only it sees as a
+/// plain [`anyhow::Error`].
+#[derive(Debug)]
+struct NotFoundErr;
+
+impl std::fmt::Display for NotFoundErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "not found")
+    }
+}
+
+impl std::error::Error for NotFoundErr {}
+
+fn not_found_err() -> anyhow::Error {
+    NotFoundErr.into()
+}
+
 type Reply = std::result::Result<Value, Fail>;
+
+/// Automatic land attempts (rebase requeues and backoff retries) before
+/// autopilot leaves an approved card in Review for a person.
+const MAX_LAND_ATTEMPTS: u32 = 5;
+
+/// How long autopilot waits before retrying a transient land failure:
+/// doubling from 1 minute, capped at 32.
+fn land_backoff_ms(attempts: u32) -> u64 {
+    60_000 * (1u64 << attempts.saturating_sub(1).min(5))
+}
 
 impl App {
     pub fn new(home: PathBuf) -> Arc<Self> {
@@ -320,6 +348,7 @@ impl App {
             return Ok(0);
         }
         self.check_goals()?;
+        self.check_land_retries()?;
         let max = self.reg.settings()?.max_parallel as usize;
         let free = max.saturating_sub(self.running.lock().unwrap().len());
         if free == 0 {
@@ -716,6 +745,8 @@ impl App {
                     if s.status == Status::Passed {
                         t.column = Column::Review;
                         t.error = None;
+                        t.land_attempts = 0;
+                        t.land_retry_at = None;
                     } else {
                         t.column = Column::Failed;
                         t.error = Some(s.error.unwrap_or_else(|| {
@@ -746,28 +777,7 @@ impl App {
             );
         }
         if approved && !resent && autopilot.land == config::Land::Merge {
-            match self.merge_task(&task.id) {
-                Ok(_) => {
-                    let _ = board.post(
-                        &task.id,
-                        &ChatEntry::new(
-                            "harn",
-                            "status",
-                            "Autopilot merged it: checks passed and the reviewer approved.",
-                        ),
-                    );
-                }
-                Err(Fail(_, msg)) => {
-                    let _ = board.post(
-                        &task.id,
-                        &ChatEntry::new(
-                            "harn",
-                            "error",
-                            format!("Autopilot could not merge it, so it waits in Review: {msg}"),
-                        ),
-                    );
-                }
-            }
+            self.land_or_requeue(p, &task.id);
         }
         self.running.lock().unwrap().remove(&task.id);
     }
@@ -2019,15 +2029,28 @@ impl App {
     }
 
     fn merge_task(&self, id: &str) -> Reply {
+        self.try_land(id).map_err(|e| {
+            if e.downcast_ref::<NotFoundErr>().is_some() {
+                not_found()
+            } else {
+                conflict(format!("{e:#}"))
+            }
+        })
+    }
+
+    /// The merge itself, as a plain `anyhow::Result` so a caller (autopilot)
+    /// can tell a [`land::LandError::Conflict`] apart from anything else and
+    /// react differently; [`merge_task`] just reports it as a 409.
+    fn try_land(&self, id: &str) -> Result<Value> {
         let _g = self.lock.lock().unwrap();
-        let (p, board, mut t) = self.task(id)?;
-        if t.column != Column::Review {
-            return Err(conflict("only tasks in review can be merged"));
-        }
-        let branch = t.branch.clone().ok_or_else(|| conflict("no branch"))?;
-        let cfg = Config::load(&p.path).map_err(|e| conflict(format!("{e:#}")))?;
-        let landed =
-            land::land(&p.path, &branch, &cfg.checks).map_err(|e| conflict(format!("{e:#}")))?;
+        let (p, board, mut t) = self.find(id)?.ok_or_else(not_found_err)?;
+        anyhow::ensure!(
+            t.column == Column::Review,
+            "only tasks in review can be merged"
+        );
+        let branch = t.branch.clone().ok_or_else(|| anyhow!("no branch"))?;
+        let cfg = Config::load(&p.path)?;
+        let landed = land::land(&p.path, &branch, &cfg.checks)?;
         let head = landed.head.clone();
         if let Some(wt) = t.worktree.take() {
             let _ = git::git(
@@ -2053,6 +2076,146 @@ impl App {
             let _ = self.start_push(&p);
         }
         Ok(json!({ "task": t, "head": head, "checkout": landed.checkout_note() }))
+    }
+
+    /// Autopilot's attempt to land an approved card: merges it, and on
+    /// failure classifies why. A real conflict is handed back to the agent
+    /// as feedback, rebase-and-requeue, same as a person's change request.
+    /// Anything else is treated as transient and retried with backoff, both
+    /// capped at [`MAX_LAND_ATTEMPTS`] before it is left for a person.
+    fn land_or_requeue(&self, p: &Project, id: &str) {
+        let board = Board::open(&p.path);
+        match self.try_land(id) {
+            Ok(_) => {
+                let _ = board.post(
+                    id,
+                    &ChatEntry::new(
+                        "harn",
+                        "status",
+                        "Autopilot merged it: checks passed and the reviewer approved.",
+                    ),
+                );
+            }
+            Err(e) => match e.downcast_ref::<land::LandError>() {
+                Some(land::LandError::Conflict { base, files }) => {
+                    self.requeue_conflict(&board, id, base, files)
+                }
+                None => self.retry_or_park(&board, id, &format!("{e:#}")),
+            },
+        }
+    }
+
+    fn requeue_conflict(&self, board: &Board, id: &str, base: &str, files: &[String]) {
+        let _g = self.lock.lock().unwrap();
+        let Ok(Some(mut t)) = board.get(id) else {
+            return;
+        };
+        t.land_attempts += 1;
+        if t.land_attempts > MAX_LAND_ATTEMPTS {
+            let attempts = t.land_attempts - 1;
+            let _ = board.save(&mut t);
+            let _ = board.post(
+                id,
+                &ChatEntry::new(
+                    "harn",
+                    "error",
+                    format!(
+                        "Still conflicts with {base} in {}; after {attempts} automatic \
+                         rebases, this needs a person.",
+                        files.join(", "),
+                    ),
+                ),
+            );
+            return;
+        }
+        t.feedback = Some(format!(
+            "Landing this on {base} conflicts in {}. Rebase onto {base}, resolve the \
+             conflicts, and make sure the checks still pass.",
+            files.join(", ")
+        ));
+        t.column = Column::Ready;
+        if let Ok(order) = board.front_order(t.priority, &t.id) {
+            t.order = order;
+        }
+        let attempts = t.land_attempts;
+        if board.save(&mut t).is_ok() {
+            let _ = board.post(
+                id,
+                &ChatEntry::new(
+                    "harn",
+                    "status",
+                    format!(
+                        "Conflicts with {base} in {}; sent back to rebase (attempt {attempts}/{MAX_LAND_ATTEMPTS}).",
+                        files.join(", ")
+                    ),
+                ),
+            );
+        }
+    }
+
+    fn retry_or_park(&self, board: &Board, id: &str, msg: &str) {
+        let _g = self.lock.lock().unwrap();
+        let Ok(Some(mut t)) = board.get(id) else {
+            return;
+        };
+        t.land_attempts += 1;
+        if t.land_attempts > MAX_LAND_ATTEMPTS {
+            t.land_retry_at = None;
+            let attempts = t.land_attempts - 1;
+            let _ = board.save(&mut t);
+            let _ = board.post(
+                id,
+                &ChatEntry::new(
+                    "harn",
+                    "error",
+                    format!(
+                        "Autopilot could not merge it after {attempts} attempt{}, so it \
+                         waits in Review: {msg}",
+                        if attempts == 1 { "" } else { "s" }
+                    ),
+                ),
+            );
+            return;
+        }
+        let until = crate::runlog::now_ms() as u64 + land_backoff_ms(t.land_attempts);
+        t.land_retry_at = Some(until);
+        let attempts = t.land_attempts;
+        if board.save(&mut t).is_ok() {
+            let _ = board.post(
+                id,
+                &ChatEntry::new(
+                    "harn",
+                    "error",
+                    format!(
+                        "Could not merge it ({msg}); autopilot retries \
+                         (attempt {attempts}/{MAX_LAND_ATTEMPTS})."
+                    ),
+                )
+                .with_meta(json!({ "resumeAt": until })),
+            );
+        }
+    }
+
+    /// Review cards whose backoff has elapsed: tries landing them again.
+    fn check_land_retries(self: &Arc<Self>) -> Result<()> {
+        let now = crate::runlog::now_ms() as u64;
+        for p in self.reg.list()? {
+            let Ok(cfg) = Config::load(&p.path) else {
+                continue;
+            };
+            if cfg.autopilot.land != config::Land::Merge {
+                continue;
+            }
+            for t in Board::open(&p.path).list()? {
+                if t.column == Column::Review && t.land_retry_at.is_some_and(|at| at <= now) {
+                    let _ = self.update(&p, &t.id, |t| t.land_retry_at = None);
+                    let app = Arc::clone(self);
+                    let (p2, id) = (p.clone(), t.id.clone());
+                    std::thread::spawn(move || app.land_or_requeue(&p2, &id));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn start_plan(&self, id: &str) -> Reply {
@@ -2807,6 +2970,13 @@ mod tests {
 
     fn fail(reply: Reply) -> Fail {
         reply.expect_err("expected an error reply")
+    }
+
+    #[test]
+    fn merging_a_missing_task_is_a_404_not_a_409() {
+        let (_home, app) = test_app();
+        let Fail(code, _) = fail(app.merge_task("nope"));
+        assert_eq!(code, 404);
     }
 
     #[test]
