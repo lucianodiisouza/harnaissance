@@ -51,6 +51,9 @@ pub enum Action {
         agent: Option<String>,
         #[serde(default)]
         column: Option<Column>,
+        /// 0 (P0, urgent) to 3 (P3, low); P2 when left out.
+        #[serde(default)]
+        priority: Option<u8>,
     },
     /// Changes a Backlog, Ready or Failed card.
     Edit {
@@ -61,6 +64,8 @@ pub enum Action {
         body: Option<String>,
         #[serde(default)]
         agent: Option<String>,
+        #[serde(default)]
+        priority: Option<u8>,
     },
     /// Between Backlog and Ready.
     Move { id: String, column: Column },
@@ -259,7 +264,11 @@ pub fn board_snapshot(tasks: &[Task], live: &dyn Fn(&Task) -> Option<String>) ->
         }
         out.push_str(&format!("\n## {} ({})\n", col_name(col), cards.len()));
         for t in cards {
-            let mut line = format!("- [{}] {}", t.id, t.title);
+            let epic = if t.is_epic() { " · epic" } else { "" };
+            let mut line = format!(
+                "- [{}] #{} P{} {}{epic}",
+                t.id, t.number, t.priority, t.title
+            );
             if let Some(a) = &t.agent {
                 line.push_str(&format!(" · agent {a}"));
             }
@@ -338,10 +347,12 @@ pub fn system_prompt(project: &str, cfg: &Config, max_parallel: u32, snapshot: &
          spec. Agent roles for cards: {roles}\n\n\
          To change the board, end your answer with one line: {ACTIONS_MARKER} followed by a \
          JSON array. Each item is one of:\n\
-         {{\"do\": \"create\", \"title\": \"...\", \"body\": \"...\", \"agent\": null, \"column\": \"backlog\"}}\n\
-         {{\"do\": \"edit\", \"id\": \"...\", \"title\": \"...\", \"body\": \"...\", \"agent\": \"...\"}}\n\
+         {{\"do\": \"create\", \"title\": \"...\", \"body\": \"...\", \"agent\": null, \"column\": \"backlog\", \"priority\": 2}}\n\
+         {{\"do\": \"edit\", \"id\": \"...\", \"title\": \"...\", \"body\": \"...\", \"agent\": \"...\", \"priority\": 1}}\n\
          {{\"do\": \"move\", \"id\": \"...\", \"column\": \"ready\"}}  (backlog or ready only)\n\
          {{\"do\": \"plan\", \"id\": \"...\"}}  (backlog cards)\n\
+         Priority goes from 0 (P0, urgent) to 3 (P3, low); agents take Ready cards by \
+         priority, then from the top. Leave it out unless the person gives one.\n\
          Only act when the person asks for it or agrees. Put new cards in Ready only when they \
          ask for the work to start. A card's title is one imperative line under 70 characters. \
          Its body is a full spec, because an agent works from it alone. {spec}\n\

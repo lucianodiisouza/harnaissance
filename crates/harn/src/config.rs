@@ -29,6 +29,8 @@ pub struct Config {
     pub max_cost_usd: f64,
     /// What `harn serve` does without asking.
     pub autopilot: Autopilot,
+    /// How the board shows this project's cards.
+    pub board: BoardConfig,
     /// The role this run plays, set by [`Config::for_agent`]; not read from the file.
     #[serde(skip)]
     pub role: Option<Role>,
@@ -75,6 +77,22 @@ impl Default for ReviewConfig {
             max_rounds: 1,
         }
     }
+}
+
+/// How the board shows this project's cards.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BoardConfig {
+    /// Shown before a card's number: `HARN` makes `HARN-12`. Empty shows `#12`.
+    pub prefix: String,
+}
+
+/// A card prefix: empty, or up to 10 letters and digits starting with a letter.
+pub fn valid_prefix(p: &str) -> bool {
+    p.is_empty()
+        || (p.len() <= 10
+            && p.starts_with(|c: char| c.is_ascii_alphabetic())
+            && p.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
 /// What the board does on its own for this project.
@@ -181,6 +199,7 @@ impl Default for Config {
             review: ReviewConfig::default(),
             max_cost_usd: 0.0,
             autopilot: Autopilot::default(),
+            board: BoardConfig::default(),
             role: None,
         }
     }
@@ -220,6 +239,10 @@ impl Config {
         anyhow::ensure!(
             config.autopilot.land != Land::Merge || config.review.enabled,
             "autopilot.land = \"merge\" needs [review] enabled: harn merges only what the reviewer approved"
+        );
+        anyhow::ensure!(
+            valid_prefix(&config.board.prefix),
+            "board.prefix is up to 10 letters and digits, starting with a letter"
         );
         Ok(config)
     }
@@ -297,6 +320,9 @@ pub struct Knobs {
     pub max_cost_usd: f64,
     pub timeout_minutes: u64,
     pub idle_minutes: u64,
+    /// The card prefix (`[board] prefix`); empty for `#12`.
+    #[serde(default)]
+    pub prefix: String,
 }
 
 impl Config {
@@ -309,6 +335,7 @@ impl Config {
             max_cost_usd: self.max_cost_usd,
             timeout_minutes: self.agent.timeout_minutes,
             idle_minutes: self.agent.idle_minutes,
+            prefix: self.board.prefix.clone(),
         }
     }
 }
@@ -397,6 +424,13 @@ pub fn set_knobs(text: &str, k: &Knobs) -> Result<String> {
         "idle_minutes",
         value(k.idle_minutes as i64),
         k.idle_minutes == d.agent.idle_minutes,
+    );
+    put(
+        &mut doc,
+        Some("board"),
+        "prefix",
+        value(k.prefix.trim()),
+        k.prefix.trim().is_empty(),
     );
     let out = doc.to_string();
     Config::parse(&out)?;
@@ -618,6 +652,22 @@ mod tests {
         // Planning on its own without queueing is refused.
         k.queue = false;
         assert!(set_knobs(&out, &k).is_err());
+    }
+
+    #[test]
+    fn sets_the_card_prefix() {
+        let mut k = Config::default().knobs();
+        assert_eq!(k.prefix, "");
+        k.prefix = "HARN".into();
+        let out = set_knobs("", &k).unwrap();
+        assert!(out.contains("[board]\nprefix = \"HARN\""), "{out}");
+        assert_eq!(Config::parse(&out).unwrap().board.prefix, "HARN");
+        for bad in ["1AB", "A-B", "TOOLONGPREFIX"] {
+            k.prefix = bad.into();
+            assert!(set_knobs("", &k).is_err(), "{bad}");
+        }
+        k.prefix = String::new();
+        assert!(!set_knobs(&out, &k).unwrap().contains("HARN"));
     }
 
     #[test]

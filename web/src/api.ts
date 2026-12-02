@@ -60,8 +60,12 @@ export const totalTokens = (u: Usage) =>
 
 export type Column = "backlog" | "ready" | "running" | "review" | "failed" | "done";
 
+export type Priority = 0 | 1 | 2 | 3;
+
 export type Task = {
   id: string;
+  /** Short number within the project, shown as #12 or PREFIX-12. */
+  number: number;
   project: string;
   title: string;
   body: string;
@@ -82,7 +86,10 @@ export type Task = {
   planning: boolean;
   review: { verdict: "approve" | "changes" | "unknown"; comments: string[]; round: number } | null;
   feedback: string | null;
+  /** The epic this card is in, or the card the planner split it from. */
   parent: string | null;
+  priority: Priority;
+  kind: "task" | "epic";
 };
 
 export type AgentProfile = {
@@ -104,6 +111,8 @@ export type Project = {
   id: string;
   name: string;
   path: string;
+  /** The card prefix from harn.toml's [board]; empty for #12. */
+  prefix: string;
   counts: Record<Column, number>;
   /** Only in the answer to adding a project. */
   wroteToml?: boolean;

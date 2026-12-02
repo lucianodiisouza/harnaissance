@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, useAgents } from "./api";
-import { Actions, Button, Card, Choice, CodeBlock, ConfirmButton, Field, FieldError, MoneyInput, Textarea } from "./ui";
+import { Actions, Button, Card, Choice, CodeBlock, ConfirmButton, Field, FieldError, Input, MoneyInput, Textarea } from "./ui";
 import "./Config.css";
 
 export function ConfigPage({ project, onRemoved }: { project: string; onRemoved: () => void }) {
@@ -118,6 +118,8 @@ type Knobs = {
   maxCostUsd: number;
   timeoutMinutes: number;
   idleMinutes: number;
+  /** Shown before card numbers: "HARN" makes HARN-12. Empty shows #12. */
+  prefix: string;
 };
 
 /** Autopilot and limits as a form; it writes the same keys into harn.toml. */
@@ -216,6 +218,14 @@ function KnobsForm({ project, tomlDirty, onSaved }: { project: string; tomlDirty
         </Field>
         <Field label="Stuck after silence" optional="0 for never">
           <MoneyInput unit="min" min={0} value={k.idleMinutes} onChange={(e) => set({ idleMinutes: num(e.target.value) })} />
+        </Field>
+        <Field label="Card prefix" optional={`${k.prefix || "#"}${k.prefix ? "-" : ""}12`}>
+          <Input
+            value={k.prefix}
+            maxLength={10}
+            placeholder="none"
+            onChange={(e) => set({ prefix: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "") })}
+          />
         </Field>
       </div>
       <p className="muted small">

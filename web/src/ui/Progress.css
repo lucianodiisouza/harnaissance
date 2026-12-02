@@ -1,0 +1,5 @@
+/* Progress: an epic's cards done out of all. */
+.progress { display: flex; align-items: center; gap: var(--sp-8); font: var(--text-2xs) var(--mono); color: var(--muted); }
+.progress-bar { flex: 1; height: 4px; border-radius: 2px; background: var(--fill); overflow: hidden; min-width: 40px; }
+.progress-bar i { display: block; height: 100%; background: var(--ok); border-radius: 2px; transition: width var(--dur-slow) var(--ease-out); }
+.progress span { white-space: nowrap; }

@@ -1,12 +1,13 @@
 import { useState } from "react";
-import { api, useAgents, usePoll, type Column, type Project, type RunDetail, type ServerStatus, type Task } from "./api";
+import { api, useAgents, usePoll, type Column, type Priority, type Project, type RunDetail, type ServerStatus, type Task } from "./api";
 import { tokens, usd } from "./format";
 import { go } from "./App";
 import { NewTask } from "./Dialogs";
 import { TaskPanel } from "./TaskPanel";
-import { Button, Dot, EmptyState, Hint, Pill, Pulse, Tabs, Tag, Toast } from "./ui";
+import { Team } from "./Team";
+import { cardHref, cardRef, epicOf, findCard, matches, PRIORITIES, progress, QUEUED, queueCmp } from "./cards";
+import { Button, ChoicePill, Dot, EmptyState, Hint, Input, Picker, Pill, Priority as PriorityTag, Progress, Pulse, Tabs, Tag, Toast } from "./ui";
 import "./Board.css";
-
 export const COLUMNS: { id: Column; label: string; hint: string }[] = [
   { id: "backlog", label: "Backlog", hint: "Drafts. Nothing runs from here." },
   { id: "ready", label: "Ready", hint: "The queue. Agents take these from the top." },
@@ -18,6 +19,37 @@ export const COLUMNS: { id: Column; label: string; hint: string }[] = [
 
 const DRAGGABLE: Column[] = ["backlog", "ready", "failed"];
 const DROPPABLE: Column[] = ["backlog", "ready"];
+
+type View = "board" | "team";
+type Sort = "board" | "priority" | "created" | "updated";
+
+const SORTS: { value: Sort; label: string; hint: string }[] = [
+  { value: "board", label: "Board order", hint: "The queue: priority, then where you dragged it." },
+  { value: "priority", label: "Priority", hint: "P0 first in every column." },
+  { value: "created", label: "Newest", hint: "Most recently created first." },
+  { value: "updated", label: "Recently updated", hint: "Most recently changed first." },
+];
+
+/** A per-browser preference; the board works the same without storage. */
+function useStored<T extends string>(key: string, initial: T, valid: readonly T[]): [T, (v: T) => void] {
+  const [v, setV] = useState<T>(() => {
+    try {
+      const s = localStorage.getItem(`harn.board.${key}`) as T | null;
+      return s && valid.includes(s) ? s : initial;
+    } catch {
+      return initial;
+    }
+  });
+  const set = (x: T) => {
+    setV(x);
+    try {
+      localStorage.setItem(`harn.board.${key}`, x);
+    } catch {
+      // storage off: the choice lasts until reload
+    }
+  };
+  return [v, set];
+}
 
 export function Board({
   project,
@@ -38,13 +70,26 @@ export function Board({
   const [over, setOver] = useState<{ col: Column; before: string | null } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [phoneCol, setPhoneCol] = useState<Column | null>(null);
+  const [query, setQuery] = useState("");
+  const [fPriority, setFPriority] = useState<string>("any");
+  const [fAgent, setFAgent] = useState<string>("any");
+  const [fEpic, setFEpic] = useState<string>("any");
+  const [view, setView] = useStored<View>("view", "board", ["board", "team"]);
+  const [sort, setSort] = useStored<Sort>("sort", "board", ["board", "priority", "created", "updated"]);
+  const [group, setGroup] = useStored<"on" | "off">("group", "off", ["on", "off"]);
+  const agents = useAgents(project === "all" ? null : project);
   const all = project === "all";
   const names = Object.fromEntries(projects.map((p) => [p.id, p.name]));
+  const prefixes: Record<string, string> = Object.fromEntries(projects.map((p) => [p.id, p.prefix ?? ""]));
   const base = all ? "#/" : `#/p/${encodeURIComponent(project)}`;
 
   const refresh = () => {
     reload();
     onChange();
+  };
+  const say = (msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast(null), 4000);
   };
 
   if (projects.length === 0 && data) {
@@ -63,7 +108,35 @@ export function Board({
   }
   if (!data) return <p className="muted">{error ?? "Loading…"}</p>;
 
-  const byCol = (c: Column) => data.filter((t) => t.column === c).sort((a, b) => a.order - b.order);
+  const byId = new Map(data.map((t) => [t.id, t]));
+  const epics = data.filter((t) => t.kind === "epic").sort((a, b) => a.number - b.number);
+  const epicKey = (t: Task) => (t.kind === "epic" ? t.id : (epicOf(t, byId)?.id ?? null));
+  // Agents a card can have: the project's roles, and any a card already names.
+  const agentNames = [
+    ...new Set([...(agents?.agents.filter((a) => a.implements).map((a) => a.name) ?? []), ...data.flatMap((t) => (t.agent ? [t.agent] : []))]),
+  ].sort();
+
+  const filtered = query.trim() !== "" || fPriority !== "any" || fAgent !== "any" || fEpic !== "any";
+  const visible = data.filter(
+    (t) =>
+      matches(t, query, prefixes[t.project] ?? "") &&
+      (fPriority === "any" || String(t.priority) === fPriority) &&
+      (fAgent === "any" || (fAgent === "" ? !t.agent && t.kind !== "epic" : t.agent === fAgent)) &&
+      (fEpic === "any" || (fEpic === "none" ? epicKey(t) === null : epicKey(t) === fEpic)),
+  );
+  const cmp = (c: Column) =>
+    sort === "priority"
+      ? (a: Task, b: Task) => a.priority - b.priority || a.order - b.order
+      : sort === "created"
+        ? (a: Task, b: Task) => b.createdAt - a.createdAt
+        : sort === "updated"
+          ? (a: Task, b: Task) => b.updatedAt - a.updatedAt
+          : QUEUED.includes(c)
+            ? queueCmp
+            : (a: Task, b: Task) => a.order - b.order;
+  const byCol = (c: Column) => visible.filter((t) => t.column === c).sort(cmp(c));
+  // Dragging sets the queue's order, so it works only while the board shows that order.
+  const canReorder = sort === "board" && group === "off";
 
   async function drop(col: Column, before: string | null) {
     const t = dragging;
@@ -72,36 +145,111 @@ export function Board({
     if (!t || !DROPPABLE.includes(col)) return;
     const list = byCol(col).filter((x) => x.id !== t.id);
     const i = before ? list.findIndex((x) => x.id === before) : list.length;
-    const prev = list[i - 1]?.order;
-    const next = list[i]?.order;
+    const prev = list[i - 1];
+    const next = list[i];
+    // The queue sorts by priority first: a card dropped among other
+    // priorities takes theirs, so it stays where it was put.
+    const priority = Math.min(Math.max(t.priority, prev?.priority ?? 0), next?.priority ?? 3) as Priority;
+    const p = prev?.priority === priority ? prev.order : undefined;
+    const n = next?.priority === priority ? next.order : undefined;
     const order =
-      prev === undefined && next === undefined
-        ? 1
-        : prev === undefined
-          ? next! - 1
-          : next === undefined
-            ? prev + 1
-            : (prev + next) / 2;
-    if (t.column === col && t.order === order) return;
+      p === undefined && n === undefined
+        ? t.column === col
+          ? t.order
+          : Math.max(0, ...list.map((x) => x.order)) + 1
+        : p === undefined
+          ? n! - 1
+          : n === undefined
+            ? p + 1
+            : (p + n) / 2;
+    if (t.column === col && t.order === order && t.priority === priority) return;
     try {
-      await api("PATCH", `/api/tasks/${t.id}`, { column: col, order });
+      await api("PATCH", `/api/tasks/${t.id}`, { column: col, order, priority });
+      if (priority !== t.priority) say(`${cardRef(t, prefixes[t.project])} is now P${priority}, like the cards around it.`);
     } catch (e) {
-      setToast(String((e as Error).message));
-      setTimeout(() => setToast(null), 4000);
+      say(String((e as Error).message));
     }
     refresh();
   }
 
-  const open = data.find((t) => t.id === openTask);
+  const open = findCard(data, openTask, project);
   // On a phone the board shows one column at a time; start on the one that needs you.
   const shownCol: Column =
     phoneCol ?? (["review", "running", "failed", "ready", "backlog"] as Column[]).find((c) => byCol(c).length > 0) ?? "backlog";
 
+  const renderCard = (t: Task, c: Column, cards: Task[]) => {
+    const canDrop = dragging && DROPPABLE.includes(c);
+    return (
+      <div key={t.id}>
+        {over?.col === c && over.before === t.id && dragging?.id !== t.id && <div className="drop-line" />}
+        <Card
+          t={t}
+          prefix={prefixes[t.project] ?? ""}
+          project={all ? (names[t.project] ?? t.project) : null}
+          epic={group === "on" || t.kind === "epic" ? null : epicOf(t, byId)}
+          epicProgress={t.kind === "epic" ? progress(data, t.id) : null}
+          draggable={canReorder && DRAGGABLE.includes(t.column) && t.kind !== "epic"}
+          dragging={dragging?.id === t.id}
+          onDragStart={() => setDragging(t)}
+          onDragEnd={() => {
+            setDragging(null);
+            setOver(null);
+          }}
+          onDragOver={(e) => {
+            if (!canDrop) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const r = e.currentTarget.getBoundingClientRect();
+            const after = e.clientY > r.top + r.height / 2;
+            const idx = cards.findIndex((x) => x.id === t.id);
+            const before = after ? (cards[idx + 1]?.id ?? null) : t.id;
+            if (over?.col !== c || over.before !== before) setOver({ col: c, before });
+          }}
+          onOpen={() => go(cardHref(t))}
+        />
+      </div>
+    );
+  };
+
+  /** A column's cards under their epics: epics by number, then the cards in none. */
+  const grouped = (cards: Task[]) => {
+    const keys = [...new Set(cards.map(epicKey))].sort((a, b) =>
+      a === null ? 1 : b === null ? -1 : (byId.get(a)?.number ?? 0) - (byId.get(b)?.number ?? 0),
+    );
+    return keys.map((k) => ({ epic: k ? (byId.get(k) ?? null) : null, cards: cards.filter((t) => epicKey(t) === k) }));
+  };
+
+  const clear = () => {
+    setQuery("");
+    setFPriority("any");
+    setFAgent("any");
+    setFEpic("any");
+  };
+
   return (
     <>
       <div className="board-bar">
+        <Tabs
+          variant="line"
+          className="view-switch"
+          label="View"
+          value={view}
+          onChange={setView}
+          items={[
+            { id: "board", label: "Board" },
+            {
+              id: "team",
+              label: (
+                <>
+                  Team
+                  {data.some((t) => t.column === "running") && <Pulse />}
+                </>
+              ),
+            },
+          ]}
+        />
         <span className="muted small">
-          {data.length} tasks · {data.filter((t) => t.column === "ready").length} queued
+          {data.filter((t) => t.kind !== "epic").length} tasks · {data.filter((t) => t.column === "ready").length} queued
         </span>
         <WorkerStatus project={project} />
         <span className="spacer" />
@@ -109,90 +257,142 @@ export function Board({
           + New task
         </Button>
       </div>
-      <Tabs
-        variant="chips"
-        className="col-switch"
-        label="Columns"
-        value={shownCol}
-        onChange={setPhoneCol}
-        items={COLUMNS.map((c) => ({
-          id: c.id,
-          label: (
-            <>
-              <Dot col={c.id} />
-              {c.label}
-              <span className="count">{byCol(c.id).length}</span>
-            </>
-          ),
-        }))}
-      />
-      <div className="board">
-        {COLUMNS.map((c) => {
-          const cards = byCol(c.id);
-          const canDrop = dragging && DROPPABLE.includes(c.id);
-          return (
-            <section
-              key={c.id}
-              className={`col col-${c.id} ${shownCol === c.id ? "shown" : ""} ${canDrop ? "can-drop" : ""} ${dragging && !canDrop ? "no-drop" : ""} ${over?.col === c.id && canDrop ? "over" : ""}`}
-              onDragOver={(e) => {
-                if (!canDrop) return;
-                e.preventDefault();
-                if (over?.col !== c.id || over.before !== null) {
-                  if (!(e.target as HTMLElement).closest(".task")) setOver({ col: c.id, before: null });
-                }
-              }}
-              onDrop={(e) => {
-                e.preventDefault();
-                drop(c.id, over?.col === c.id ? over.before : null);
-              }}
-            >
-              <Hint text={c.hint}>
-              <header>
-                <Dot col={c.id} />
-                <h2>{c.label}</h2>
-                <span className="count">{cards.length}</span>
-              </header>
+
+      {view === "team" ? (
+        <Team tasks={data} prefixes={prefixes} names={all ? names : null} agents={agents} />
+      ) : (
+        <>
+          <div className="filter-bar">
+            <Input
+              className="board-search"
+              type="search"
+              value={query}
+              placeholder={`Search, or ${cardRef({ number: 12 }, all ? "" : prefixes[project])}`}
+              aria-label="Search cards"
+              onChange={(e) => setQuery(e.target.value)}
+            />
+            <Picker
+              label="Priority"
+              value={fPriority}
+              onChange={setFPriority}
+              active={fPriority !== "any"}
+              options={[{ value: "any", label: "Any" }, ...PRIORITIES.map((p) => ({ value: String(p.value), label: `${p.label} ${p.name}` }))]}
+            />
+            <Picker
+              label="Agent"
+              value={fAgent}
+              onChange={setFAgent}
+              active={fAgent !== "any"}
+              options={[
+                { value: "any", label: "Any" },
+                { value: "", label: "Default", hint: "The base [agent]" },
+                ...agentNames.map((a) => ({ value: a, label: a })),
+              ]}
+            />
+            {epics.length > 0 && (
+              <Picker
+                label="Epic"
+                value={fEpic}
+                onChange={setFEpic}
+                active={fEpic !== "any"}
+                options={[
+                  { value: "any", label: "Any" },
+                  { value: "none", label: "No epic" },
+                  ...epics.map((e) => ({ value: e.id, label: `${cardRef(e, prefixes[e.project])} ${e.title}` })),
+                ]}
+              />
+            )}
+            <Picker label="Sort" value={sort} onChange={setSort} active={sort !== "board"} options={SORTS} />
+            {epics.length > 0 && (
+              <Hint text="Show each column's cards under their epic">
+                <ChoicePill className="group-toggle" aria-pressed={group === "on"} on={group === "on"} onClick={() => setGroup(group === "on" ? "off" : "on")}>
+                  Group by epic
+                </ChoicePill>
               </Hint>
-              <div className="cards">
-                {cards.map((t) => (
-                  <div key={t.id}>
-                    {over?.col === c.id && over.before === t.id && dragging?.id !== t.id && <div className="drop-line" />}
-                    <Card
-                      t={t}
-                      project={all ? names[t.project] ?? t.project : null}
-                      draggable={DRAGGABLE.includes(t.column)}
-                      dragging={dragging?.id === t.id}
-                      onDragStart={() => setDragging(t)}
-                      onDragEnd={() => {
-                        setDragging(null);
-                        setOver(null);
-                      }}
-                      onDragOver={(e) => {
-                        if (!canDrop) return;
-                        e.preventDefault();
-                        e.stopPropagation();
-                        const r = e.currentTarget.getBoundingClientRect();
-                        const after = e.clientY > r.top + r.height / 2;
-                        const idx = cards.findIndex((x) => x.id === t.id);
-                        const before = after ? cards[idx + 1]?.id ?? null : t.id;
-                        if (over?.col !== c.id || over.before !== before) setOver({ col: c.id, before });
-                      }}
-                      onOpen={() => go(`#/p/${encodeURIComponent(t.project)}/t/${t.id}`)}
-                    />
+            )}
+            {filtered && (
+              <Button variant="ghost" size="sm" onClick={clear}>
+                Clear · {visible.length} shown
+              </Button>
+            )}
+          </div>
+          <Tabs
+            variant="chips"
+            className="col-switch"
+            label="Columns"
+            value={shownCol}
+            onChange={setPhoneCol}
+            items={COLUMNS.map((c) => ({
+              id: c.id,
+              label: (
+                <>
+                  <Dot col={c.id} />
+                  {c.label}
+                  <span className="count">{byCol(c.id).length}</span>
+                </>
+              ),
+            }))}
+          />
+          <div className="board">
+            {COLUMNS.map((c) => {
+              const cards = byCol(c.id);
+              const canDrop = dragging && DROPPABLE.includes(c.id);
+              return (
+                <section
+                  key={c.id}
+                  className={`col col-${c.id} ${shownCol === c.id ? "shown" : ""} ${canDrop ? "can-drop" : ""} ${dragging && !canDrop ? "no-drop" : ""} ${over?.col === c.id && canDrop ? "over" : ""}`}
+                  onDragOver={(e) => {
+                    if (!canDrop) return;
+                    e.preventDefault();
+                    if (over?.col !== c.id || over.before !== null) {
+                      if (!(e.target as HTMLElement).closest(".task")) setOver({ col: c.id, before: null });
+                    }
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    drop(c.id, over?.col === c.id ? over.before : null);
+                  }}
+                >
+                  <Hint text={c.hint}>
+                    <header>
+                      <Dot col={c.id} />
+                      <h2>{c.label}</h2>
+                      <span className="count">{cards.length}</span>
+                    </header>
+                  </Hint>
+                  <div className="cards">
+                    {group === "on"
+                      ? grouped(cards).map((g) => (
+                          <div key={g.epic?.id ?? "none"} className="epic-group">
+                            <div className="epic-head">
+                              {g.epic ? (
+                                <>
+                                  <span className="ref">{cardRef(g.epic, prefixes[g.epic.project])}</span>
+                                  <span className="ellip">{g.epic.title}</span>
+                                </>
+                              ) : (
+                                <span className="muted">No epic</span>
+                              )}
+                            </div>
+                            {g.cards.map((t) => renderCard(t, c.id, cards))}
+                          </div>
+                        ))
+                      : cards.map((t) => renderCard(t, c.id, cards))}
+                    {over?.col === c.id && over.before === null && canDrop && <div className="drop-line" />}
+                    {cards.length === 0 && !dragging && <p className="col-empty">{filtered ? "Nothing matches." : c.hint}</p>}
                   </div>
-                ))}
-                {over?.col === c.id && over.before === null && canDrop && <div className="drop-line" />}
-                {cards.length === 0 && !dragging && <p className="col-empty">{c.hint}</p>}
-              </div>
-            </section>
-          );
-        })}
-      </div>
+                </section>
+              );
+            })}
+          </div>
+        </>
+      )}
 
       {creating && (
         <NewTask
           projects={projects}
           project={all ? null : project}
+          epics={epics}
           onClose={() => setCreating(false)}
           onCreated={() => {
             setCreating(false);
@@ -203,6 +403,8 @@ export function Board({
       {openTask && (
         <TaskPanel
           task={open ?? null}
+          tasks={data}
+          prefix={open ? (prefixes[open.project] ?? "") : ""}
           projectName={open ? names[open.project] : undefined}
           onClose={() => go(base)}
           onChange={refresh}
@@ -215,7 +417,10 @@ export function Board({
 
 function Card({
   t,
+  prefix,
   project,
+  epic,
+  epicProgress,
   draggable,
   dragging,
   onDragStart,
@@ -224,7 +429,10 @@ function Card({
   onOpen,
 }: {
   t: Task;
+  prefix: string;
   project: string | null;
+  epic: Task | null;
+  epicProgress: { done: number; total: number } | null;
   draggable: boolean;
   dragging: boolean;
   onDragStart: () => void;
@@ -232,9 +440,10 @@ function Card({
   onDragOver: (e: React.DragEvent<HTMLElement>) => void;
   onOpen: () => void;
 }) {
+  const running = t.column === "running";
   return (
     <article
-      className={`task ${dragging ? "dragging" : ""} ${draggable ? "grab" : ""}`}
+      className={`task ${t.kind === "epic" ? "epic" : ""} ${dragging ? "dragging" : ""} ${draggable ? "grab" : ""}`}
       draggable={draggable}
       onDragStart={(e) => {
         e.dataTransfer.effectAllowed = "move";
@@ -245,17 +454,32 @@ function Card({
       onDragOver={onDragOver}
       onClick={onOpen}
     >
-      {(project || t.agent) && (
-        <div className="chips-row">
-          {project && (
-            <Tag tone="neutral" className="proj">
-              {project}
+      <div className="chips-row">
+        <span className="ref">{cardRef(t, prefix)}</span>
+        {t.kind === "epic" ? (
+          <Tag tone="neutral" sans>
+            Epic
+          </Tag>
+        ) : (
+          <PriorityTag p={t.priority} quiet={t.column === "done"} />
+        )}
+        {project && (
+          <Tag tone="neutral" className="proj">
+            {project}
+          </Tag>
+        )}
+        {t.agent && (
+          <Hint text={running ? `${t.agent} is working on it` : `Runs as ${t.agent}`}>
+            <Tag className={running ? "agent-live" : undefined}>
+              {running && <Pulse />}
+              {t.agent}
             </Tag>
-          )}
-          {t.agent && <Tag>{t.agent}</Tag>}
-        </div>
-      )}
+          </Hint>
+        )}
+      </div>
       <h3>{t.title}</h3>
+      {epic && <div className="epic-line ellip">{epic.title}</div>}
+      {epicProgress && <Progress done={epicProgress.done} total={epicProgress.total} />}
       {t.planning && (
         <div className="status-line planning">
           <Pulse />
@@ -272,7 +496,7 @@ function Card({
               : "reviewer gave no verdict"}
         </div>
       )}
-      {t.column === "running" && <LiveLine t={t} />}
+      {running && <LiveLine t={t} />}
       {t.column === "failed" && t.error && <p className="card-err">{t.error}</p>}
       {(t.attempts > 0 || t.branch) && (
         <footer>
@@ -287,7 +511,7 @@ function Card({
 }
 
 /** The latest feed line of a running task's current run. */
-function LiveLine({ t }: { t: Task }) {
+export function LiveLine({ t }: { t: Task }) {
   const log = t.runs[t.runs.length - 1];
   const { data } = usePoll<RunDetail>(
     log ? `/api/projects/${encodeURIComponent(t.project)}/runs/${encodeURIComponent(log)}` : null,

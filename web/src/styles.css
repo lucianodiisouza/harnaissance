@@ -38,6 +38,7 @@ h2 code.muted { margin-left: auto; }
 .small.num { font-family: var(--mono); font-size: var(--text-xs); }
 .link { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
 .spacer { flex: 1; }
+.ellip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pad { padding: var(--sp-24); }
 
 /* ---- app shell: sidebar, main, page head -------------------------------- */
