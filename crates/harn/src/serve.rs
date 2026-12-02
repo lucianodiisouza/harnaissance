@@ -20,7 +20,7 @@ use crate::git;
 use crate::inbox;
 use crate::land;
 use crate::planner;
-use crate::projects::{Project, Registry, Settings};
+use crate::projects::{AuthMode, Project, Registry, Settings};
 use crate::remote;
 use crate::run::{self, Status};
 use crate::runs;
@@ -66,6 +66,44 @@ pub struct App {
     power: Mutex<crate::power::Hold>,
     /// GitHub's state of each card's PR, cached for a short TTL.
     inbox: inbox::Cache,
+    /// Logged-in sessions, by opaque session id. In memory only: restarting
+    /// `harn serve` logs everyone out.
+    sessions: Mutex<HashMap<String, Session>>,
+    /// Consecutive failed logins, by lowercased username, for backoff.
+    login_attempts: Mutex<HashMap<String, LoginAttempts>>,
+}
+
+/// A logged-in session: who, its CSRF value (double-submit), and when it
+/// expires (epoch ms).
+#[derive(Debug, Clone)]
+struct Session {
+    csrf: String,
+    expires_at: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct LoginAttempts {
+    failures: u32,
+    /// Epoch ms of the last failure, for the backoff window.
+    at: u64,
+}
+
+/// The seconds a login must wait after `failures` consecutive bad attempts,
+/// 0 meaning it is not currently blocked.
+const LOGIN_BACKOFF_THRESHOLD: u32 = 5;
+
+fn login_backoff_secs(failures: u32) -> u64 {
+    if failures < LOGIN_BACKOFF_THRESHOLD {
+        return 0;
+    }
+    1u64 << (failures - LOGIN_BACKOFF_THRESHOLD).min(6)
+}
+
+/// The request's `Cookie` and `X-CSRF-Token` headers, as seen by `respond()`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Auth<'a> {
+    pub cookie: Option<&'a str>,
+    pub csrf: Option<&'a str>,
 }
 
 /// A project's push to its remote: running now, or how the last one ended.
@@ -138,6 +176,8 @@ impl App {
             pushes: Mutex::new(HashMap::new()),
             power: Mutex::new(crate::power::Hold::default()),
             inbox: inbox::Cache::default(),
+            sessions: Mutex::new(HashMap::new()),
+            login_attempts: Mutex::new(HashMap::new()),
         });
         let _ = app.this.set(Arc::downgrade(&app));
         app
@@ -1116,14 +1156,38 @@ impl App {
 
     // ---- HTTP ---------------------------------------------------------------
 
+    /// Handles a request with no auth headers: the right call when the
+    /// caller already knows `[auth] mode` is `off`, or does not care about
+    /// `Set-Cookie`/`X-CSRF-Token`.
     pub fn handle(&self, method: &Method, url: &str, body: &str) -> (u16, Value) {
-        match self.route(method, url, body) {
-            Ok(v) => (200, v),
-            Err(Fail(code, msg)) => (code, json!({ "error": msg })),
+        let (code, v, _) = self.handle_authed(method, url, body, Auth::default());
+        (code, v)
+    }
+
+    /// Handles a request, checking `auth` against `[auth] mode` and
+    /// returning any extra headers the response must carry (`Set-Cookie`).
+    pub fn handle_authed(
+        &self,
+        method: &Method,
+        url: &str,
+        body: &str,
+        auth: Auth,
+    ) -> (u16, Value, Vec<(String, String)>) {
+        let mut headers = Vec::new();
+        match self.route(method, url, body, &auth, &mut headers) {
+            Ok(v) => (200, v, headers),
+            Err(Fail(code, msg)) => (code, json!({ "error": msg }), headers),
         }
     }
 
-    fn route(&self, method: &Method, url: &str, body: &str) -> Reply {
+    fn route(
+        &self,
+        method: &Method,
+        url: &str,
+        body: &str,
+        auth: &Auth,
+        extra: &mut Vec<(String, String)>,
+    ) -> Reply {
         let (path, query) = url.split_once('?').unwrap_or((url, ""));
         let seg: Vec<String> = path
             .trim_matches('/')
@@ -1132,7 +1196,30 @@ impl App {
             .collect();
         let seg: Vec<&str> = seg.iter().map(String::as_str).collect();
         use Method::*;
+
+        let settings = self.reg.settings()?;
+        let open_route = matches!(
+            seg.as_slice(),
+            ["api", "auth", "setup"] | ["api", "auth", "login"]
+        );
+        if settings.auth.mode == AuthMode::Password && !open_route {
+            let session = auth
+                .cookie
+                .and_then(|c| cookie_value(c, "harn_session"))
+                .and_then(|id| self.valid_session(&id))
+                .ok_or_else(|| Fail(401, "login required".into()))?;
+            if matches!(method, Post | Put | Patch | Delete) {
+                let given = auth.csrf.unwrap_or("");
+                if given.is_empty() || given != session.csrf {
+                    return Err(Fail(403, "missing or invalid X-CSRF-Token".into()));
+                }
+            }
+        }
+
         match (method, seg.as_slice()) {
+            (Post, ["api", "auth", "setup"]) => self.auth_setup(body),
+            (Post, ["api", "auth", "login"]) => self.auth_login(body, &settings, extra),
+            (Post, ["api", "auth", "logout"]) => self.auth_logout(auth, extra),
             (Get, ["api", "projects"]) => self.projects(),
             (Post, ["api", "projects"]) => self.add_project(body),
             (Post, ["api", "projects", "inspect"]) => self.inspect_project(body),
@@ -1319,6 +1406,123 @@ impl App {
             }
             _ => Err(not_found()),
         }
+    }
+
+    fn valid_session(&self, id: &str) -> Option<Session> {
+        let now = crate::runlog::now_ms() as u64;
+        let mut sessions = self.sessions.lock().unwrap();
+        match sessions.get(id) {
+            Some(s) if s.expires_at > now => Some(s.clone()),
+            Some(_) => {
+                sessions.remove(id);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn auth_setup(&self, body: &str) -> Reply {
+        let settings = self.reg.settings()?;
+        if settings.auth.mode == AuthMode::Off {
+            return Err(not_found());
+        }
+        #[derive(Deserialize)]
+        struct B {
+            token: String,
+            username: String,
+            password: String,
+        }
+        let b: B = parse(body)?;
+        if crate::auth::load_admin(self.reg.home())?.is_some() {
+            return Err(conflict("an admin account already exists"));
+        }
+        if !crate::auth::consume_setup_token(self.reg.home(), &b.token).unwrap_or(false) {
+            return Err(Fail(401, "invalid, used, or missing setup token".into()));
+        }
+        let username = b.username.trim();
+        if username.is_empty() || b.password.len() < 8 {
+            return Err(bad("a username and an 8+ character password are required"));
+        }
+        let password_hash = crate::auth::hash_password(&b.password)?;
+        crate::auth::save_admin(
+            self.reg.home(),
+            &crate::auth::Admin {
+                username: username.to_string(),
+                password_hash,
+            },
+        )?;
+        Ok(json!({ "ok": true }))
+    }
+
+    fn auth_login(
+        &self,
+        body: &str,
+        settings: &Settings,
+        extra: &mut Vec<(String, String)>,
+    ) -> Reply {
+        #[derive(Deserialize)]
+        struct B {
+            username: String,
+            password: String,
+        }
+        let b: B = parse(body)?;
+        let key = b.username.trim().to_lowercase();
+        let now = crate::runlog::now_ms() as u64;
+        {
+            let attempts = self.login_attempts.lock().unwrap();
+            if let Some(a) = attempts.get(&key) {
+                let wait = login_backoff_secs(a.failures);
+                let elapsed = now.saturating_sub(a.at) / 1000;
+                if wait > 0 && elapsed < wait {
+                    return Err(Fail(
+                        429,
+                        format!("too many attempts; retry in {}s", wait - elapsed),
+                    ));
+                }
+            }
+        }
+        let admin = crate::auth::load_admin(self.reg.home())?;
+        let ok = admin.as_ref().is_some_and(|a| {
+            a.username.eq_ignore_ascii_case(b.username.trim())
+                && crate::auth::verify_password(&a.password_hash, &b.password)
+        });
+        if !ok {
+            let mut attempts = self.login_attempts.lock().unwrap();
+            let a = attempts.entry(key).or_default();
+            a.failures += 1;
+            a.at = now;
+            return Err(Fail(401, "invalid username or password".into()));
+        }
+        self.login_attempts.lock().unwrap().remove(&key);
+        let session_id = crate::auth::random_token();
+        let csrf = crate::auth::random_token();
+        let max_age = settings.auth.session_hours * 3600;
+        let username = admin.unwrap().username;
+        self.sessions.lock().unwrap().insert(
+            session_id.clone(),
+            Session {
+                csrf: csrf.clone(),
+                expires_at: now + max_age * 1000,
+            },
+        );
+        extra.push((
+            "Set-Cookie".into(),
+            format!(
+                "harn_session={session_id}; HttpOnly; Secure; SameSite=Strict; Max-Age={max_age}"
+            ),
+        ));
+        Ok(json!({ "ok": true, "csrf": csrf, "username": username }))
+    }
+
+    fn auth_logout(&self, auth: &Auth, extra: &mut Vec<(String, String)>) -> Reply {
+        if let Some(id) = auth.cookie.and_then(|c| cookie_value(c, "harn_session")) {
+            self.sessions.lock().unwrap().remove(&id);
+        }
+        extra.push((
+            "Set-Cookie".into(),
+            "harn_session=; HttpOnly; Secure; SameSite=Strict; Max-Age=0".into(),
+        ));
+        Ok(json!({ "ok": true }))
     }
 
     fn project(&self, id: &str) -> std::result::Result<Project, Fail> {
@@ -2129,16 +2333,39 @@ fn header(k: &str, v: &str) -> Header {
     Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap()
 }
 
+fn req_header<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
+    req.headers()
+        .iter()
+        .find(|h| h.field.equiv(name))
+        .map(|h| h.value.as_str())
+}
+
+/// The value of one cookie (e.g. `name`) out of a `Cookie` header's
+/// `a=1; b=2` list.
+fn cookie_value(cookie_header: &str, name: &str) -> Option<String> {
+    cookie_header.split(';').find_map(|kv| {
+        let (k, v) = kv.trim().split_once('=')?;
+        (k == name).then(|| v.trim().to_string())
+    })
+}
+
 fn respond(app: &App, web: Option<&Path>, mut req: Request) {
     let url = req.url().to_string();
     if url.starts_with("/api/") {
         let mut body = String::new();
         let _ = req.as_reader().read_to_string(&mut body);
-        let (code, value) = app.handle(req.method(), &url, &body);
-        let res = Response::from_string(value.to_string())
+        let auth = Auth {
+            cookie: req_header(&req, "Cookie"),
+            csrf: req_header(&req, "X-CSRF-Token"),
+        };
+        let (code, value, extra) = app.handle_authed(req.method(), &url, &body, auth);
+        let mut res = Response::from_string(value.to_string())
             .with_status_code(code)
             .with_header(header("Content-Type", "application/json"))
             .with_header(header("Cache-Control", "no-store"));
+        for (k, v) in &extra {
+            res = res.with_header(header(k, v));
+        }
         let _ = req.respond(res);
         return;
     }
@@ -2369,6 +2596,14 @@ pub fn serve(addr: &str, home: PathBuf, web: Option<PathBuf>) -> Result<()> {
     }
     app.recover()?;
     eprintln!("harn serve: http://{addr}");
+    if app.reg.settings()?.auth.mode == AuthMode::Password
+        && crate::auth::load_admin(app.reg.home())?.is_none()
+    {
+        let token = crate::auth::create_setup_token(app.reg.home())?;
+        eprintln!(
+            "harn serve: no admin account yet; POST /api/auth/setup with this one-time token: {token}"
+        );
+    }
     {
         let app = Arc::clone(&app);
         std::thread::spawn(move || loop {
