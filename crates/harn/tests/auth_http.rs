@@ -255,3 +255,192 @@ fn repeated_failures_are_rate_limited_then_reset_by_a_success() {
         assert_eq!(bad_login(), 401, "the reset counter is not blocked yet");
     }
 }
+
+fn current_code(secret: &str) -> String {
+    totp_rs::Builder::new()
+        .with_secret(totp_rs::Secret::try_from_base32(secret).unwrap())
+        .build()
+        .unwrap()
+        .generate_current()
+        .to_string()
+}
+
+#[test]
+fn totp_enroll_confirm_and_login_second_factor() {
+    let d = tempfile::tempdir().unwrap();
+    let app = App::new(d.path().join("home"));
+    set_password_mode(&app);
+    let token = auth::create_setup_token(app.reg.home()).unwrap();
+    let (code, _) = call(
+        &app,
+        Method::Post,
+        "/api/auth/setup",
+        json!({ "token": token, "username": "admin", "password": "hunter22" }),
+        Auth::default(),
+    );
+    assert_eq!(code, 200);
+
+    // Log in once (no TOTP yet) to get a session to enroll with.
+    let (code, v, extra) = app.handle_authed(
+        &Method::Post,
+        "/api/auth/login",
+        &json!({ "username": "admin", "password": "hunter22" }).to_string(),
+        Auth::default(),
+    );
+    assert_eq!(code, 200);
+    let csrf = v["csrf"].as_str().unwrap().to_string();
+    let set_cookie = extra
+        .iter()
+        .find(|(k, _)| k == "Set-Cookie")
+        .map(|(_, v)| v.clone())
+        .unwrap();
+    let cookie = cookie_header(&set_cookie);
+    let authed = Auth {
+        cookie: Some(&cookie),
+        csrf: Some(&csrf),
+    };
+
+    // Enroll: a fresh secret and otpauth:// URI, not yet active.
+    let (code, v) = call(
+        &app,
+        Method::Post,
+        "/api/auth/totp/enroll",
+        Value::Null,
+        authed,
+    );
+    assert_eq!(code, 200);
+    let secret = v["secret"].as_str().unwrap().to_string();
+    assert!(v["uri"].as_str().unwrap().starts_with("otpauth://totp/"));
+
+    // Confirming with a wrong code does not activate it.
+    let (code, _) = call(
+        &app,
+        Method::Post,
+        "/api/auth/totp/confirm",
+        json!({ "code": "000000" }),
+        authed,
+    );
+    assert_eq!(code, 401);
+
+    // The right code activates TOTP and returns one-time recovery codes.
+    let (code, v) = call(
+        &app,
+        Method::Post,
+        "/api/auth/totp/confirm",
+        json!({ "code": current_code(&secret) }),
+        authed,
+    );
+    assert_eq!(code, 200);
+    let recovery_codes: Vec<String> = v["recoveryCodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(recovery_codes.len(), 8);
+
+    let (code, _, _) = app.handle_authed(&Method::Post, "/api/auth/logout", "{}", authed);
+    assert_eq!(code, 200);
+
+    // Username+password alone now returns a pending TOTP step, no session.
+    let password_login = || {
+        call(
+            &app,
+            Method::Post,
+            "/api/auth/login",
+            json!({ "username": "admin", "password": "hunter22" }),
+            Auth::default(),
+        )
+    };
+    let (code, v) = password_login();
+    assert_eq!(code, 200);
+    assert_eq!(v["totpRequired"], true);
+    let pending = v["pending"].as_str().unwrap().to_string();
+
+    // A wrong TOTP code fails and sets no session cookie.
+    let (code, _, extra) = app.handle_authed(
+        &Method::Post,
+        "/api/auth/login/totp",
+        &json!({ "pending": pending, "code": "000000" }).to_string(),
+        Auth::default(),
+    );
+    assert_eq!(code, 401);
+    assert!(!extra.iter().any(|(k, _)| k == "Set-Cookie"));
+
+    // The correct code issues the session.
+    let (code, v) = password_login();
+    let pending = v["pending"].as_str().unwrap().to_string();
+    let (code2, v, extra) = app.handle_authed(
+        &Method::Post,
+        "/api/auth/login/totp",
+        &json!({ "pending": pending, "code": current_code(&secret) }).to_string(),
+        Auth::default(),
+    );
+    assert_eq!(code, 200);
+    assert_eq!(code2, 200);
+    assert!(v["csrf"].as_str().is_some());
+    assert!(extra.iter().any(|(k, _)| k == "Set-Cookie"));
+
+    // A recovery code works once, then is rejected the second time.
+    let (code, v) = password_login();
+    assert_eq!(code, 200);
+    let pending = v["pending"].as_str().unwrap().to_string();
+    let recovery_code = recovery_codes[0].clone();
+    let (code, _, extra) = app.handle_authed(
+        &Method::Post,
+        "/api/auth/login/totp",
+        &json!({ "pending": pending, "recoveryCode": recovery_code }).to_string(),
+        Auth::default(),
+    );
+    assert_eq!(code, 200);
+    assert!(extra.iter().any(|(k, _)| k == "Set-Cookie"));
+
+    let (code, v) = password_login();
+    assert_eq!(code, 200);
+    let pending = v["pending"].as_str().unwrap().to_string();
+    let (code, _) = call(
+        &app,
+        Method::Post,
+        "/api/auth/login/totp",
+        json!({ "pending": pending, "recoveryCode": recovery_code }),
+        Auth::default(),
+    );
+    assert_eq!(code, 401, "a recovery code is used once");
+}
+
+#[test]
+fn require_totp_blocks_login_until_a_factor_is_active() {
+    let d = tempfile::tempdir().unwrap();
+    let app = App::new(d.path().join("home"));
+    app.reg
+        .save_settings(&Settings {
+            auth: AuthSettings {
+                mode: AuthMode::Password,
+                require_totp: true,
+                ..AuthSettings::default()
+            },
+            ..Settings::default()
+        })
+        .unwrap();
+    let token = auth::create_setup_token(app.reg.home()).unwrap();
+    let (code, _) = call(
+        &app,
+        Method::Post,
+        "/api/auth/setup",
+        json!({ "token": token, "username": "admin", "password": "hunter22" }),
+        Auth::default(),
+    );
+    assert_eq!(code, 200);
+
+    let (code, _) = call(
+        &app,
+        Method::Post,
+        "/api/auth/login",
+        json!({ "username": "admin", "password": "hunter22" }),
+        Auth::default(),
+    );
+    assert_eq!(
+        code, 403,
+        "require_totp blocks login before TOTP is enrolled"
+    );
+}

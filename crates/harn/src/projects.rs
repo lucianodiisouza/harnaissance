@@ -52,7 +52,8 @@ pub enum AuthMode {
 #[serde(rename_all = "camelCase", default)]
 pub struct AuthSettings {
     pub mode: AuthMode,
-    /// Not implemented yet; reserved for a future TOTP second factor.
+    /// When true, login is blocked until the admin account has an active
+    /// (confirmed) TOTP factor; see `serve::App::auth_login`.
     pub require_totp: bool,
     /// How long a session cookie lasts after login.
     pub session_hours: u64,
