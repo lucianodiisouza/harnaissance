@@ -573,7 +573,7 @@ function Blocked({ t }: { t: Task }) {
         ))}
       </ul>
       {err && <FieldError>{err}</FieldError>}
-      <p className="blocked-foot">Allowing adds the rule to harn.toml, under the {who}'s allowed tools.</p>
+      <p className="blocked-foot">Allowing adds the rule for the {who} to <code>.harn/allow.toml</code>, a local file next to harn.toml that is not committed.</p>
     </>
   );
   if (missing) {

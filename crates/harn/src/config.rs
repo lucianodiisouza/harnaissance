@@ -34,6 +34,36 @@ pub struct Config {
     /// The role this run plays, set by [`Config::for_agent`]; not read from the file.
     #[serde(skip)]
     pub role: Option<Role>,
+    /// Rules from [`LOCAL_ALLOW`] for named profiles, added on top of their
+    /// own list by [`Config::for_agent`]; not read from harn.toml.
+    #[serde(skip)]
+    pub local_allow: BTreeMap<String, Vec<String>>,
+}
+
+/// Tool rules allowed from the board, kept out of the versioned harn.toml:
+/// local to this checkout (inside `.harn/`, which git skips). Same shape as
+/// harn.toml: `[agent] allowed_tools` and `[agents.<name>] allowed_tools`.
+pub const LOCAL_ALLOW: &str = ".harn/allow.toml";
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct LocalAllow {
+    agent: LocalList,
+    agents: BTreeMap<String, LocalList>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct LocalList {
+    allowed_tools: Vec<String>,
+}
+
+fn extend_unique(list: &mut Vec<String>, more: &[String]) {
+    for r in more {
+        if !list.contains(r) {
+            list.push(r.clone());
+        }
+    }
 }
 
 /// What a role changes. Unset fields keep the base `[agent]` and `checks`.
@@ -220,6 +250,7 @@ impl Default for Config {
             autopilot: Autopilot::default(),
             board: BoardConfig::default(),
             role: None,
+            local_allow: BTreeMap::new(),
         }
     }
 }
@@ -306,6 +337,9 @@ impl Config {
         if let Some(t) = p.allowed_tools {
             c.agent.allowed_tools = t;
         }
+        if let Some(more) = self.local_allow.get(name) {
+            extend_unique(&mut c.agent.allowed_tools, more);
+        }
         if let Some(ch) = p.checks {
             c.checks = ch;
         }
@@ -321,13 +355,26 @@ impl Config {
     }
 
     /// Reads `harn.toml` from `dir`, or returns the defaults if it does not exist.
+    /// Rules in [`LOCAL_ALLOW`] are added to the lists they name.
     pub fn load(dir: &Path) -> Result<Self> {
         let path = dir.join(FILE_NAME);
-        match std::fs::read_to_string(&path) {
-            Ok(text) => Self::parse(&text).with_context(|| path.display().to_string()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e).with_context(|| path.display().to_string()),
+        let mut c = match std::fs::read_to_string(&path) {
+            Ok(text) => Self::parse(&text).with_context(|| path.display().to_string())?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => return Err(e).with_context(|| path.display().to_string()),
+        };
+        let local = dir.join(LOCAL_ALLOW);
+        if let Ok(text) = std::fs::read_to_string(&local) {
+            let l: LocalAllow =
+                toml::from_str(&text).with_context(|| local.display().to_string())?;
+            extend_unique(&mut c.agent.allowed_tools, &l.agent.allowed_tools);
+            c.local_allow = l
+                .agents
+                .into_iter()
+                .map(|(k, v)| (k, v.allowed_tools))
+                .collect();
         }
+        Ok(c)
     }
 }
 
@@ -571,9 +618,100 @@ pub fn allow_tool(text: &str, agent: Option<&str>, rule: &str) -> Result<String>
     Ok(out)
 }
 
+/// Adds `rule` to [`LOCAL_ALLOW`] under `root`, for profile `agent` (or the
+/// base `[agent]` for None). harn.toml is not touched.
+pub fn allow_local(root: &Path, agent: Option<&str>, rule: &str) -> Result<()> {
+    use toml_edit::{Array, DocumentMut, Item};
+    let cfg = Config::load(root)?;
+    if let Some(a) = agent {
+        anyhow::ensure!(
+            cfg.agents.contains_key(a) || builtin_profile(a).is_none(),
+            "the built-in {a} only reads; give it tools by defining [agents.{a}] in harn.toml"
+        );
+    }
+    crate::git::exclude_harn_dir(root)?;
+    let path = root.join(LOCAL_ALLOW);
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+        "# Tool rules allowed from the board. Local to this checkout, not committed;\n\
+         # added to the allowed_tools in harn.toml.\n"
+            .into()
+    });
+    let mut doc: DocumentMut = text.parse().context("invalid .harn/allow.toml")?;
+    let table = match agent {
+        Some(a) => {
+            if !doc.contains_key("agents") {
+                let mut t = toml_edit::Table::new();
+                t.set_implicit(true);
+                doc["agents"] = Item::Table(t);
+            }
+            let agents = doc["agents"]
+                .as_table_like_mut()
+                .context("agents is not a table")?;
+            if agents.get(a).is_none() {
+                agents.insert(a, toml_edit::table());
+            }
+            agents
+                .get_mut(a)
+                .and_then(|i| i.as_table_like_mut())
+                .context("agents entry is not a table")?
+        }
+        None => {
+            if !doc.contains_key("agent") {
+                doc["agent"] = toml_edit::table();
+            }
+            doc["agent"]
+                .as_table_like_mut()
+                .context("[agent] is not a table")?
+        }
+    };
+    if table.get("allowed_tools").is_none() {
+        table.insert("allowed_tools", Item::Value(Array::new().into()));
+    }
+    let list = table
+        .get_mut("allowed_tools")
+        .and_then(|i| i.as_array_mut())
+        .context("allowed_tools is not a list")?;
+    if !list.iter().any(|v| v.as_str() == Some(rule)) {
+        list.push(rule);
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, doc.to_string())?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_allow_rules_add_to_harn_toml() {
+        let repo = crate::git::tests::temp_repo();
+        let r = repo.path();
+        std::fs::write(
+            r.join(FILE_NAME),
+            "[agent]\nallowed_tools = [\"Bash(cargo *)\"]\n[agents.web]\nallowed_tools = [\"Bash(pnpm *)\"]\n",
+        )
+        .unwrap();
+        let before = std::fs::read_to_string(r.join(FILE_NAME)).unwrap();
+        allow_local(r, None, "Bash(which *)").unwrap();
+        allow_local(r, None, "Bash(which *)").unwrap();
+        allow_local(r, Some("web"), "Bash(node *)").unwrap();
+        assert!(allow_local(r, Some("reviewer"), "Edit").is_err());
+        // harn.toml is untouched and git does not see the local file.
+        assert_eq!(std::fs::read_to_string(r.join(FILE_NAME)).unwrap(), before);
+        assert_eq!(
+            crate::git::git(r, &["status", "--porcelain"]).unwrap(),
+            "?? harn.toml"
+        );
+        let c = Config::load(r).unwrap();
+        assert_eq!(c.agent.allowed_tools, ["Bash(cargo *)", "Bash(which *)"]);
+        assert_eq!(
+            c.for_agent("web").unwrap().agent.allowed_tools,
+            ["Bash(pnpm *)", "Bash(node *)"]
+        );
+    }
 
     #[test]
     fn empty_file_gives_defaults() {

@@ -1800,7 +1800,8 @@ impl App {
         Ok(json!({ "agent": t.agent, "denials": out, "missing": missing }))
     }
 
-    /// Adds a rule to the `allowed_tools` of the card's agent in harn.toml.
+    /// Adds a rule for the card's agent to `.harn/allow.toml`, the local
+    /// list added to harn.toml's `allowed_tools`.
     fn allow(&self, id: &str, body: &str) -> Reply {
         #[derive(Deserialize)]
         struct B {
@@ -1811,12 +1812,9 @@ impl App {
             return Err(bad("which rule?"));
         }
         let (p, _, t) = self.task(id)?;
-        let path = p.path.join(config::FILE_NAME);
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let out = config::allow_tool(&text, t.agent.as_deref(), &rule)
+        config::allow_local(&p.path, t.agent.as_deref(), &rule)
             .map_err(|e| bad(format!("{e:#}")))?;
-        std::fs::write(&path, out).map_err(anyhow::Error::from)?;
-        Ok(json!({ "rule": rule, "agent": t.agent }))
+        Ok(json!({ "rule": rule, "agent": t.agent, "file": config::LOCAL_ALLOW }))
     }
 
     fn discard_task(&self, id: &str) -> Reply {
