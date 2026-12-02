@@ -14,6 +14,7 @@ pub mod git;
 pub mod index;
 pub mod inspect;
 pub mod planner;
+pub mod power;
 pub mod projects;
 pub mod remote;
 pub mod run;
