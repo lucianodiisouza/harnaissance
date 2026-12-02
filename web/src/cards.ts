@@ -69,6 +69,19 @@ export function matches(t: Task, query: string, prefix: string) {
 /** A link to a card: its number when it has one, which stays the same for good. */
 export const cardHref = (t: Task) => `#/p/${encodeURIComponent(t.project)}/t/${t.number || t.id}`;
 
+/** Whether path `a` and `b` are the same file, or one is a parent folder of the other. */
+function pathOverlap(a: string, b: string): boolean {
+  if (a === b) return true;
+  const an = a.endsWith("/") ? a : `${a}/`;
+  const bn = b.endsWith("/") ? b : `${b}/`;
+  return an.startsWith(bn) || bn.startsWith(an);
+}
+
+/** Whether two cards' `touches` name the same file or a parent/child folder of it. Ports `board::touches_overlap`. */
+export function touchesOverlap(a: string[], b: string[]): boolean {
+  return a.length > 0 && b.length > 0 && a.some((x) => b.some((y) => pathOverlap(x, y)));
+}
+
 /** The card a route argument names: an id, or a number within `project`. */
 export function findCard(all: Task[], arg: string | undefined, project: string) {
   if (!arg) return undefined;

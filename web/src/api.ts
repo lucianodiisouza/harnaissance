@@ -103,6 +103,8 @@ export type Task = {
   pending?: string | null;
   /** The epic this card is in, or the card the planner split it from. */
   parent: string | null;
+  /** Files or folders the planner expects this card to change. */
+  touches: string[];
   priority: Priority;
   kind: "task" | "epic";
   /** Other cards on this board that must be Done before this one runs. */
