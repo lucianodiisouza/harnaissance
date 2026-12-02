@@ -112,6 +112,10 @@
 .card-meta { padding-bottom: var(--sp-4); border-bottom: 1px solid var(--divider); }
 .epic-cards { display: flex; flex-direction: column; gap: var(--sp-8); }
 .epic-cards h3 { margin: 0; }
+.depends-on { display: flex; flex-direction: column; gap: var(--sp-8); }
+.depends-on h3 { margin: 0; }
 .link-list { display: flex; flex-direction: column; gap: var(--sp-6); }
 .link-list .link-row > span:first-child { display: flex; align-items: center; gap: var(--sp-6); }
+.depend-row { display: flex; align-items: center; gap: var(--sp-6); }
+.depend-row .link-row { flex: 1; min-width: 0; }
 .drawer-head .ref { font-size: var(--text-xs); }

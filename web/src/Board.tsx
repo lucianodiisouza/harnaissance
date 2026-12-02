@@ -191,7 +191,7 @@ export function Board({
           waitingOn={t.dependsOn
             .map((id) => byId.get(id))
             .filter((d): d is Task => !!d && d.column !== "done")
-            .map((d) => d.title)}
+            .map((d) => ({ ref: cardRef(d, prefixes[d.project] ?? ""), title: d.title, failed: d.column === "failed" }))}
           draggable={canReorder && DRAGGABLE.includes(t.column) && t.kind !== "epic"}
           dragging={dragging?.id === t.id}
           onDragStart={() => setDragging(t)}
@@ -439,7 +439,7 @@ function Card({
   project: string | null;
   epic: Task | null;
   epicProgress: { done: number; total: number } | null;
-  waitingOn: string[];
+  waitingOn: { ref: string; title: string; failed: boolean }[];
   draggable: boolean;
   dragging: boolean;
   onDragStart: () => void;
@@ -494,7 +494,10 @@ function Card({
         </div>
       )}
       {waitingOn.length > 0 && (
-        <div className="status-line waiting">waiting on {waitingOn.join(", ")}</div>
+        <div className={`status-line ${waitingOn[0].failed ? "changes" : "waiting"}`}>
+          Waiting on {waitingOn[0].ref} {waitingOn[0].failed ? "failed" : waitingOn[0].title}
+          {waitingOn.length > 1 ? ` +${waitingOn.length - 1}` : ""}
+        </div>
       )}
       {t.column === "ready" && t.queuePosition !== null && t.queuePosition > 2 && (
         <div className="status-line">{ordinal(t.queuePosition)} in queue</div>
