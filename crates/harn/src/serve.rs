@@ -24,7 +24,6 @@ use crate::inbox;
 use crate::land;
 use crate::planner;
 use crate::projects::{AuthMode, Project, Registry, Settings};
-use crate::push;
 use crate::remote;
 use crate::run::{self, Status};
 use crate::runs;
@@ -526,7 +525,7 @@ impl App {
         }
         let now = crate::runlog::now_ms() as u64;
         let text = compose_digest(&self.reg, now, self.hold()?)?;
-        push::notify(self.reg.home(), "Morning digest", &text)?;
+        self.reg.notify_push("Morning digest", &text);
         self.reg.set_digest_last_sent(&today)
     }
 
@@ -1117,6 +1116,7 @@ impl App {
             }
         }
         let mut resent = false;
+        let mut reached: Option<Column> = None;
         let _ = self.update(p, &task.id, |t| {
             match outcome {
                 Ok(s) => {
@@ -1141,6 +1141,7 @@ impl App {
                     t.error = Some(format!("{e:#}"));
                 }
             }
+            reached = Some(t.column);
             // Comments left during the run send it straight back, first in
             // its priority, without waiting for a person in Review.
             if let Some(notes) = t.pending.take() {
@@ -1148,6 +1149,19 @@ impl App {
                 resent = true;
             }
         });
+        if !resent && matches!(reached, Some(Column::Review) | Some(Column::Failed)) {
+            if let Ok(settings) = self.reg.settings() {
+                if settings.notifications_enabled {
+                    let verb = if reached == Some(Column::Review) {
+                        "is ready for review"
+                    } else {
+                        "failed"
+                    };
+                    self.reg
+                        .notify_push(&format!("{} {verb}", p.name), &task.title);
+                }
+            }
+        }
         if resent {
             let _ = board.post(
                 &task.id,
@@ -1834,6 +1848,23 @@ impl App {
                     .unwrap_or_else(home_dir);
                 let l = crate::browse::list(&path).map_err(|e| bad(format!("{e:#}")))?;
                 Ok(json!(l))
+            }
+            (Get, ["api", "push", "vapid-public-key"]) => {
+                Ok(json!({ "publicKey": self.reg.vapid_public_key()? }))
+            }
+            (Post, ["api", "push", "subscribe"]) => {
+                let sub: crate::push::Subscription = parse(body)?;
+                self.reg.push_subscribe(sub)?;
+                Ok(json!({ "ok": true }))
+            }
+            (Delete, ["api", "push", "subscribe"]) => {
+                #[derive(Deserialize)]
+                struct B {
+                    endpoint: String,
+                }
+                let b: B = parse(body)?;
+                self.reg.push_unsubscribe(&b.endpoint)?;
+                Ok(json!({ "ok": true }))
             }
             (Get, ["api", "settings"]) => Ok(json!(self.reg.settings()?)),
             (Get, ["api", "status"]) => {

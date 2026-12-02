@@ -181,6 +181,9 @@ mod tests {
         commit_all(root, &format!("harn: {file}")).unwrap();
     }
 
+    /// `--git-dir` makes this an explicit bare operation: some setups (e.g.
+    /// `safe.bareRepository = explicit`) refuse a bare repo found only by
+    /// `cwd`.
     fn remote_head(bare: &Path) -> String {
         // `--git-dir` names the bare repo explicitly; newer git's
         // `safe.bareRepository` check otherwise refuses to treat the cwd as

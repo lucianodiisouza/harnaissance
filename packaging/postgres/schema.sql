@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS settings (
 -- added), so the column needs its own migration too.
 ALTER TABLE settings ADD COLUMN IF NOT EXISTS proxy_settings TEXT NOT NULL DEFAULT '{}';
 ALTER TABLE settings ADD COLUMN IF NOT EXISTS oidc_settings TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE settings ADD COLUMN IF NOT EXISTS notifications_enabled BOOLEAN NOT NULL DEFAULT TRUE;
 
 -- The daily digest push: whether it is on, and the local hour (0-23) it goes out.
 ALTER TABLE settings ADD COLUMN IF NOT EXISTS digest_enabled BOOLEAN NOT NULL DEFAULT FALSE;

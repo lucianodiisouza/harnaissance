@@ -43,6 +43,101 @@ fn call(app: &App, method: Method, url: &str, body: Value) -> Value {
     v
 }
 
+/// A push subscription with real P-256 subscriber keys, so `push::notify`
+/// really encrypts a payload for it, pointed at a fake push service the
+/// test runs itself.
+fn fake_push_subscription(port: u16) -> Value {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    let secret = p256::SecretKey::random(&mut rand::rngs::OsRng);
+    let p256dh = URL_SAFE_NO_PAD.encode(secret.public_key().to_sec1_bytes());
+    let mut auth = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut auth);
+    json!({
+        "endpoint": format!("http://127.0.0.1:{port}/push"),
+        "p256dh": p256dh,
+        "auth": URL_SAFE_NO_PAD.encode(auth),
+    })
+}
+
+#[test]
+fn a_card_reaching_review_sends_exactly_one_push() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let agent = d.path().join("fake-agent");
+    std::fs::write(
+        &agent,
+        format!("#!/bin/sh\necho fixed > done.txt\necho '{RESULT}'\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = [\"grep -q fixed done.txt\"]\nfixes = []\n[agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+
+    let app = App::new(d.path().join("home"));
+
+    // A fake push service: `notify()` posts the encrypted payload here.
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let received = std::thread::spawn(move || {
+        let mut count = 0usize;
+        while stop_rx.try_recv().is_err() {
+            if let Ok(Some(req)) = server.recv_timeout(Duration::from_millis(50)) {
+                let _ = req.respond(tiny_http::Response::empty(201));
+                count += 1;
+            }
+        }
+        count
+    });
+
+    call(
+        &app,
+        Method::Post,
+        "/api/push/subscribe",
+        fake_push_subscription(port),
+    );
+
+    let p = call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    assert_eq!(p["id"], "demo");
+    let t = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "demo", "title": "make done.txt say fixed" }),
+    );
+    let id = t["id"].as_str().unwrap().to_string();
+    let url = format!("/api/tasks/{id}");
+    call(&app, Method::Patch, &url, json!({ "column": "ready" }));
+    assert_eq!(app.tick().unwrap(), 1);
+
+    let task = wait_until(&app, &url, |t| t["column"] != "running");
+    assert_eq!(task["column"], "review", "{task}");
+
+    // Give the (local, synchronous) push send a moment to land, then a
+    // moment more to make sure no second one follows.
+    std::thread::sleep(Duration::from_millis(500));
+    stop_tx.send(()).unwrap();
+    assert_eq!(received.join().unwrap(), 1);
+}
+
 #[test]
 fn ready_task_runs_lands_in_review_and_merges() {
     let d = tempfile::tempdir().unwrap();

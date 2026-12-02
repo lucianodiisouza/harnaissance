@@ -65,6 +65,9 @@ pub struct Settings {
     /// The worker starts no new card once agents spent this much (USD) in
     /// the last 24 hours, across all projects. 0 means no limit.
     pub daily_budget_usd: f64,
+    /// Whether a card reaching Review or Failed sends a Web Push
+    /// notification to every subscribed browser.
+    pub notifications_enabled: bool,
     /// How `harn serve`'s HTTP API authenticates requests.
     pub auth: AuthSettings,
     /// Whether a daily digest push goes out across every project.
@@ -78,6 +81,7 @@ impl Default for Settings {
         Self {
             max_parallel: 2,
             daily_budget_usd: 0.0,
+            notifications_enabled: true,
             auth: AuthSettings::default(),
             digest_enabled: false,
             digest_hour: 8,
@@ -609,7 +613,7 @@ impl Registry {
             }
             Backend::Postgres(client) => {
                 let row = client.lock().unwrap().query_opt(
-                    "SELECT max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings, oidc_settings, digest_enabled, digest_hour \
+                    "SELECT max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings, oidc_settings, notifications_enabled, digest_enabled, digest_hour \
                      FROM settings WHERE id = 1",
                     &[],
                 )?;
@@ -617,6 +621,7 @@ impl Registry {
                     Some(r) => Settings {
                         max_parallel: r.get::<_, i32>(0) as u32,
                         daily_budget_usd: r.get(1),
+                        notifications_enabled: r.get(7),
                         auth: AuthSettings {
                             mode: match r.get::<_, String>(2).as_str() {
                                 "password" => AuthMode::Password,
@@ -629,8 +634,8 @@ impl Registry {
                             proxy: serde_json::from_str(&r.get::<_, String>(5)).unwrap_or_default(),
                             oidc: serde_json::from_str(&r.get::<_, String>(6)).unwrap_or_default(),
                         },
-                        digest_enabled: r.get(7),
-                        digest_hour: r.get::<_, i16>(8) as u8,
+                        digest_enabled: r.get(8),
+                        digest_hour: r.get::<_, i16>(9) as u8,
                     },
                     None => Settings::default(),
                 })
@@ -665,10 +670,11 @@ impl Registry {
                 let proxy = serde_json::to_string(&s.auth.proxy)?;
                 let oidc = serde_json::to_string(&s.auth.oidc)?;
                 client.lock().unwrap().execute(
-                    "INSERT INTO settings (id, max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings, oidc_settings, digest_enabled, digest_hour) \
-                     VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9) \
+                    "INSERT INTO settings (id, max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings, oidc_settings, notifications_enabled, digest_enabled, digest_hour) \
+                     VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
                      ON CONFLICT (id) DO UPDATE SET max_parallel = $1, daily_budget_usd = $2, \
-                     auth_mode = $3, require_totp = $4, session_hours = $5, proxy_settings = $6, oidc_settings = $7, digest_enabled = $8, digest_hour = $9",
+                     auth_mode = $3, require_totp = $4, session_hours = $5, proxy_settings = $6, oidc_settings = $7, \
+                     notifications_enabled = $8, digest_enabled = $9, digest_hour = $10",
                     &[
                         &(s.max_parallel as i32),
                         &s.daily_budget_usd,
@@ -677,6 +683,7 @@ impl Registry {
                         &(s.auth.session_hours as i64),
                         &proxy,
                         &oidc,
+                        &s.notifications_enabled,
                         &s.digest_enabled,
                         &(s.digest_hour as i16),
                     ],
@@ -771,6 +778,35 @@ impl Registry {
         }
     }
 
+    pub fn vapid_public_key(&self) -> Result<String> {
+        Ok(crate::push::vapid_keys(&self.home)?.public_key)
+    }
+
+    pub fn push_subscribe(&self, sub: crate::push::Subscription) -> Result<()> {
+        crate::push::add_subscription(&self.home, sub)
+    }
+
+    pub fn push_unsubscribe(&self, endpoint: &str) -> Result<bool> {
+        crate::push::remove_subscription(&self.home, endpoint)
+    }
+
+    /// Sends a notification to every subscribed browser; logs but does not
+    /// fail on a send error (an expired subscription, a network hiccup).
+    pub fn notify_push(&self, title: &str, body: &str) {
+        let subs = match crate::push::subscriptions(&self.home) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("push: could not read subscriptions: {e:#}");
+                return;
+            }
+        };
+        for sub in &subs {
+            if let Err(e) = crate::push::notify(&self.home, sub, title, body) {
+                eprintln!("push: send failed for {}: {e:#}", sub.endpoint);
+            }
+        }
+    }
+
     /// What agents cost in the 24 hours before `now` (epoch ms).
     pub fn spent_since_day_before(&self, now: u64) -> Result<f64> {
         match &self.backend {
@@ -812,7 +848,7 @@ impl Registry {
     }
 }
 
-fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> Result<T> {
+pub(crate) fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> Result<T> {
     match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).with_context(|| path.display().to_string()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
@@ -820,7 +856,7 @@ fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> Result<T> {
     }
 }
 
-fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let dir = path.parent().context("no parent dir")?;
     std::fs::create_dir_all(dir)?;
     let tmp = path.with_extension("json.tmp");
