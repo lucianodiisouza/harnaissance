@@ -1,6 +1,7 @@
 //! Updating a `harn serve` that runs from its own source checkout: pull,
 //! build, then restart in place once no agent is working.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -145,7 +146,25 @@ fn npm(dir: &Path, args: &[&str]) -> Command {
     c
 }
 
-fn find_cargo() -> Option<PathBuf> {
+/// Homebrew installs rustup keg-only: its cargo is not linked into PATH.
+const BREW_RUSTUP: &[&str] = &["/opt/homebrew/opt/rustup/bin", "/usr/local/opt/rustup/bin"];
+
+/// A `PATH` with cargo's folder in front, when `path` has no cargo of its
+/// own; None when it already has one, or `cargo` is unknown. A server started
+/// by launchd or a GUI gets a short PATH, and every check and agent inherits it.
+pub fn path_with_cargo(path: Option<&OsStr>, cargo: Option<&Path>) -> Option<OsString> {
+    let path = path.unwrap_or_default();
+    if std::env::split_paths(path).any(|d| d.join("cargo").is_file()) {
+        return None;
+    }
+    let dir = cargo?.parent()?;
+    let dirs = std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(path));
+    std::env::join_paths(dirs).ok()
+}
+
+/// Where cargo is: `$CARGO`, then `PATH`, `~/.cargo/bin`, Homebrew's
+/// keg-only rustup, then the rustup toolchains.
+pub fn find_cargo() -> Option<PathBuf> {
     if let Some(c) = std::env::var_os("CARGO") {
         return Some(c.into());
     }
@@ -165,6 +184,7 @@ fn find_cargo() -> Option<PathBuf> {
     on_path
         .into_iter()
         .chain([home.join(".cargo/bin/cargo")])
+        .chain(BREW_RUSTUP.iter().map(|d| Path::new(d).join("cargo")))
         .chain(toolchains)
         .find(|p| p.is_file())
 }
@@ -206,6 +226,25 @@ fn run(mut c: Command) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn puts_cargo_in_front_only_when_path_has_none() {
+        let d = tempfile::tempdir().unwrap();
+        let (bin, other) = (d.path().join("rustup/bin"), d.path().join("usr/bin"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let cargo = bin.join("cargo");
+        std::fs::write(&cargo, "").unwrap();
+        let short = std::env::join_paths([&other]).unwrap();
+
+        let path = path_with_cargo(Some(&short), Some(&cargo)).unwrap();
+        let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert_eq!(dirs, [bin.clone(), other.clone()]);
+        // Already there, or nothing to add: PATH stays as it is.
+        assert_eq!(path_with_cargo(Some(&path), Some(&cargo)), None);
+        assert_eq!(path_with_cargo(Some(&short), None), None);
+        assert!(path_with_cargo(None, Some(&cargo)).is_some());
+    }
 
     #[test]
     fn finds_the_checkout_a_binary_was_built_in() {

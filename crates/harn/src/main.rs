@@ -118,7 +118,19 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
-        Command::Serve { addr, web } => harn::serve::serve(&addr, harn::projects::home(), web),
+        Command::Serve { addr, web } => {
+            // Checks and agents inherit this PATH; launchd's has no cargo.
+            let path = std::env::var_os("PATH");
+            let cargo = harn::update::find_cargo();
+            if let Some(p) = harn::update::path_with_cargo(path.as_deref(), cargo.as_deref()) {
+                eprintln!(
+                    "harn serve: cargo was not on PATH, using {}",
+                    cargo.unwrap().display()
+                );
+                std::env::set_var("PATH", p);
+            }
+            harn::serve::serve(&addr, harn::projects::home(), web)
+        }
     }
 }
 
