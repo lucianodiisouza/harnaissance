@@ -235,3 +235,46 @@ fn a_missing_check_command_fails_at_once() {
     // One agent call: the other attempts would hit the same missing program.
     assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
 }
+
+#[test]
+fn sandbox_reaches_the_agent_as_settings() {
+    let d = setup(&format!(
+        "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > \"$FAKE_LOG\"\n\
+         echo fixed > done.txt\necho '{RESULT}'\n"
+    ));
+    let repo = d.path().join("repo");
+    let toml = std::fs::read_to_string(repo.join("harn.toml")).unwrap();
+    std::fs::write(repo.join("harn.toml"), format!("{toml}sandbox = true\n")).unwrap();
+    sh(&repo, "git commit -qam sandbox");
+    let log = d.path().join("agent.log");
+    let out = Command::new(env!("CARGO_BIN_EXE_harn"))
+        .args(["run", "make done.txt say fixed"])
+        .current_dir(&repo)
+        .env("FAKE_LOG", &log)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let args: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    if harn::agent::sandbox_unavailable().is_some() {
+        assert!(!args.contains(&"--settings".to_string()));
+        return;
+    }
+    let i = args.iter().position(|a| a == "--settings").unwrap();
+    let v: serde_json::Value = serde_json::from_str(&args[i + 1]).unwrap();
+    assert_eq!(v["sandbox"]["enabled"], true);
+    assert_eq!(v["sandbox"]["autoAllowBashIfSandboxed"], true);
+    // The prompt tells the agent where it is and how to run commands.
+    let all = args.join("\n");
+    assert!(
+        all.contains("without `cd`") && all.contains("one command per shell call"),
+        "{all}"
+    );
+}

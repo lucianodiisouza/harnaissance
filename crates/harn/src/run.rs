@@ -67,7 +67,9 @@ pub fn system_prompt(branch: &str, cfg: &Config, ctx: &str) -> String {
     format!(
         "You are running under harn (Harnaissance), an orchestrator for coding agents.\n\
          {role}\
-         You work in a git worktree on branch `{branch}`; stay inside the current directory.\n\
+         You work in a git worktree on branch `{branch}`, and the current directory is \
+         already that worktree: run commands from it, without `cd`, and stay inside it.\n\
+         Run one command per shell call instead of chaining them with `&&`, `;` or `|`.\n\
          Do not commit, push or switch branches: harn runs the checks and commits when they pass.\n\
          The task is done when all of these commands succeed:\n{checks}\
          Keep changes minimal and focused on the task.\n\

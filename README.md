@@ -57,11 +57,16 @@ command = "claude"
 # model = "sonnet"
 permission_mode = "acceptEdits"
 allowed_tools = ["Bash(cargo *)", "Bash(git status *)", "Bash(git diff *)"]
+sandbox = false # see below
 extra_args = []
 keep_env = []   # see below
 ```
 
 Checks run with `sh -c` inside the worktree and stop at the first failure. Any command works, so non-Rust repos just list their own (`npm test`, `make check`…).
+
+Rules you allow from a card's blocked-command list go to `.harn/allow.toml` (same shape: `[agent] allowed_tools`, `[agents.<name>] allowed_tools`), a local file that is not committed and is added to the lists in harn.toml.
+
+With `sandbox = true` the agent's shell runs in Claude Code's sandbox, passed with `--settings`: writes only in the card's worktree and the cargo and npm caches, network only to crates.io, registry.npmjs.org, github.com and api.anthropic.com. Sandboxed commands run without an `allowed_tools` rule, so chained commands (`cd web && npx tsc | tail`) work too. The built-in reviewer and planner never use it, since they only read. When the sandbox cannot start (macOS needs `sandbox-exec`, Linux `bwrap` and `socat`), the card says so and the agent runs with `allowed_tools` alone.
 
 When `harn` itself runs inside a Claude Code session (`CLAUDECODE` is set), it removes `CLAUDECODE` and every `CLAUDE_*` variable from the agent's environment, so `claude` starts the way it does in your terminal instead of inheriting the parent session's ids, messaging socket or bare mode. `ANTHROPIC_*` is left alone. List any `CLAUDE_*` you need to keep in `keep_env`.
 

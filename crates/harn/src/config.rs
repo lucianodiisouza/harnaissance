@@ -80,6 +80,9 @@ pub struct Profile {
     /// Repo-relative files (guides, conventions) added to the context.
     pub skills: Vec<String>,
     pub checks: Option<Vec<String>>,
+    /// Overrides `[agent] sandbox`. The built-in reviewer and planner turn it
+    /// off: a sandboxed shell runs without asking, and they only read.
+    pub sandbox: Option<bool>,
     /// Extra environment variables for this profile's `claude` call;
     /// merged onto `[agent.env]`, overriding same-named keys.
     pub env: Option<BTreeMap<String, String>>,
@@ -188,6 +191,7 @@ pub fn builtin_profile(name: &str) -> Option<Profile> {
                 .into(),
             permission_mode: Some("default".into()),
             allowed_tools: read_only,
+            sandbox: Some(false),
             ..Profile::default()
         }),
         "planner" => Some(Profile {
@@ -200,20 +204,11 @@ pub fn builtin_profile(name: &str) -> Option<Profile> {
                 .into(),
             permission_mode: Some("default".into()),
             allowed_tools: read_only,
+            sandbox: Some(false),
             ..Profile::default()
         }),
         _ => None,
     }
-}
-
-/// Which agent CLI protocol `command` speaks: picks the [`crate::agent::Adapter`]
-/// that builds its arguments and parses its output.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AgentKind {
-    #[default]
-    Claude,
-    Codex,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -221,8 +216,6 @@ pub enum AgentKind {
 pub struct AgentConfig {
     /// The agent CLI. It must already be installed and logged in by the user.
     pub command: String,
-    /// Which CLI protocol `command` speaks.
-    pub kind: AgentKind,
     /// Passed as `--model` when set.
     pub model: Option<String>,
     /// Passed as `--permission-mode`.
@@ -243,6 +236,12 @@ pub struct AgentConfig {
     pub timeout_minutes: u64,
     /// Stop it when it prints nothing for this many minutes (stuck). 0 means never.
     pub idle_minutes: u64,
+    /// Run the agent's shell commands in Claude Code's sandbox: writes only in
+    /// the card's worktree and the package caches, network only to the
+    /// package registries. Sandboxed commands need no `allowed_tools` rule.
+    /// When the sandbox cannot start, the agent runs with `allowed_tools`
+    /// alone and the card says so.
+    pub sandbox: bool,
 }
 
 impl Default for Config {
@@ -271,7 +270,6 @@ impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             command: "claude".into(),
-            kind: AgentKind::default(),
             model: None,
             permission_mode: "acceptEdits".into(),
             allowed_tools: vec![
@@ -284,6 +282,7 @@ impl Default for AgentConfig {
             keep_env: Vec::new(),
             timeout_minutes: 45,
             idle_minutes: 10,
+            sandbox: false,
         }
     }
 }
@@ -346,6 +345,9 @@ impl Config {
         }
         if let Some(m) = p.permission_mode {
             c.agent.permission_mode = m;
+        }
+        if let Some(sb) = p.sandbox {
+            c.agent.sandbox = sb;
         }
         if let Some(t) = p.allowed_tools {
             c.agent.allowed_tools = t;
@@ -738,13 +740,6 @@ mod tests {
         assert_eq!(c.checks[1], "cargo clippy -- -D warnings");
         assert_eq!(c.fixes, vec!["cargo fmt"]);
         assert_eq!(c.agent.command, "claude");
-        assert_eq!(c.agent.kind, AgentKind::Claude);
-    }
-
-    #[test]
-    fn agent_kind_parses_from_toml() {
-        let c = Config::parse("[agent]\nkind = \"codex\"\n").unwrap();
-        assert_eq!(c.agent.kind, AgentKind::Codex);
     }
 
     #[test]

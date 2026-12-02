@@ -487,6 +487,24 @@ impl App {
             .as_ref()
             .map(|c| c.autopilot.clone())
             .unwrap_or_default();
+        if let Some(why) = cfg
+            .as_ref()
+            .ok()
+            .filter(|c| c.agent.sandbox)
+            .and_then(|_| agent::sandbox_unavailable())
+        {
+            let _ = Board::open(&p.path).post(
+                &task.id,
+                &ChatEntry::new(
+                    "harn",
+                    "status",
+                    format!(
+                        "The sandbox cannot start here ({why}), so the agent runs without it: \
+                         only its allowed tools go through."
+                    ),
+                ),
+            );
+        }
         let outcome = cfg
             .and_then(|mut cfg| {
                 // The cap is per card: what earlier runs spent counts.

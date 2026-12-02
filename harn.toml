@@ -14,6 +14,9 @@ max_cost_usd = 6
 command = "claude"
 model = "sonnet"
 permission_mode = "acceptEdits"
+# Shell commands run in Claude Code's sandbox (writes in the worktree and the
+# package caches, network to the registries) and need no allowed_tools rule.
+sandbox = true
 allowed_tools = ["Bash(cargo *)", "Bash(git status *)", "Bash(git diff *)", "Bash(ls *)", "Bash(which *)", "Bash(cd *)", "Bash(export *)", "Bash(printenv *)", "Bash(echo *)", "Bash(find *)", "Read", "Bash(npx tsc *)", "Bash(sed *)", "Bash(python3 *)", "Bash(node *)", "Bash(npm *)", "Bash(cargo run *)", "Bash(mkdir *)", "Bash(git rm *)", "Bash(npx *)"]
 
 # Research cards: the implementer's tools plus web search and fetch.
