@@ -67,6 +67,10 @@ pub struct Settings {
     pub daily_budget_usd: f64,
     /// How `harn serve`'s HTTP API authenticates requests.
     pub auth: AuthSettings,
+    /// Whether a daily digest push goes out across every project.
+    pub digest_enabled: bool,
+    /// The local hour (0-23) past which the daily digest is sent.
+    pub digest_hour: u8,
 }
 
 impl Default for Settings {
@@ -75,6 +79,8 @@ impl Default for Settings {
             max_parallel: 2,
             daily_budget_usd: 0.0,
             auth: AuthSettings::default(),
+            digest_enabled: false,
+            digest_hour: 8,
         }
     }
 }
@@ -253,6 +259,10 @@ impl Registry {
             None => Backend::File,
         };
         Ok(Self { home, backend })
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
     }
 
     pub fn home(&self) -> &Path {
@@ -642,6 +652,9 @@ impl Registry {
         if s.daily_budget_usd.is_nan() || s.daily_budget_usd < 0.0 {
             bail!("dailyBudgetUsd cannot be negative");
         }
+        if s.digest_hour > 23 {
+            bail!("digestHour must be between 0 and 23");
+        }
         match &self.backend {
             Backend::File => write_json(&self.home.join("settings.json"), s),
             Backend::Postgres(client) => {
@@ -705,6 +718,23 @@ impl Registry {
         } else if path.exists() {
             std::fs::remove_file(&path)?;
         }
+        Ok(())
+    }
+
+    /// The date ("YYYY-MM-DD", local) the daily digest was last sent, if
+    /// ever. Kept across restarts so a missed tick still sends once that
+    /// day, and a restart does not resend the same day's digest.
+    pub fn digest_last_sent(&self) -> Result<Option<String>> {
+        match std::fs::read_to_string(self.home.join("digest_last_sent")) {
+            Ok(s) => Ok(Some(s.trim().to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn set_digest_last_sent(&self, date: &str) -> Result<()> {
+        std::fs::create_dir_all(&self.home)?;
+        std::fs::write(self.home.join("digest_last_sent"), date)?;
         Ok(())
     }
 
@@ -851,6 +881,24 @@ mod tests {
                 ..s(2)
             })
             .is_err());
+        assert!(reg
+            .save_settings(&Settings {
+                digest_hour: 24,
+                ..s(2)
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn digest_last_sent_round_trips() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Registry::new(home.path().to_path_buf());
+        assert_eq!(reg.digest_last_sent().unwrap(), None);
+        reg.set_digest_last_sent("2026-12-01").unwrap();
+        assert_eq!(
+            reg.digest_last_sent().unwrap(),
+            Some("2026-12-01".to_string())
+        );
     }
 
     #[test]

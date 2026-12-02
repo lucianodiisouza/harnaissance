@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,6 +24,7 @@ use crate::inbox;
 use crate::land;
 use crate::planner;
 use crate::projects::{AuthMode, Project, Registry, Settings};
+use crate::push;
 use crate::remote;
 use crate::run::{self, Status};
 use crate::runs;
@@ -510,8 +512,29 @@ impl App {
         Ok(None)
     }
 
+    /// Once a day, past `digestHour` local time, pushes a summary of what
+    /// happened across every project overnight.
+    fn send_digest_if_due(&self) -> Result<()> {
+        let settings = self.reg.settings()?;
+        if !settings.digest_enabled {
+            return Ok(());
+        }
+        let (today, hour) = local_now()?;
+        let last_sent = self.reg.digest_last_sent()?;
+        if !digest_due(last_sent.as_deref(), &today, hour, settings.digest_hour) {
+            return Ok(());
+        }
+        let now = crate::runlog::now_ms() as u64;
+        let text = compose_digest(&self.reg, now, self.hold()?)?;
+        push::notify(self.reg.home(), "Morning digest", &text)?;
+        self.reg.set_digest_last_sent(&today)
+    }
+
     pub fn tick(self: &Arc<Self>) -> Result<usize> {
         self.restart_when_idle();
+        if let Err(e) = self.send_digest_if_due() {
+            eprintln!("harn serve: digest: {e:#}");
+        }
         if let Err(e) = self.file_errors() {
             eprintln!("harn serve: filing error cards: {e:#}");
         }
@@ -4052,6 +4075,61 @@ fn is_rework(t: &Task) -> bool {
     t.branch.is_some()
 }
 
+const DAY_MS: u64 = 24 * 3600 * 1000;
+
+/// Local calendar date ("YYYY-MM-DD") and hour (0-23), from the OS clock.
+fn local_now() -> Result<(String, u8)> {
+    let out = Command::new("date").arg("+%Y-%m-%d %H").output()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let (date, hour) = s
+        .split_once(' ')
+        .ok_or_else(|| anyhow!("unexpected `date` output: {s}"))?;
+    Ok((date.to_string(), hour.parse()?))
+}
+
+/// Whether a digest should go out now: local time has crossed `digest_hour`
+/// and today's has not already been sent.
+fn digest_due(last_sent: Option<&str>, today: &str, hour: u8, digest_hour: u8) -> bool {
+    hour >= digest_hour && last_sent != Some(today)
+}
+
+/// The overnight summary across every project: cards that reached Review or
+/// Failed in the last 24h, the day's spend, and why the worker is held, if
+/// it is.
+fn compose_digest(reg: &Registry, now: u64, hold: Option<Hold>) -> Result<String> {
+    let mut review = 0usize;
+    let mut failed = 0usize;
+    let mut lines = Vec::new();
+    for p in reg.list()? {
+        let tasks = Board::open(&p.path).list()?;
+        let r = tasks
+            .iter()
+            .filter(|t| t.column == Column::Review && t.updated_at + DAY_MS > now)
+            .count();
+        let f = tasks
+            .iter()
+            .filter(|t| t.column == Column::Failed && t.updated_at + DAY_MS > now)
+            .count();
+        if r > 0 || f > 0 {
+            lines.push(format!("- {}: {r} in review, {f} failed", p.name));
+        }
+        review += r;
+        failed += f;
+    }
+    let spent = reg.spent_since_day_before(now)?;
+    let mut text = format!(
+        "Overnight: {review} in review, {failed} failed, ${spent:.2} spent in the last 24h"
+    );
+    if let Some(h) = hold {
+        text.push_str(&format!("\nHeld: {}", h.reason));
+    }
+    if !lines.is_empty() {
+        text.push('\n');
+        text.push_str(&lines.join("\n"));
+    }
+    Ok(text)
+}
+
 fn unplanned(t: &Task, epics: &HashSet<&str>) -> bool {
     t.column == Column::Backlog
         && !t.is_epic()
@@ -4996,5 +5074,66 @@ mod tests {
         let err = fail(app.patch_task(&b.id, &json!({ "dependsOn": [a.id] }).to_string()));
         assert_eq!(err.0, 400);
         assert!(err.1.contains("cycle"), "{}", err.1);
+    }
+
+    #[test]
+    fn digest_is_due_only_once_past_the_hour() {
+        assert!(!digest_due(None, "2026-12-01", 7, 8), "before digest_hour");
+        assert!(digest_due(None, "2026-12-01", 8, 8), "at digest_hour");
+        assert!(digest_due(None, "2026-12-01", 20, 8), "well past it");
+        assert!(
+            !digest_due(Some("2026-12-01"), "2026-12-01", 20, 8),
+            "already sent today"
+        );
+        assert!(
+            digest_due(Some("2026-11-30"), "2026-12-01", 8, 8),
+            "sent, but on a previous day"
+        );
+    }
+
+    #[test]
+    fn digest_text_counts_review_and_failed_cards_and_spend() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Registry::new(home.path().to_path_buf());
+        let repo = git::tests::temp_repo();
+        let p = reg.add(repo.path(), Some("demo")).unwrap();
+        let board = Board::open(&p.path);
+
+        let mut in_review = Task::new(&p.id, "ships", "", Column::Review, 1.0);
+        board.save(&mut in_review).unwrap();
+        let mut failed = Task::new(&p.id, "broke", "", Column::Failed, 2.0);
+        board.save(&mut failed).unwrap();
+        let mut old_failed = Task::new(&p.id, "stale", "", Column::Failed, 3.0);
+        board.save(&mut old_failed).unwrap();
+        old_failed.updated_at -= DAY_MS + 1000;
+        let path = p
+            .path
+            .join(git::HARN_DIR)
+            .join("board")
+            .join(format!("{}.json", old_failed.id));
+        std::fs::write(&path, serde_json::to_vec_pretty(&old_failed).unwrap()).unwrap();
+        let mut still_running = Task::new(&p.id, "running", "", Column::Running, 4.0);
+        board.save(&mut still_running).unwrap();
+
+        reg.spend(&p.id, "run", 3.5).unwrap();
+
+        let now = crate::runlog::now_ms() as u64;
+        let text = compose_digest(&reg, now, None).unwrap();
+        assert!(text.contains("1 in review"), "{text}");
+        assert!(text.contains("1 failed"), "{text}");
+        assert!(text.contains("$3.50"), "{text}");
+        assert!(text.contains("demo"), "{text}");
+
+        let held = compose_digest(
+            &reg,
+            now,
+            Some(Hold {
+                kind: "budget",
+                reason: "over budget".into(),
+                until: None,
+            }),
+        )
+        .unwrap();
+        assert!(held.contains("Held: over budget"), "{held}");
     }
 }
