@@ -29,6 +29,13 @@ fn sh(dir: &Path, cmd: &str) -> String {
 
 const RESULT: &str = r#"{"type":"result","is_error":false,"result":"ok","session_id":"s1","num_turns":2,"total_cost_usd":0.01,"usage":{"input_tokens":100,"output_tokens":50,"cache_creation_input_tokens":0,"cache_read_input_tokens":1000}}"#;
 
+/// `main`'s commit in a bare remote. An explicit `--git-dir` is required:
+/// with `safe.bareRepository = explicit` (as set on some machines/CI), git
+/// refuses to run inside a bare repo found only by directory discovery.
+fn bare_head(bare: &Path) -> String {
+    sh(bare, "git --git-dir=. rev-parse main")
+}
+
 fn call(app: &App, method: Method, url: &str, body: Value) -> Value {
     let (code, v) = app.handle(&method, url, &body.to_string());
     assert_eq!(code, 200, "{method} {url}: {v}");
@@ -562,10 +569,7 @@ fn auto_push_sends_the_merge_to_the_remote() {
     assert_eq!(state["mode"], "auto");
     assert!(state["run"]["error"].is_null(), "{state}");
     assert_eq!(state["state"]["ahead"], 0);
-    assert_eq!(
-        sh(&bare, "git --git-dir=. rev-parse main"),
-        sh(&repo, "git rev-parse HEAD")
-    );
+    assert_eq!(bare_head(&bare), sh(&repo, "git rev-parse HEAD"));
     assert!(sh(&repo, "git log -1 --format=%s").starts_with("harn:"));
 }
 
@@ -635,23 +639,20 @@ fn merging_with_local_changes_in_a_file_the_card_touches() {
 #[test]
 fn manual_push_waits_for_the_button() {
     let (_d, repo, bare, app) = pushing_repo("manual");
-    let before = sh(&bare, "git --git-dir=. rev-parse main");
+    let before = bare_head(&bare);
     run_and_merge(&app);
     let state = call(&app, Method::Get, "/api/projects/demo/push", json!(null));
     assert_eq!(state["mode"], "manual");
     assert_eq!(state["state"]["ahead"], 1);
     assert!(state["run"]["at"].is_null());
-    assert_eq!(sh(&bare, "git --git-dir=. rev-parse main"), before);
+    assert_eq!(bare_head(&bare), before);
 
     call(&app, Method::Post, "/api/projects/demo/push", json!(null));
     let state = wait_until(&app, "/api/projects/demo/push", |s| {
         s["run"]["at"].is_number()
     });
     assert_eq!(state["state"]["ahead"], 0, "{state}");
-    assert_eq!(
-        sh(&bare, "git --git-dir=. rev-parse main"),
-        sh(&repo, "git rev-parse HEAD")
-    );
+    assert_eq!(bare_head(&bare), sh(&repo, "git rev-parse HEAD"));
 }
 
 #[test]
@@ -676,10 +677,7 @@ fn a_refused_push_keeps_the_commits_and_says_why() {
     assert!(error.contains("could not push main to origin"), "{error}");
     assert!(error.contains("main is protected"), "{error}");
     assert_eq!(state["state"]["ahead"], 1);
-    assert_ne!(
-        sh(&bare, "git --git-dir=. rev-parse main"),
-        sh(&repo, "git rev-parse HEAD")
-    );
+    assert_ne!(bare_head(&bare), sh(&repo, "git rev-parse HEAD"));
 }
 
 /// A repo whose fake agent waits for `<dir>/go` before writing `word` to

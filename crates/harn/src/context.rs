@@ -1,7 +1,12 @@
 //! The context pack handed to the agent: the repo's rules file plus the files
-//! the task mentions. Simple on purpose; the hash index comes later.
+//! the task mentions. Mentioned files whose symbols the task names by word
+//! are sliced to just those symbols (see [`symbol_slices`]); everything else
+//! is packed in full.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+use crate::index::Symbol;
 
 /// Rules files, in order of preference. All that exist are included.
 pub const RULES_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md", "INDEX.md", "index.md"];
@@ -46,11 +51,15 @@ pub fn build_with(dir: &Path, task: &str, extra: &[String]) -> Context {
         .iter()
         .map(PathBuf::from)
         .filter(|p| !p.is_absolute() && !p.components().any(|c| c.as_os_str() == ".."));
-    for p in extra.chain(mentioned_files(dir, task)) {
+    let mentioned = mentioned_files(dir, task);
+    let mentioned: HashSet<PathBuf> = mentioned.into_iter().collect();
+    for p in extra.chain(mentioned.iter().cloned()) {
         if !paths.contains(&p) {
             paths.push(p);
         }
     }
+
+    let index = crate::index::load(dir).unwrap_or_default();
 
     let mut ctx = Context::default();
     for rel in paths {
@@ -62,8 +71,21 @@ pub fn build_with(dir: &Path, task: &str, extra: &[String]) -> Context {
         } else {
             MAX_FILE_BYTES
         };
-        let mut body = String::from_utf8_lossy(&bytes[..bytes.len().min(max_bytes)]).into_owned();
-        if bytes.len() > max_bytes {
+        let content = String::from_utf8_lossy(&bytes).into_owned();
+        let sliced = mentioned.contains(&rel).then(|| {
+            index
+                .files
+                .iter()
+                .find(|f| f.path == rel)
+                .and_then(|entry| symbol_slices(&content, &entry.symbols, task))
+        });
+        let mut body = sliced.flatten().unwrap_or(content);
+        if body.len() > max_bytes {
+            let mut cut = max_bytes;
+            while cut > 0 && !body.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            body.truncate(cut);
             body.push_str("\n[... truncated by harn ...]\n");
         }
         ctx.text.push_str(&format!(
@@ -74,6 +96,61 @@ pub fn build_with(dir: &Path, task: &str, extra: &[String]) -> Context {
         ctx.files.push(rel);
     }
     ctx
+}
+
+/// Lines in `content` covering the symbols in `symbols` (unsorted; any order)
+/// whose name appears as a whole word in `task`. Each matched symbol keeps
+/// its leading comment/blank lines (up to a few) and runs to the line before
+/// the next symbol in the file, or EOF for the last one; matched slices are
+/// concatenated in file order, separated by a `...` marker line.
+///
+/// Returns `None` when no symbol matches, so the caller falls back to the
+/// whole file.
+fn symbol_slices(content: &str, symbols: &[Symbol], task: &str) -> Option<String> {
+    if symbols.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<&Symbol> = symbols.iter().collect();
+    sorted.sort_by_key(|s| s.line);
+
+    let words: HashSet<&str> = task
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+        .collect();
+    if !sorted.iter().any(|s| words.contains(s.name.as_str())) {
+        return None;
+    }
+
+    let lines: Vec<&str> = content.lines().collect();
+    const LOOKBACK: usize = 5;
+
+    let mut slices = Vec::new();
+    for (i, sym) in sorted.iter().enumerate() {
+        if !words.contains(sym.name.as_str()) {
+            continue;
+        }
+        let end = sorted.get(i + 1).map(|n| n.line - 1).unwrap_or(lines.len());
+        let mut start = sym.line;
+        while start > 1 && sym.line - start < LOOKBACK {
+            let prev = lines.get(start - 2).copied().unwrap_or("").trim();
+            let is_comment_or_blank =
+                prev.is_empty() || prev.starts_with("//") || prev.starts_with('#');
+            if !is_comment_or_blank {
+                break;
+            }
+            start -= 1;
+        }
+        let start_idx = start.saturating_sub(1).min(lines.len());
+        let end_idx = end.min(lines.len());
+        if start_idx < end_idx {
+            slices.push(lines[start_idx..end_idx].join("\n"));
+        }
+    }
+    if slices.is_empty() {
+        None
+    } else {
+        Some(slices.join("\n...\n"))
+    }
 }
 
 /// Words in the task that name an existing file under `dir`, e.g. `src/main.rs`
@@ -162,5 +239,77 @@ mod tests {
         std::fs::write(d.path().join("big.txt"), "a".repeat(MAX_FILE_BYTES + 10)).unwrap();
         let ctx = build(d.path(), "big.txt");
         assert!(ctx.text.contains("truncated by harn"));
+    }
+
+    fn write_index(dir: &std::path::Path, index: &crate::index::Index) {
+        std::fs::create_dir_all(dir.join(".harn")).unwrap();
+        std::fs::write(
+            dir.join(".harn/index.json"),
+            serde_json::to_string(index).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn two_fn_index() -> crate::index::Index {
+        crate::index::Index {
+            files: vec![crate::index::FileEntry {
+                path: PathBuf::from("src/lib.rs"),
+                hash: "x".into(),
+                bytes: 0,
+                lines: 6,
+                symbols: vec![
+                    Symbol {
+                        kind: "fn".into(),
+                        name: "alpha".into(),
+                        line: 1,
+                    },
+                    Symbol {
+                        kind: "fn".into(),
+                        name: "beta".into(),
+                        line: 5,
+                    },
+                ],
+            }],
+        }
+    }
+
+    #[test]
+    fn a_task_naming_one_symbol_packs_only_that_function() {
+        let d = fixture();
+        std::fs::write(
+            d.path().join("src/lib.rs"),
+            "fn alpha() {\n    1\n}\n\nfn beta() {\n    2\n}\n",
+        )
+        .unwrap();
+        write_index(d.path(), &two_fn_index());
+
+        let ctx = build(d.path(), "update fn alpha in src/lib.rs");
+        assert!(ctx.text.contains("fn alpha"));
+        assert!(!ctx.text.contains("fn beta"));
+        assert!(ctx.files.contains(&PathBuf::from("src/lib.rs")));
+    }
+
+    #[test]
+    fn a_mention_matching_no_symbol_name_packs_the_whole_file() {
+        let d = fixture();
+        std::fs::write(
+            d.path().join("src/lib.rs"),
+            "fn alpha() {\n    1\n}\n\nfn beta() {\n    2\n}\n",
+        )
+        .unwrap();
+        write_index(d.path(), &two_fn_index());
+
+        let ctx = build(d.path(), "clean up src/lib.rs");
+        assert!(ctx.text.contains("fn alpha"));
+        assert!(ctx.text.contains("fn beta"));
+    }
+
+    #[test]
+    fn a_file_with_no_index_entry_packs_the_whole_file() {
+        let d = fixture();
+        write_index(d.path(), &crate::index::Index::default());
+
+        let ctx = build(d.path(), "edit Cargo.toml");
+        assert!(ctx.text.contains("[package]"));
     }
 }
