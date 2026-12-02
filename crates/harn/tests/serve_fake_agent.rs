@@ -1024,3 +1024,62 @@ fn a_resumed_run_continues_on_the_kept_branch_instead_of_a_fresh_one() {
     let log = sh(&wt.path, "git log --oneline");
     assert!(log.contains("partial"), "{log}");
 }
+
+/// A task created without a `source` defaults to local; one created with a
+/// `source` keeps it verbatim, and a later PATCH cannot change it.
+#[test]
+fn a_task_carries_its_source_set_only_at_creation() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init --allow-empty",
+    );
+
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+
+    let local = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "demo", "title": "a local card" }),
+    );
+    assert_eq!(local["source"], json!({ "kind": "local" }));
+
+    let imported = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({
+            "project": "demo",
+            "title": "an imported card",
+            "source": { "kind": "linear", "externalId": "LIN-42", "url": "https://linear.app/x/LIN-42" },
+        }),
+    );
+    assert_eq!(
+        imported["source"],
+        json!({ "kind": "linear", "externalId": "LIN-42", "url": "https://linear.app/x/LIN-42" })
+    );
+
+    let url = format!("/api/tasks/{}", imported["id"].as_str().unwrap());
+    let patched = call(
+        &app,
+        Method::Patch,
+        &url,
+        json!({ "title": "renamed", "source": { "kind": "jira" } }),
+    );
+    assert_eq!(patched["title"], "renamed");
+    assert_eq!(
+        patched["source"],
+        json!({ "kind": "linear", "externalId": "LIN-42", "url": "https://linear.app/x/LIN-42" }),
+        "a PATCH body's source is ignored"
+    );
+}

@@ -14,7 +14,7 @@ use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::agent;
 use crate::assistant::{self, Action, Sessions};
-use crate::board::{self, Board, ChatEntry, Column, Kind, Task};
+use crate::board::{self, Board, ChatEntry, Column, Kind, Source, Task};
 use crate::config::{self, Config};
 use crate::git;
 use crate::inbox;
@@ -1499,6 +1499,8 @@ impl App {
             #[serde(default)]
             kind: Kind,
             parent: Option<String>,
+            #[serde(default)]
+            source: Source,
         }
         let b: B = parse(body)?;
         if b.title.trim().is_empty() {
@@ -1517,6 +1519,7 @@ impl App {
         let mut t = Task::new(&p.id, &b.title, &b.body, column, board.next_order(column)?);
         t.agent = b.agent.filter(|a| !a.is_empty());
         t.kind = b.kind;
+        t.source = b.source;
         t.priority = check_priority(b.priority)?.unwrap_or(t.priority);
         if let Some(parent) = b.parent.filter(|x| !x.is_empty()) {
             check_parent(&board, &t.id, &parent)?;

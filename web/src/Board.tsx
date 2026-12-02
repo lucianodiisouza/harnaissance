@@ -483,6 +483,18 @@ function Card({
             </Tag>
           </Hint>
         )}
+        {t.source.kind !== "local" &&
+          (t.source.url ? (
+            <a href={t.source.url} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>
+              <Tag tone="neutral" sans>
+                {t.source.kind}
+              </Tag>
+            </a>
+          ) : (
+            <Tag tone="neutral" sans>
+              {t.source.kind}
+            </Tag>
+          ))}
       </div>
       <h3>{t.title}</h3>
       {epic && <div className="epic-line ellip">{epic.title}</div>}
