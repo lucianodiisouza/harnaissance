@@ -279,6 +279,76 @@ fn push_is_skipped_when_notifications_are_disabled() {
 }
 
 #[test]
+fn push_is_skipped_for_a_failed_card_when_notifications_are_disabled() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let agent = d.path().join("fake-agent");
+    std::fs::write(
+        &agent,
+        "#!/bin/sh\necho '{\"type\":\"result\",\"is_error\":false,\"result\":\"ok\",\"session_id\":\"s1\",\"usage\":{}}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = [\"harn-no-such-tool --check\"]\nfixes = []\n[review]\nenabled = false\n\
+             [agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Put,
+        "/api/settings",
+        json!({ "notificationsEnabled": false }),
+    );
+    let (port, stop_tx, received) = push_counter();
+
+    call(
+        &app,
+        Method::Post,
+        "/api/push/subscribe",
+        fake_push_subscription(port),
+    );
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    let t = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "demo", "title": "anything" }),
+    );
+    let url = format!("/api/tasks/{}", t["id"].as_str().unwrap());
+    call(&app, Method::Patch, &url, json!({ "column": "ready" }));
+    assert_eq!(app.tick().unwrap(), 1);
+
+    let task = wait_until(&app, &url, |t| t["column"] != "running");
+    assert_eq!(task["column"], "failed", "{task}");
+
+    std::thread::sleep(Duration::from_millis(500));
+    stop_tx.send(()).unwrap();
+    assert_eq!(
+        received.join().unwrap(),
+        0,
+        "notificationsEnabled: false must suppress the push even for a Failed card"
+    );
+}
+
+#[test]
 fn ready_task_runs_lands_in_review_and_merges() {
     let d = tempfile::tempdir().unwrap();
     let repo = d.path().join("repo");
