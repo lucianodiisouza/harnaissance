@@ -392,11 +392,11 @@ function ServerControls() {
     if (step === "waiting" || step === "restarting") setRestarting(true);
     else if (restarting && !down && step === "idle") window.location.reload();
   }, [step, down, restarting]);
-  const act = (url: string) => async () => {
+  const act = (url: string, body?: unknown) => async () => {
     setBusy(true);
     setError(null);
     try {
-      await api("POST", url);
+      await api("POST", url, body);
       reload();
     } catch (e) {
       setError((e as Error).message);
@@ -443,6 +443,16 @@ function ServerControls() {
       </Actions>
       {status && <p className="muted small">{status}</p>}
       {step === "failed" && info.update.log.length > 0 && <ErrorBlock boxed>{info.update.log.join("\n")}</ErrorBlock>}
+      <Choice
+        label="Finish mode"
+        value={info.finishMode}
+        onChange={(v) => act("/api/worker/finish-mode", { on: v === "auto" ? null : v === "on" })()}
+        options={[
+          { value: "auto", label: "Auto", hint: "Kicks in on its own near the usage limit." },
+          { value: "on", label: "Force on", hint: "Running cards finish, nothing new starts, regardless of usage." },
+          { value: "off", label: "Force off", hint: "New cards keep starting even near the usage limit." },
+        ]}
+      />
       {error && <FieldError>{error}</FieldError>}
     </div>
   );

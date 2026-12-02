@@ -77,7 +77,7 @@ export function App() {
       </aside>
 
       <main className="main">
-        <LimitBanner />
+        <LimitBanner reviewCount={list.reduce((s, p) => s + p.counts.review, 0)} />
         {projects.error && !projects.data ? (
           <Offline error={projects.error} />
         ) : route.view === "runs" && route.arg ? (
@@ -170,15 +170,37 @@ const WINDOWS: Record<string, string> = {
 
 /**
  * The Claude plan's usage limit, on every page: red once it is reached (the
- * cards wait in Ready until the reset), yellow when the CLI says it is near.
+ * cards wait in Ready until the reset), yellow when the CLI says it is near,
+ * blue while finish mode holds new cards back so running work can wrap up.
  * Only what the CLI reports; harn does not estimate usage.
  */
-function LimitBanner() {
+function LimitBanner({ reviewCount }: { reviewCount: number }) {
   const { data } = usePoll<ServerStatus>("/api/status", 10000);
   const hold = data?.hold?.kind === "usage_limit" ? data.hold : null;
+  const finishMode = data?.hold?.kind === "finish_mode" ? data.hold : null;
   const limit = data?.limit ?? null;
   const reached = !!hold || limit?.status === "rejected";
   const near = !reached && limit?.status === "allowed_warning";
+  const nudge = reviewCount > 0 && (reached || near || !!finishMode) ? (
+    <span className="limit-nudge">
+      {reviewCount} card{reviewCount === 1 ? "" : "s"} wait for your review — reviewing costs no tokens.
+    </span>
+  ) : null;
+  if (finishMode) {
+    const window = limit?.kind ? WINDOWS[limit.kind] ?? limit.kind.replace(/_/g, " ") : null;
+    const used = limit?.utilization != null ? `${Math.round(limit.utilization * 100)}%` : null;
+    const resets = limit?.resetsAt ?? finishMode.until ?? null;
+    return (
+      <div className="limit-banner finishing" role="status">
+        <b>Finish mode</b>
+        <span className="limit-why">
+          {used && window ? `Near the ${window} (${used}${resets ? `, resets ${atDay(resets)}` : ""}): ` : ""}
+          finishing work in progress, no new cards.
+        </span>
+        {nudge}
+      </div>
+    );
+  }
   if (!reached && !near) return null;
   const at = (ts: number) => new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   const resets = limit?.resetsAt ?? hold?.until ?? null;
@@ -194,6 +216,13 @@ function LimitBanner() {
           ? "Cards wait in Ready and start again on their own after the reset."
           : "Cards keep running; they pause on their own if the limit is reached."}
       </span>
+      {nudge}
     </div>
   );
+}
+
+/** "Fri 09:00" — day and time, for a reset that may not be today. */
+function atDay(ts: number) {
+  const d = new Date(ts);
+  return `${d.toLocaleDateString([], { weekday: "short" })} ${d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
 }

@@ -147,7 +147,11 @@ export type Settings = {
   digestHour: number;
 };
 
-export type Hold = { kind: "usage_limit" | "budget" | "paused" | "restarting"; reason: string; until: number | null };
+export type Hold = {
+  kind: "usage_limit" | "budget" | "paused" | "restarting" | "finish_mode";
+  reason: string;
+  until: number | null;
+};
 
 /** This harn server: its checkout, version, the worker pause and an update in progress. */
 export type ServerInfo = {
@@ -162,6 +166,8 @@ export type ServerInfo = {
     behind: number | null;
     log: string[];
   };
+  /** The manual override of finish mode: forced on/off, or left to the usual detection. */
+  finishMode: "auto" | "on" | "off";
 };
 /** What the Claude CLI last said about the plan's usage limit (its rate_limit_event). */
 export type RateLimit = {

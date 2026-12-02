@@ -71,6 +71,9 @@ pub struct App {
     sessions: Mutex<HashMap<String, Session>>,
     /// Consecutive failed logins, by lowercased username, for backoff.
     login_attempts: Mutex<HashMap<String, LoginAttempts>>,
+    /// Forces finish mode on or off regardless of usage; `None` leaves it to
+    /// the usual detection.
+    finish_override: Mutex<Option<bool>>,
 }
 
 /// A logged-in session: who, its CSRF value (double-submit), and when it
@@ -209,6 +212,7 @@ impl App {
             inbox: inbox::Cache::default(),
             sessions: Mutex::new(HashMap::new()),
             login_attempts: Mutex::new(HashMap::new()),
+            finish_override: Mutex::new(None),
         });
         let _ = app.this.set(Arc::downgrade(&app));
         app
@@ -324,6 +328,13 @@ impl App {
                     until: Some(p.until),
                 }));
             }
+        }
+        if *self.finish_override.lock().unwrap() == Some(true) {
+            return Ok(Some(Hold {
+                kind: "finish_mode",
+                reason: "Finish mode forced on: running cards finish, nothing new starts.".into(),
+                until: None,
+            }));
         }
         let settings = self.reg.settings()?;
         if settings.daily_budget_usd > 0.0 {
@@ -510,12 +521,18 @@ impl App {
     fn server_info(&self) -> Reply {
         let src = update::Source::of_this_binary();
         let version = src.as_ref().and_then(|s| update::version(&s.repo).ok());
+        let finish_mode = match *self.finish_override.lock().unwrap() {
+            Some(true) => "on",
+            Some(false) => "off",
+            None => "auto",
+        };
         Ok(json!({
             "source": src.as_ref().map(|s| s.repo.display().to_string()),
             "version": version.as_ref().map(|v| &v.0),
             "dirty": version.as_ref().is_some_and(|v| v.1),
             "paused": self.reg.paused(),
             "update": *self.update.lock().unwrap(),
+            "finishMode": finish_mode,
         }))
     }
 
@@ -1381,6 +1398,15 @@ impl App {
             }
             (Post, ["api", "worker", "run"]) => {
                 self.reg.set_paused(false)?;
+                self.server_info()
+            }
+            (Post, ["api", "worker", "finish-mode"]) => {
+                #[derive(serde::Deserialize)]
+                struct Body {
+                    on: Option<bool>,
+                }
+                let b: Body = parse(body)?;
+                *self.finish_override.lock().unwrap() = b.on;
                 self.server_info()
             }
             (Post, ["api", "status", "resume"]) => {

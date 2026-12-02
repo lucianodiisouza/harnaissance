@@ -65,6 +65,8 @@ export function Board({
   onChange: () => void;
 }) {
   const { data, error, reload } = usePoll<Task[]>(`/api/tasks?project=${encodeURIComponent(project)}`, 1500);
+  const { data: status } = usePoll<ServerStatus>("/api/status", 3000);
+  const finishMode = status?.hold?.kind === "finish_mode";
   const [creating, setCreating] = useState(false);
   const [dragging, setDragging] = useState<Task | null>(null);
   const [over, setOver] = useState<{ col: Column; before: string | null } | null>(null);
@@ -192,6 +194,7 @@ export function Board({
             .map((id) => byId.get(id))
             .filter((d): d is Task => !!d && d.column !== "done")
             .map((d) => ({ ref: cardRef(d, prefixes[d.project] ?? ""), title: d.title, failed: d.column === "failed" }))}
+          held={finishMode && t.column === "ready" && !t.branch}
           draggable={canReorder && DRAGGABLE.includes(t.column) && t.kind !== "epic"}
           dragging={dragging?.id === t.id}
           onDragStart={() => setDragging(t)}
@@ -427,6 +430,7 @@ function Card({
   epic,
   epicProgress,
   waitingOn,
+  held,
   draggable,
   dragging,
   onDragStart,
@@ -440,6 +444,8 @@ function Card({
   epic: Task | null;
   epicProgress: { done: number; total: number } | null;
   waitingOn: { ref: string; title: string; failed: boolean }[];
+  /** Ready and held back by finish mode: nothing new starts until it lifts. */
+  held: boolean;
   draggable: boolean;
   dragging: boolean;
   onDragStart: () => void;
@@ -511,6 +517,7 @@ function Card({
           {waitingOn.length > 1 ? ` +${waitingOn.length - 1}` : ""}
         </div>
       )}
+      {waitingOn.length === 0 && held && <div className="status-line waiting">Waiting: finish mode</div>}
       {t.column === "ready" && t.queuePosition !== null && t.queuePosition > 2 && (
         <div className="status-line">{ordinal(t.queuePosition)} in queue</div>
       )}
@@ -640,6 +647,22 @@ function WorkerStatus({ project }: { project: string }) {
             }}
           >
             Resume now
+          </Button>
+        </Pill>
+        </Hint>
+      )}
+      {st?.hold?.kind === "finish_mode" && (
+        <Hint text={st.hold.reason}>
+        <Pill tone="info" outline compact className="hold-chip">
+          Finish mode: no new cards
+          <Button
+            className="hold-act"
+            onClick={async () => {
+              await api("POST", "/api/worker/finish-mode", { on: false });
+              reload();
+            }}
+          >
+            Turn off
           </Button>
         </Pill>
         </Hint>
