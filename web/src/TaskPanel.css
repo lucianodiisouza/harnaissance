@@ -93,6 +93,18 @@
 .blocked-note code { font-size: 11.5px; }
 .blocked-foot { margin: 0; font-size: 11.5px; color: var(--faint); }
 
+/* A check whose program is missing: the server's setup, shown before any refusals. */
+.envfail { margin: 4px 0 0; border: 1px solid var(--bad-border, var(--border)); background: var(--bad-bg, var(--bg)); border-radius: 12px; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+.envfail-head { display: flex; flex-direction: column; gap: 3px; }
+.envfail-head b { font-size: 13px; color: var(--bad, var(--text)); }
+.envfail-head b code { font-size: 12.5px; color: inherit; }
+.envfail-head span { font-size: 12.5px; color: var(--text-soft); line-height: 1.45; }
+.envfail-head span code { font-size: 12px; overflow-wrap: anywhere; }
+.envfail-more { border-top: 1px solid var(--divider); padding-top: 8px; }
+.envfail-more summary { font-size: 12px; color: var(--muted); cursor: pointer; width: fit-content; border-radius: 6px; }
+.envfail-more summary:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--ring); }
+.envfail-more .blocked { margin-top: 8px; background: var(--surface); border-color: var(--border); }
+
 /* The card's priority, kind and epic; an epic's cards. */
 .card-meta { padding-bottom: var(--sp-4); border-bottom: 1px solid var(--divider); }
 .epic-cards { display: flex; flex-direction: column; gap: var(--sp-8); }

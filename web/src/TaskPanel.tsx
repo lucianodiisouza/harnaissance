@@ -82,7 +82,15 @@ export function TaskPanel({
   return (
     <Drawer title={task?.title ?? "Card"} onClose={onClose}>
       {task ? (
-        <Body key={task.id} t={task} tasks={tasks} prefix={prefix} projectName={projectName} onClose={onClose} onChange={onChange} />
+        <Body
+          key={task.id}
+          t={task}
+          tasks={tasks}
+          prefix={prefix}
+          projectName={projectName}
+          onClose={onClose}
+          onChange={onChange}
+        />
       ) : (
         <p className="muted pad">Task not found.</p>
       )}
@@ -158,7 +166,9 @@ function Body({
           </Tag>
         )}
         {agents?.review.enabled && (
-          <Hint text={`After the checks pass, the ${agents.review.agent} agent reads the diff (up to ${agents.review.maxRounds} rounds).`}>
+          <Hint
+            text={`After the checks pass, the ${agents.review.agent} agent reads the diff (up to ${agents.review.maxRounds} rounds).`}
+          >
             <Pill tone="ghost" outline compact className="meta-chip">
               review on
             </Pill>
@@ -172,7 +182,11 @@ function Body({
         <h2 className="title">{t.title}</h2>
         <Actions start>
           {t.column === "backlog" && t.kind !== "epic" && (
-            <Button variant="primary" disabled={busy || t.planning} onClick={() => act("PATCH", "", { column: "ready" })}>
+            <Button
+              variant="primary"
+              disabled={busy || t.planning}
+              onClick={() => act("PATCH", "", { column: "ready" })}
+            >
               Queue it
             </Button>
           )}
@@ -279,7 +293,11 @@ function Conversation({ t, entries, onSent }: { t: Task; entries: ChatEntry[] | 
   // An epic is never planned or run: a message is a note on it.
   const composer =
     t.kind === "epic" && t.column !== "done"
-      ? { placeholder: "Add a note to this epic…", send: "Add note", hint: "Notes stay on the epic; no agent reads them." }
+      ? {
+          placeholder: "Add a note to this epic…",
+          send: "Add note",
+          hint: "Notes stay on the epic; no agent reads them.",
+        }
       : COMPOSER[t.column];
   const proj = encodeURIComponent(t.project);
 
@@ -490,16 +508,18 @@ type Denial = {
  * next time, written into harn.toml.
  */
 function Blocked({ t }: { t: Task }) {
-  const { data, reload } = usePoll<{ agent: string | null; denials: Denial[] }>(
-    `/api/tasks/${t.id}/denials`,
-    t.column === "running" ? 3000 : 15000,
-  );
+  const { data, reload } = usePoll<{
+    agent: string | null;
+    denials: Denial[];
+    missing: { name: string; command: string } | null;
+  }>(`/api/tasks/${t.id}/denials`, t.column === "running" ? 3000 : 15000);
   const [done, setDone] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   useEffect(reload, [t.runs.length]); // eslint-disable-line react-hooks/exhaustive-deps
   const list = data?.denials ?? [];
-  if (!list.length || t.column === "done") return null;
+  const missing = data?.missing ?? null;
+  if ((!list.length && !missing) || t.column === "done") return null;
   const who = data?.agent ?? "implementer";
   const allow = async (rule: string) => {
     setBusy(rule);
@@ -513,15 +533,8 @@ function Blocked({ t }: { t: Task }) {
       setBusy(null);
     }
   };
-  return (
-    <section className="blocked">
-      <div className="blocked-head">
-        <b>Blocked by permissions</b>
-        <span>
-          The {who} could not run {list.length === 1 ? "this" : `these ${list.length}`}. Agents run with no one to
-          approve, so anything outside its allowed tools is refused.
-        </span>
-      </div>
+  const denials = (
+    <>
       <ul>
         {list.map((d) => (
           <li key={d.what}>
@@ -561,6 +574,41 @@ function Blocked({ t }: { t: Task }) {
       </ul>
       {err && <FieldError>{err}</FieldError>}
       <p className="blocked-foot">Allowing adds the rule to harn.toml, under the {who}'s allowed tools.</p>
+    </>
+  );
+  if (missing) {
+    return (
+      <section className="envfail" role="alert">
+        <div className="envfail-head">
+          <b>
+            Check command not found: <code>{missing.name}</code>
+          </b>
+          <span>
+            The server's PATH doesn't have it, so <code>{missing.command}</code> could not run. No attempt can fix that:
+            start harn with <code>{missing.name}</code> on its PATH, then press Retry.
+          </span>
+        </div>
+        {list.length > 0 && (
+          <details className="envfail-more">
+            <summary>
+              {list.length} refused tool {list.length === 1 ? "call" : "calls"}, likely the {who} looking for it
+            </summary>
+            <div className="blocked">{denials}</div>
+          </details>
+        )}
+      </section>
+    );
+  }
+  return (
+    <section className="blocked">
+      <div className="blocked-head">
+        <b>Blocked by permissions</b>
+        <span>
+          The {who} could not run {list.length === 1 ? "this" : `these ${list.length}`}. Agents run with no one to
+          approve, so anything outside its allowed tools is refused.
+        </span>
+      </div>
+      {denials}
     </section>
   );
 }
@@ -630,7 +678,9 @@ function Details({
   const parent = t.parent ? byId.get(t.parent) : undefined;
   const epic = epicOf(t, byId);
   const below = new Set(descendants(tasks, t.id).map((x) => x.id));
-  const epics = tasks.filter((x) => x.kind === "epic" && x.project === t.project && x.id !== t.id && !below.has(x.id) && x.column !== "done");
+  const epics = tasks.filter(
+    (x) => x.kind === "epic" && x.project === t.project && x.id !== t.id && !below.has(x.id) && x.column !== "done",
+  );
   const children = t.kind === "epic" ? descendants(tasks, t.id) : tasks.filter((x) => x.parent === t.id);
   const isEpic = t.kind === "epic";
   const link = (x: Task) => (
@@ -651,12 +701,21 @@ function Details({
               onChange={(k) => act("PATCH", "", { kind: k })}
               options={[
                 { value: "task", label: "Task", hint: "Work for one agent run." },
-                { value: "epic", label: "Epic", hint: "Groups other cards. It never runs; it is done when they all are." },
+                {
+                  value: "epic",
+                  label: "Epic",
+                  hint: "Groups other cards. It never runs; it is done when they all are.",
+                },
               ]}
             />
           )}
           {!isEpic && (!parent || parent.kind === "epic") && epics.length > 0 && (
-            <EpicPicker epics={epics} prefix={prefix} value={parent?.id ?? ""} onChange={(id) => act("PATCH", "", { parent: id })} />
+            <EpicPicker
+              epics={epics}
+              prefix={prefix}
+              value={parent?.id ?? ""}
+              onChange={(id) => act("PATCH", "", { parent: id })}
+            />
           )}
         </Form>
       )}
