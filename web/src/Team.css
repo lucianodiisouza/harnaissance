@@ -1,0 +1,36 @@
+/* Team: the agents and their load, then what runs, what is next and what waits. */
+.team { display: flex; flex-direction: column; gap: var(--sp-16); }
+.team-agents { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: var(--sp-10); }
+.agent-card { display: flex; flex-direction: column; gap: var(--sp-6); padding: var(--sp-12) var(--sp-14); }
+.agent-card.busy { border-color: var(--info-border); }
+.agent-head { display: flex; align-items: center; gap: var(--sp-8); }
+.agent-head strong { font-size: var(--text-base); }
+.agent-head .muted { margin-left: auto; }
+.agent-head .pulse { background: var(--info); }
+.agent-desc { margin: 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.agent-now { font-size: var(--text-md); color: var(--info-soft); }
+.agent-now:hover { text-decoration: underline; }
+.agent-counts { display: flex; flex-wrap: wrap; gap: var(--sp-4) var(--sp-10); font: var(--text-2xs) var(--mono); color: var(--muted); }
+.agent-counts .bad { color: var(--bad); }
+
+.team-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-14); align-items: start; }
+.team-section { display: flex; flex-direction: column; gap: var(--sp-10); }
+.team-section h2 { margin: 0; font-size: var(--text-lg); display: flex; align-items: center; gap: var(--sp-8); }
+.team-section h2 .count { font: var(--text-xs) var(--mono); color: var(--muted); }
+.team-running { display: flex; flex-direction: column; gap: var(--sp-8); }
+.team-live { display: flex; flex-direction: column; gap: var(--sp-6); padding: var(--sp-10) var(--sp-12); border: 1px solid var(--border); border-radius: var(--radius-input); background: var(--bg); color: var(--text); }
+.team-live:hover { border-color: var(--border-strong); }
+.team-live-head { display: flex; align-items: center; gap: var(--sp-8); min-width: 0; font-size: var(--text-base); font-weight: var(--weight-medium); }
+.team-live-head .ellip { flex: 1; min-width: 0; }
+.team-row-end { display: flex; align-items: center; gap: var(--sp-6); flex: none; }
+.team-row .row-title { white-space: nowrap; }
+.team .more { margin: var(--sp-4) var(--sp-10); }
+.team-epics { grid-column: 1 / -1; }
+.team-epics li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(160px, 260px); align-items: center; gap: var(--sp-14); }
+.team-epic { display: flex; align-items: center; gap: var(--sp-8); min-width: 0; color: var(--text); }
+.team-epic:hover .ellip { text-decoration: underline; }
+
+@media (max-width: 760px) {
+  .team-grid { grid-template-columns: minmax(0, 1fr); }
+  .team-epics li { grid-template-columns: minmax(0, 1fr); gap: var(--sp-6); }
+}

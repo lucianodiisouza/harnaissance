@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { PickRepo } from "./PickRepo";
-import { api, useAgents, type Column, type Project, type Settings } from "./api";
-import { Actions, Button, Choice, CodeBlock, Field, FieldError, Form, FormSep, Hint, Input, List, Modal, MoneyInput, Textarea } from "./ui";
+import { api, useAgents, type Column, type Priority, type Project, type Settings, type Task } from "./api";
+import { cardRef, PRIORITIES } from "./cards";
+import { Actions, Button, Choice, CodeBlock, Field, FieldError, Form, FormSep, Hint, Input, List, Modal, MoneyInput, Picker, Textarea } from "./ui";
 import "./Dialogs.css";
 
 function useSubmit() {
@@ -24,11 +25,14 @@ function useSubmit() {
 export function NewTask({
   projects,
   project,
+  epics,
   onClose,
   onCreated,
 }: {
   projects: Project[];
   project: string | null;
+  /** Epics on the board, to put the new card in one. */
+  epics: Task[];
   onClose: () => void;
   onCreated: () => void;
 }) {
@@ -36,11 +40,16 @@ export function NewTask({
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
   const [agent, setAgent] = useState("");
+  const [priority, setPriority] = useState<Priority>(2);
+  const [kind, setKind] = useState<"task" | "epic">("task");
+  const [parent, setParent] = useState("");
   const agents = useAgents(pid);
+  const prefix = projects.find((p) => p.id === pid)?.prefix ?? "";
+  const mine = epics.filter((e) => e.project === pid && e.column !== "done");
   const { busy, error, run } = useSubmit();
   const create = (column: Column) =>
     run(async () => {
-      await api("POST", "/api/tasks", { project: pid, title, body, column, agent: agent || null });
+      await api("POST", "/api/tasks", { project: pid, title, body, column, agent: agent || null, priority, kind, parent: parent || null });
       onCreated();
     });
   return (
@@ -70,18 +79,31 @@ export function NewTask({
             placeholder="What done looks like, files to look at, constraints. Paths named here go into the agent's context."
           />
         </Field>
-        <AgentPicker agents={agents} value={agent} onChange={setAgent} />
+        <Choice
+          label="Kind"
+          value={kind}
+          onChange={setKind}
+          options={[
+            { value: "task", label: "Task", hint: "Work for one agent run." },
+            { value: "epic", label: "Epic", hint: "Groups other cards. It never runs; it is done when they all are." },
+          ]}
+        />
+        <PriorityChoice value={priority} onChange={setPriority} />
+        {kind === "task" && <AgentPicker agents={agents} value={agent} onChange={setAgent} />}
+        {kind === "task" && mine.length > 0 && <EpicPicker epics={mine} prefix={prefix} value={parent} onChange={setParent} />}
         {error && <FieldError>{error}</FieldError>}
         <Actions>
           <Button variant="ghost" onClick={onClose}>
             Cancel
           </Button>
-          <Button type="submit" disabled={busy || !title.trim() || !pid}>
-            Add to backlog
+          <Button type="submit" variant={kind === "epic" ? "primary" : undefined} disabled={busy || !title.trim() || !pid}>
+            {kind === "epic" ? "Add epic" : "Add to backlog"}
           </Button>
-          <Button variant="primary" disabled={busy || !title.trim() || !pid} onClick={() => create("ready")}>
-            Add and queue
-          </Button>
+          {kind === "task" && (
+            <Button variant="primary" disabled={busy || !title.trim() || !pid} onClick={() => create("ready")}>
+              Add and queue
+            </Button>
+          )}
         </Actions>
       </Form>
     </Modal>
@@ -294,6 +316,43 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
 }
 
 /** Agent picker: the base agent plus the project's implementing roles. */
+/** P0 to P3, all in view. */
+export function PriorityChoice({ value, onChange }: { value: Priority; onChange: (p: Priority) => void }) {
+  return (
+    <Choice
+      label="Priority"
+      value={String(value)}
+      onChange={(v) => onChange(Number(v) as Priority)}
+      options={PRIORITIES.map((p) => ({ value: String(p.value), label: `${p.label} ${p.name}`, hint: p.hint }))}
+    />
+  );
+}
+
+/** The epic a card belongs to. */
+export function EpicPicker({
+  epics,
+  prefix,
+  value,
+  onChange,
+}: {
+  epics: Task[];
+  prefix: string;
+  value: string;
+  onChange: (id: string) => void;
+}) {
+  return (
+    <Field label="Epic" as="div">
+      <Picker
+        label="Epic"
+        bare
+        value={value}
+        onChange={onChange}
+        options={[{ value: "", label: "None" }, ...epics.map((e) => ({ value: e.id, label: `${cardRef(e, prefix)} ${e.title}` }))]}
+      />
+    </Field>
+  );
+}
+
 export function AgentPicker({
   agents,
   value,

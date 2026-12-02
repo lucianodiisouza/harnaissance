@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { useReveal } from "./reveal";
 import { api, useAgents, usePoll, type RunDetail, type Task } from "./api";
-import { AgentPicker } from "./Dialogs";
+import { AgentPicker, EpicPicker, PriorityChoice } from "./Dialogs";
+import { cardHref, cardRef, descendants, epicOf, progress } from "./cards";
 import { ago, clock, tokens, usd } from "./format";
 import { COLUMNS } from "./Board";
 import { Markdown } from "./Markdown";
@@ -9,6 +10,7 @@ import {
   Actions,
   BoardActions,
   Bubble,
+  Choice,
   Button,
   CloseButton,
   Comments,
@@ -28,6 +30,9 @@ import {
   Message,
   MessageHead,
   Pill,
+  Priority,
+  Progress,
+  Pulse,
   SystemNote,
   Tabs,
   Tag,
@@ -60,11 +65,16 @@ type Tab = "conversation" | "details" | "changes";
 
 export function TaskPanel({
   task,
+  tasks,
+  prefix,
   projectName,
   onClose,
   onChange,
 }: {
   task: Task | null;
+  /** The board's cards, for the card's epic and the cards under it. */
+  tasks: Task[];
+  prefix: string;
   projectName?: string;
   onClose: () => void;
   onChange: () => void;
@@ -72,7 +82,7 @@ export function TaskPanel({
   return (
     <Drawer title={task?.title ?? "Card"} onClose={onClose}>
       {task ? (
-        <Body key={task.id} t={task} projectName={projectName} onClose={onClose} onChange={onChange} />
+        <Body key={task.id} t={task} tasks={tasks} prefix={prefix} projectName={projectName} onClose={onClose} onChange={onChange} />
       ) : (
         <p className="muted pad">Task not found.</p>
       )}
@@ -82,11 +92,15 @@ export function TaskPanel({
 
 function Body({
   t,
+  tasks,
+  prefix,
   projectName,
   onClose,
   onChange,
 }: {
   t: Task;
+  tasks: Task[];
+  prefix: string;
   projectName?: string;
   onClose: () => void;
   onChange: () => void;
@@ -124,13 +138,22 @@ function Body({
   return (
     <>
       <header className="drawer-head">
+        <span className="ref">{cardRef(t, prefix)}</span>
         <Pill tone="neutral" outline className="col-pill">
           <Dot col={t.column} />
           {col.label}
         </Pill>
         {projectName && <span className="muted small ellip">{projectName}</span>}
+        {t.kind === "epic" ? (
+          <Tag size="sm" tone="neutral" sans>
+            Epic
+          </Tag>
+        ) : (
+          <Priority p={t.priority} />
+        )}
         {t.agent && (
-          <Tag size="sm" className="role-chip">
+          <Tag size="sm" className={`role-chip ${t.column === "running" ? "agent-live" : ""}`}>
+            {t.column === "running" && <Pulse />}
             {t.agent}
           </Tag>
         )}
@@ -148,12 +171,12 @@ function Body({
       <div className="drawer-top">
         <h2 className="title">{t.title}</h2>
         <Actions start>
-          {t.column === "backlog" && (
+          {t.column === "backlog" && t.kind !== "epic" && (
             <Button variant="primary" disabled={busy || t.planning} onClick={() => act("PATCH", "", { column: "ready" })}>
               Queue it
             </Button>
           )}
-          {t.column === "backlog" && (
+          {t.column === "backlog" && t.kind !== "epic" && (
             <Hint text="The planner reads the repo and rewrites this card as a spec; big requests become several cards.">
               <Button disabled={busy || t.planning} onClick={() => act("POST", "/plan")}>
                 {t.planning ? "Planning…" : "Plan with planner"}
@@ -204,7 +227,7 @@ function Body({
           }}
         />
       )}
-      {shown === "details" && <Details t={t} agents={agents} busy={busy} act={act} />}
+      {shown === "details" && <Details t={t} tasks={tasks} prefix={prefix} agents={agents} busy={busy} act={act} />}
       {shown === "changes" && (
         <div className="drawer-body">
           <DiffView id={t.id} />
@@ -253,7 +276,11 @@ function Conversation({ t, entries, onSent }: { t: Task; entries: ChatEntry[] | 
     const el = box.current;
     if (el) el.scrollTop = el.scrollHeight;
   }, [count, t.planning, t.column]);
-  const composer = COMPOSER[t.column];
+  // An epic is never planned or run: a message is a note on it.
+  const composer =
+    t.kind === "epic" && t.column !== "done"
+      ? { placeholder: "Add a note to this epic…", send: "Add note", hint: "Notes stay on the epic; no agent reads them." }
+      : COMPOSER[t.column];
   const proj = encodeURIComponent(t.project);
 
   const send = async () => {
@@ -573,11 +600,15 @@ function LiveWorking({ t }: { t: Task }) {
 
 function Details({
   t,
+  tasks,
+  prefix,
   agents,
   busy,
   act,
 }: {
   t: Task;
+  tasks: Task[];
+  prefix: string;
   agents: ReturnType<typeof useAgents>;
   busy: boolean;
   act: (method: string, path: string, payload?: unknown) => Promise<void>;
@@ -595,8 +626,57 @@ function Details({
   const [editing, setEditing] = useState(!t.body.trim());
   useEffect(() => setEditing(!t.body.trim()), [t.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const byId = new Map(tasks.map((x) => [x.id, x]));
+  const parent = t.parent ? byId.get(t.parent) : undefined;
+  const epic = epicOf(t, byId);
+  const below = new Set(descendants(tasks, t.id).map((x) => x.id));
+  const epics = tasks.filter((x) => x.kind === "epic" && x.project === t.project && x.id !== t.id && !below.has(x.id) && x.column !== "done");
+  const children = t.kind === "epic" ? descendants(tasks, t.id) : tasks.filter((x) => x.parent === t.id);
+  const isEpic = t.kind === "epic";
+  const link = (x: Task) => (
+    <LinkRow key={x.id} href={cardHref(x)}>
+      <Dot col={x.column} /> <span className="ref">{cardRef(x, prefix)}</span> {x.title}
+    </LinkRow>
+  );
+
   return (
     <div className="drawer-body">
+      {t.column !== "done" && (
+        <Form as="section" className="card-meta">
+          <PriorityChoice value={t.priority} onChange={(p) => act("PATCH", "", { priority: p })} />
+          {t.column === "backlog" && !t.planning && (
+            <Choice
+              label="Kind"
+              value={t.kind}
+              onChange={(k) => act("PATCH", "", { kind: k })}
+              options={[
+                { value: "task", label: "Task", hint: "Work for one agent run." },
+                { value: "epic", label: "Epic", hint: "Groups other cards. It never runs; it is done when they all are." },
+              ]}
+            />
+          )}
+          {!isEpic && (!parent || parent.kind === "epic") && epics.length > 0 && (
+            <EpicPicker epics={epics} prefix={prefix} value={parent?.id ?? ""} onChange={(id) => act("PATCH", "", { parent: id })} />
+          )}
+        </Form>
+      )}
+      {isEpic && (
+        <section className="epic-cards">
+          <h3>Cards in this epic</h3>
+          <Progress {...progress(tasks, t.id)} />
+          {children.length === 0 ? (
+            <p className="muted small">None yet. Pick this epic on a card, or create one with it.</p>
+          ) : (
+            <div className="link-list">{children.map(link)}</div>
+          )}
+        </section>
+      )}
+      {!isEpic && children.length > 0 && (
+        <section className="epic-cards">
+          <h3>Split into</h3>
+          <div className="link-list">{children.map(link)}</div>
+        </section>
+      )}
       {editable && !editing ? (
         <section className="spec">
           <div className="spec-head">
@@ -660,13 +740,22 @@ function Details({
         <p className="muted small">No details.</p>
       )}
 
-      {t.parent && (
+      {parent && parent.kind !== "epic" && (
         <p className="muted small">
           Split from{" "}
-          <a className="link" href={`#/p/${proj}/t/${t.parent}`}>
-            its parent card
+          <a className="link" href={cardHref(parent)}>
+            {cardRef(parent, prefix)} {parent.title}
           </a>{" "}
-          by the planner.
+          by the planner{epic ? "" : "."}
+          {epic && (
+            <>
+              , in the epic{" "}
+              <a className="link" href={cardHref(epic)}>
+                {cardRef(epic, prefix)} {epic.title}
+              </a>
+              .
+            </>
+          )}
         </p>
       )}
       {t.error && <ErrorBlock boxed>{t.error}</ErrorBlock>}
