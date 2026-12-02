@@ -141,8 +141,19 @@ export type ServerInfo = {
     log: string[];
   };
 };
+/** What the Claude CLI last said about the plan's usage limit (its rate_limit_event). */
+export type RateLimit = {
+  status: "allowed" | "allowed_warning" | "rejected" | string;
+  resetsAt: number | null;
+  kind: string | null;
+  utilization: number | null;
+  at: number;
+};
+
 export type ServerStatus = {
   hold: Hold | null;
+  /** Only while near or at the limit, and before the window resets. */
+  limit?: RateLimit | null;
   spent24h: number;
   dailyBudgetUsd: number;
   running: number;

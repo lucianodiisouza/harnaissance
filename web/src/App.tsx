@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { usePoll, type Project } from "./api";
+import { usePoll, type Project, type ServerStatus } from "./api";
 import { Board } from "./Board";
 import { Run } from "./Run";
 import { Evals } from "./Evals";
@@ -72,6 +72,7 @@ export function App() {
       </aside>
 
       <main className="main">
+        <LimitBanner />
         {projects.error && !projects.data ? (
           <Offline error={projects.error} />
         ) : route.view === "runs" && route.arg ? (
@@ -145,5 +146,42 @@ function Offline({ error }: { error: string }) {
       <pre>cargo run -q -- serve</pre>
       <p className="muted small">{error}</p>
     </Card>
+  );
+}
+
+const WINDOWS: Record<string, string> = {
+  five_hour: "5-hour window",
+  seven_day: "weekly limit",
+  seven_day_opus: "weekly Opus limit",
+  seven_day_sonnet: "weekly Sonnet limit",
+};
+
+/**
+ * The Claude plan's usage limit, on every page: red once it is reached (the
+ * cards wait in Ready until the reset), yellow when the CLI says it is near.
+ * Only what the CLI reports; harn does not estimate usage.
+ */
+function LimitBanner() {
+  const { data } = usePoll<ServerStatus>("/api/status", 10000);
+  const hold = data?.hold?.kind === "usage_limit" ? data.hold : null;
+  const limit = data?.limit ?? null;
+  const reached = !!hold || limit?.status === "rejected";
+  const near = !reached && limit?.status === "allowed_warning";
+  if (!reached && !near) return null;
+  const at = (ts: number) => new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const resets = limit?.resetsAt ?? hold?.until ?? null;
+  const window = limit?.kind ? WINDOWS[limit.kind] ?? limit.kind.replace(/_/g, " ") : null;
+  const used = limit?.utilization != null ? `${Math.round(limit.utilization * 100)}% of the ${window ?? "window"} used` : window;
+  return (
+    <div className={`limit-banner ${reached ? "reached" : "near"}`} role={reached ? "alert" : "status"}>
+      <b>{reached ? "Claude usage limit reached" : "Near the Claude usage limit"}</b>
+      {resets && <span>resets {at(resets)}</span>}
+      {near && used && <span>{used}</span>}
+      <span className="limit-why">
+        {reached
+          ? "Cards wait in Ready and start again on their own after the reset."
+          : "Cards keep running; they pause on their own if the limit is reached."}
+      </span>
+    </div>
   );
 }
