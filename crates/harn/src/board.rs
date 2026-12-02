@@ -191,7 +191,10 @@ pub fn descendants<'a>(all: &'a [Task], id: &str) -> Vec<&'a Task> {
     let mut out: Vec<&Task> = Vec::new();
     let mut frontier = vec![id.to_string()];
     while let Some(p) = frontier.pop() {
-        for t in all.iter().filter(|t| t.parent.as_deref() == Some(p.as_str())) {
+        for t in all
+            .iter()
+            .filter(|t| t.parent.as_deref() == Some(p.as_str()))
+        {
             if t.id != id && !out.iter().any(|o| o.id == t.id) {
                 out.push(t);
                 frontier.push(t.id.clone());
@@ -417,7 +420,10 @@ impl Board {
     pub fn close_epics(&self) -> Result<Vec<Task>> {
         let all = self.list()?;
         let mut closed = Vec::new();
-        for e in all.iter().filter(|t| t.is_epic() && t.column != Column::Done) {
+        for e in all
+            .iter()
+            .filter(|t| t.is_epic() && t.column != Column::Done)
+        {
             let (done, total) = progress(&all, &e.id);
             if total > 0 && done == total {
                 let mut e = e.clone();
@@ -563,7 +569,10 @@ mod tests {
         assert_eq!(board.backfill().unwrap(), 3);
         let n = |id: &str| board.get(id).unwrap().unwrap().number;
         assert_eq!((n(&ts[1].id), n(&ts[0].id), n(&ts[2].id)), (1, 2, 3));
-        assert_eq!(board.get(&ts[0].id).unwrap().unwrap().updated_at, ts[0].updated_at);
+        assert_eq!(
+            board.get(&ts[0].id).unwrap().unwrap().updated_at,
+            ts[0].updated_at
+        );
         assert_eq!(board.backfill().unwrap(), 3, "idempotent");
         let mut t = Task::new("p", "next", "", Column::Backlog, 9.0);
         board.save(&mut t).unwrap();

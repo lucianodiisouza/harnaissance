@@ -102,7 +102,7 @@ fn a_session_answers_acts_on_the_board_and_resumes() {
     assert!(args.contains("--permission-mode default"), "{args}");
     assert!(args.contains("--allowedTools Read Grep Glob"), "{args}");
     assert!(
-        args.contains("[") && args.contains("] Fix the login form"),
+        args.contains("[") && args.contains("] #1 P2 Fix the login form"),
         "the board is in the prompt: {args}"
     );
     assert!(!args.contains("--resume"));
