@@ -1,0 +1,125 @@
+/*
+ * Tailwind v4 for the shadcn/ui components (src/components/ui).
+ *
+ * - No preflight: the app's own reset (styles.css, layer base) stays, so nothing
+ *   outside the components renders differently.
+ * - Utilities are generated only from src/components, so class names in the
+ *   screens ("hidden", "table", "contents"…) never pick up a utility by accident.
+ * - The theme is our tokens (ui/tokens.css): shadcn's colour names point at them,
+ *   and the type, radius and shadow scales are the same variables.
+ * - Layers: theme < base < components < utilities < unlayered. Screen and ui/
+ *   CSS is unlayered, so a screen can still adjust a component with a class.
+ */
+@layer theme, base, components, utilities;
+@import "tailwindcss/utilities.css" layer(utilities) source(none);
+@source "./components";
+@source "./ui";
+
+/* Plain :hover, as the rest of the app's CSS (Tailwind v4 limits it to hover-capable devices). */
+@custom-variant hover (&:hover);
+
+/* The phone layout: 760px and narrower. */
+@custom-variant phone (@media (max-width: 760px));
+
+/* Dark: the default, or picked in Settings; light is picked or the system's. */
+@custom-variant dark {
+  &:where([data-theme="dark"], [data-theme="dark"] *) {
+    @slot;
+  }
+  @media not (prefers-color-scheme: light) {
+    &:where(:root:not([data-theme]), :root:not([data-theme]) *) {
+      @slot;
+    }
+  }
+}
+
+@theme inline {
+  /* 4px, not 0.25rem: the root font is 14px here, so rem would shrink every step. */
+  --spacing: 4px;
+
+  /* shadcn's colours, from our tokens (the per-theme values live in ui/tokens.css). */
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--surface-2);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--surface-2);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+
+  /* The rest of our palette, for what shadcn has no name for. */
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-soft: var(--text-soft);
+  --color-subtle: var(--subtle);
+  --color-faint: var(--faint);
+  --color-border-strong: var(--border-strong);
+  --color-divider: var(--divider);
+  --color-focus: var(--focus);
+  --color-fill: var(--fill);
+  --color-scrim: var(--scrim);
+  --color-brand: var(--accent);
+  --color-brand-fg: var(--accent-fg);
+  --color-brand-bg: var(--accent-bg);
+  --color-brand-border: var(--accent-border);
+  --color-ok: var(--ok);
+  --color-ok-bg: var(--ok-bg);
+  --color-ok-border: var(--ok-border);
+  --color-info: var(--info);
+  --color-info-bg: var(--info-bg);
+  --color-info-border: var(--info-border);
+  --color-warn: var(--warn);
+  --color-warn-bg: var(--warn-bg);
+  --color-warn-border: var(--warn-border);
+  --color-bad: var(--bad);
+  --color-bad-bg: var(--bad-bg);
+  --color-bad-border: var(--bad-border);
+
+  --font-sans: var(--sans);
+  --font-mono: var(--mono);
+  --font-weight-normal: var(--weight-regular);
+  --font-weight-medium: var(--weight-medium);
+  --font-weight-semibold: var(--weight-semibold);
+  --font-weight-bold: var(--weight-bold);
+
+  --text-3xs: var(--text-3xs);
+  --text-2xs: var(--text-2xs);
+  --text-xs: var(--text-xs);
+  --text-sm: var(--text-sm);
+  --text-md: var(--text-md);
+  --text-base: var(--text-base);
+  --text-body: var(--text-body);
+  --text-lg: var(--text-lg);
+  --text-xl: var(--text-xl);
+  --text-5xl: var(--text-5xl);
+
+  --radius: var(--radius-button);
+  --radius-xs: var(--radius-xs);
+  --radius-sm: var(--radius-sm);
+  --radius-button: var(--radius-button);
+  --radius-input: var(--radius-input);
+  --radius-card: var(--radius-card);
+  --radius-modal: var(--radius-modal);
+  --radius-chip: var(--radius-chip);
+
+  --shadow-modal: var(--shadow-modal);
+  --shadow-toast: var(--shadow-toast);
+  --shadow-focus: var(--shadow-focus);
+
+  --animate-fade: fade var(--dur-base) var(--ease-out);
+  --animate-slide: slide var(--dur-slow) var(--ease-out);
+  --animate-rise: rise var(--dur-slower) var(--ease-out);
+}
+
+@keyframes slide { from { transform: translateX(24px); opacity: 0; } }
+@keyframes rise { from { transform: translateY(16px); opacity: 0; } }

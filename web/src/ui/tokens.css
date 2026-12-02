@@ -217,3 +217,28 @@
   /* Touch: the smallest tap target on a phone (below 760px). */
   --touch: 44px;
 }
+
+/*
+ * shadcn/ui's variables, from the tokens above, so its components follow both
+ * themes. Two of shadcn's names are taken here with another meaning: --muted is
+ * our muted text (shadcn's --muted-foreground) and --accent our brand colour.
+ * So shadcn's muted and accent surfaces are mapped straight to --surface-2 in
+ * index.css instead of through a variable.
+ */
+:root {
+  --background: var(--bg);
+  --foreground: var(--text);
+  --card: var(--surface);
+  --card-foreground: var(--text);
+  --popover: var(--surface);
+  --popover-foreground: var(--text);
+  --primary: var(--primary-bg);
+  --primary-foreground: var(--primary-fg);
+  --secondary: var(--surface-2);
+  --secondary-foreground: var(--text);
+  --muted-foreground: var(--muted);
+  --accent-foreground: var(--text);
+  --destructive: var(--bad);
+  --input: var(--border);
+  --radius: var(--radius-button);
+}
