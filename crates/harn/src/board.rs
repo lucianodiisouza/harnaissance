@@ -213,6 +213,54 @@ pub fn descendants<'a>(all: &'a [Task], id: &str) -> Vec<&'a Task> {
     out
 }
 
+/// Whether giving `id` the dependencies `new_deps` (replacing whatever it has
+/// today) would create a cycle, checked over everyone else's `depends_on` as
+/// they stand on the board. Returns the looping cards, in order, if so.
+pub fn depends_on_cycle<'a>(
+    all: &'a [Task],
+    id: &str,
+    new_deps: &[String],
+) -> Option<Vec<&'a Task>> {
+    fn deps_of(all: &[Task], id: &str, new_deps: &[String], cur: &str) -> Vec<String> {
+        if cur == id {
+            new_deps.to_vec()
+        } else {
+            all.iter()
+                .find(|t| t.id == cur)
+                .map(|t| t.depends_on.clone())
+                .unwrap_or_default()
+        }
+    }
+    fn visit(
+        all: &[Task],
+        id: &str,
+        new_deps: &[String],
+        cur: &str,
+        path: &mut Vec<String>,
+    ) -> Option<Vec<String>> {
+        if let Some(pos) = path.iter().position(|p| p == cur) {
+            let mut cycle = path[pos..].to_vec();
+            cycle.push(cur.to_string());
+            return Some(cycle);
+        }
+        path.push(cur.to_string());
+        for next in deps_of(all, id, new_deps, cur) {
+            if let Some(cycle) = visit(all, id, new_deps, &next, path) {
+                return Some(cycle);
+            }
+        }
+        path.pop();
+        None
+    }
+    let cycle_ids = visit(all, id, new_deps, id, &mut Vec::new())?;
+    Some(
+        cycle_ids
+            .into_iter()
+            .filter_map(|cid| all.iter().find(|t| t.id == cid))
+            .collect(),
+    )
+}
+
 /// An epic's work: (done, total) over the cards below it that are not epics.
 pub fn progress(all: &[Task], id: &str) -> (usize, usize) {
     let work: Vec<&Task> = descendants(all, id)
@@ -651,5 +699,33 @@ mod tests {
         assert!(Column::Ready.is_manual());
         assert!(!Column::Running.is_manual());
         assert!(!Column::Done.is_manual());
+    }
+
+    #[test]
+    fn depends_on_cycle_catches_direct_and_longer_loops_but_not_a_dag() {
+        let a = Task::new("p", "a", "", Column::Backlog, 1.0);
+        let mut b = Task::new("p", "b", "", Column::Backlog, 2.0);
+        b.depends_on = vec![a.id.clone()];
+        let all = [a.clone(), b.clone()];
+        // A -> B -> A: giving A a dependency on B closes the loop.
+        let cycle = depends_on_cycle(&all, &a.id, &[b.id.clone()]).unwrap();
+        let ids: Vec<&str> = cycle.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, [a.id.as_str(), b.id.as_str(), a.id.as_str()]);
+
+        let a2 = Task::new("p", "a", "", Column::Backlog, 1.0);
+        let mut b2 = Task::new("p", "b", "", Column::Backlog, 2.0);
+        let mut c2 = Task::new("p", "c", "", Column::Backlog, 3.0);
+        b2.depends_on = vec![a2.id.clone()];
+        c2.depends_on = vec![b2.id.clone()];
+        let all2 = [a2.clone(), b2.clone(), c2.clone()];
+        // A -> B -> C -> A.
+        assert!(depends_on_cycle(&all2, &a2.id, &[c2.id.clone()]).is_some());
+
+        let a3 = Task::new("p", "a", "", Column::Backlog, 1.0);
+        let b3 = Task::new("p", "b", "", Column::Backlog, 2.0);
+        let c3 = Task::new("p", "c", "", Column::Backlog, 3.0);
+        let all3 = [a3.clone(), b3.clone(), c3.clone()];
+        // A -> B, A -> C: a DAG, no cycle.
+        assert!(depends_on_cycle(&all3, &a3.id, &[b3.id.clone(), c3.id.clone()]).is_none());
     }
 }
