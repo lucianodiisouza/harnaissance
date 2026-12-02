@@ -15,6 +15,7 @@ pub mod index;
 pub mod inspect;
 pub mod planner;
 pub mod projects;
+pub mod remote;
 pub mod run;
 pub mod runlog;
 pub mod runs;
