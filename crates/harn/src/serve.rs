@@ -5128,4 +5128,44 @@ mod tests {
         let chat = board.chat(&t.id).unwrap();
         assert!(chat.last().unwrap().text.contains("pull/1"));
     }
+
+    #[test]
+    fn check_prs_lands_a_card_whose_pull_request_was_merged_on_github() {
+        use std::os::unix::fs::PermissionsExt;
+        // A fake `gh` that reports every PR as merged, so `check_prs` (which
+        // calls `gh::pr_state` by its bare name) finds it without a network.
+        let bin = tempfile::tempdir().unwrap();
+        std::fs::write(
+            bin.path().join("gh"),
+            "#!/bin/sh\necho '{\"state\":\"MERGED\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            bin.path().join("gh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        unsafe { std::env::set_var("PATH", format!("{}:{old_path}", bin.path().display())) };
+
+        let repo = crate::git::tests::temp_repo();
+        let home = tempfile::tempdir().unwrap();
+        let app = App::new(home.path().to_path_buf());
+        let p = app.reg.add(repo.path(), Some("p")).unwrap();
+        let board = Board::open(&p.path);
+        let mut t = Task::new(&p.id, "ship it", "", Column::Review, 1.0);
+        t.branch = Some("harn/ship-it".into());
+        t.pr_url = Some("https://github.com/acme/widgets/pull/1".into());
+        board.save(&mut t).unwrap();
+
+        let result = app.check_prs();
+        unsafe { std::env::set_var("PATH", old_path) };
+        result.unwrap();
+
+        let saved = board.get(&t.id).unwrap().unwrap();
+        assert_eq!(saved.column, Column::Done);
+        assert!(saved.branch.is_none());
+        let chat = board.chat(&t.id).unwrap();
+        assert!(chat.last().unwrap().text.contains("pull/1"));
+    }
 }

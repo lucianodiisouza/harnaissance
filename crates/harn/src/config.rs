@@ -991,6 +991,15 @@ mod tests {
     }
 
     #[test]
+    fn autopilot_opens_a_pull_request_only_with_review() {
+        assert!(Config::parse("[autopilot]\nland = \"pr\"").is_err());
+        let c = Config::parse("[autopilot]\nqueue = true\nland = \"pr\"\n[review]\nenabled = true")
+            .unwrap();
+        assert!(c.autopilot.queue);
+        assert_eq!(c.autopilot.land, Land::Pr);
+    }
+
+    #[test]
     fn profiles_override_the_base_agent() {
         let c = Config::parse(
             "checks = [\"make test\"]\n[agent]\nmodel = \"sonnet\"\n\

@@ -61,13 +61,21 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    /// A fake `gh` that echoes its arguments and prints `output`, for
-    /// checking exactly what harn asked for without touching the network.
-    fn stub(dir: &std::path::Path, name: &str, output: &str) -> std::path::PathBuf {
+    /// A fake `gh` that logs its arguments (one per line, so none are lost
+    /// to word-splitting) to `log` and prints `output` on stdout.
+    fn stub(
+        dir: &std::path::Path,
+        name: &str,
+        log: &std::path::Path,
+        output: &str,
+    ) -> std::path::PathBuf {
         let script = dir.join(name);
         std::fs::write(
             &script,
-            format!("#!/bin/sh\necho \"$@\" >&2\necho '{output}'\n"),
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do echo \"$a\"; done > \"{}\"\necho '{output}'\n",
+                log.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -77,9 +85,11 @@ mod tests {
     #[test]
     fn create_pr_parses_the_url_and_passes_the_right_arguments() {
         let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("args.log");
         let script = stub(
             d.path(),
             "fake-gh",
+            &log,
             "https://github.com/acme/widgets/pull/42",
         );
         let url = create_pr_with(
@@ -91,12 +101,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(url, "https://github.com/acme/widgets/pull/42");
+        let args = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            [
+                "pr",
+                "create",
+                "--title",
+                "Add thing",
+                "--body",
+                "does a thing",
+                "--head",
+                "harn/x"
+            ],
+        );
     }
 
     #[test]
     fn pr_state_reads_the_state_field() {
         let d = tempfile::tempdir().unwrap();
-        let script = stub(d.path(), "fake-gh", r#"{"state":"MERGED"}"#);
+        let log = d.path().join("args.log");
+        let script = stub(d.path(), "fake-gh", &log, r#"{"state":"MERGED"}"#);
         let state = pr_state_with(
             d.path(),
             &script.to_string_lossy(),
