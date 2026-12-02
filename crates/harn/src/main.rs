@@ -55,6 +55,19 @@ enum Command {
         #[arg(long, value_name = "DIR")]
         web: Option<std::path::PathBuf>,
     },
+    /// Install or remove `harn serve` as an OS-managed background service.
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServiceAction {
+    /// Write the launchd/systemd unit and start it now and on login/boot.
+    Install,
+    /// Stop the service and remove its unit file.
+    Uninstall,
 }
 
 fn main() -> Result<()> {
@@ -131,6 +144,20 @@ fn main() -> Result<()> {
             }
             harn::serve::serve(&addr, harn::projects::home(), web)
         }
+        Command::Service { action } => {
+            let user_home = harn::service::user_home()?;
+            match action {
+                ServiceAction::Install => {
+                    harn::service::install(&user_home, &harn::projects::home())?;
+                    println!("harn service installed and started.");
+                }
+                ServiceAction::Uninstall => {
+                    harn::service::uninstall(&user_home)?;
+                    println!("harn service stopped and removed.");
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -188,7 +215,10 @@ mod tests {
             parse(&["harn", "run", "do it", "--max-attempts", "1"])
                 .map(|cli| match cli.command {
                     Command::Run { max_attempts, .. } => max_attempts,
-                    Command::Eval { .. } | Command::Index | Command::Serve { .. } => None,
+                    Command::Eval { .. }
+                    | Command::Index
+                    | Command::Serve { .. }
+                    | Command::Service { .. } => None,
                 })
                 .unwrap(),
             Some(1)

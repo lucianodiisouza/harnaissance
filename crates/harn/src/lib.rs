@@ -20,5 +20,6 @@ pub mod run;
 pub mod runlog;
 pub mod runs;
 pub mod serve;
+pub mod service;
 pub mod slug;
 pub mod update;
