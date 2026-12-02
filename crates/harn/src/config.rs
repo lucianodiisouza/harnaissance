@@ -107,6 +107,18 @@ pub struct Autopilot {
     /// What happens when a card passes: wait in Review for a person, or
     /// merge on its own when the reviewer approved.
     pub land: Land,
+    /// After a merge, push the branch to the remote (`auto`), only when
+    /// someone presses Push (`manual`), or never show it (`off`).
+    pub push: Push,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Push {
+    Auto,
+    #[default]
+    Manual,
+    Off,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -316,6 +328,8 @@ pub struct Knobs {
     #[serde(default)]
     pub plan: bool,
     pub land: Land,
+    #[serde(default)]
+    pub push: Push,
     pub review: bool,
     pub max_cost_usd: f64,
     pub timeout_minutes: u64,
@@ -331,6 +345,7 @@ impl Config {
             queue: self.autopilot.queue,
             plan: self.autopilot.plan,
             land: self.autopilot.land,
+            push: self.autopilot.push,
             review: self.review.enabled,
             max_cost_usd: self.max_cost_usd,
             timeout_minutes: self.agent.timeout_minutes,
@@ -403,6 +418,18 @@ pub fn set_knobs(text: &str, k: &Knobs) -> Result<String> {
         "land",
         value(land),
         k.land == Land::Review,
+    );
+    let push = match k.push {
+        Push::Auto => "auto",
+        Push::Manual => "manual",
+        Push::Off => "off",
+    };
+    put(
+        &mut doc,
+        Some("autopilot"),
+        "push",
+        value(push),
+        k.push == Push::Manual,
     );
     put(
         &mut doc,
@@ -633,11 +660,13 @@ mod tests {
         k.queue = true;
         k.review = true;
         k.land = Land::Merge;
+        k.push = Push::Auto;
         k.idle_minutes = 5;
         let out = set_knobs(text, &k).unwrap();
         assert!(out.starts_with("# done means\n"));
         assert!(out.contains("model = \"sonnet\" # cheap"));
         assert!(out.contains("max_cost_usd = 3\n"));
+        assert!(out.contains("push = \"auto\""));
         let c = Config::parse(&out).unwrap();
         assert_eq!(c.knobs(), k);
         // Back to no cap removes the line; merge without review is refused.
