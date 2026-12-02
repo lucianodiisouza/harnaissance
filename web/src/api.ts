@@ -109,6 +109,8 @@ export type Task = {
   dependsOn: string[];
   /** 1-based position among this project's Ready cards; null off the Ready column. */
   queuePosition: number | null;
+  /** Repo-relative file or folder paths this card is expected to change. */
+  touches: string[];
 };
 
 export type AgentProfile = {
