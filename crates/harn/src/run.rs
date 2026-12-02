@@ -249,7 +249,8 @@ pub fn run_observed(
         if res.is_error {
             summary.status = Status::AgentError;
             summary.error = Some(res.result.clone());
-            summary.usage_limit = agent::usage_limit(&res.result).map(|r| r.unwrap_or(0));
+            summary.usage_limit =
+                agent::limit_hit(&res, crate::runlog::now_ms() as u64).map(|r| r.unwrap_or(0));
             log.event(
                 "attempt",
                 &json!({ "n": attempt, "agent": res, "checks": [] }),

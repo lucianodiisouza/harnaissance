@@ -43,6 +43,10 @@ pub struct AgentResult {
     /// One entry per assistant message (model turn), in order.
     #[serde(default, skip_deserializing)]
     pub turns: Vec<Turn>,
+    /// The call's last `rate_limit_event`: "rejected" means the plan's
+    /// limit stopped it, whatever the error text says.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<RateLimit>,
     /// Tool calls the permission settings refused (the CLI cannot ask anyone).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permission_denials: Vec<Denial>,
@@ -81,6 +85,8 @@ pub struct Turn {
 #[derive(Debug, Default)]
 pub struct Collector {
     pub tools: Vec<ToolCall>,
+    /// The last `rate_limit_event` of this call.
+    pub rate_limit: Option<RateLimit>,
     pub turns: Vec<Turn>,
     pub result: Option<AgentResult>,
     turn_by_message_id: HashMap<String, usize>,
@@ -100,7 +106,8 @@ impl Collector {
             Some("rate_limit_event") => {
                 let now = crate::runlog::now_ms() as u64;
                 if let Some(r) = RateLimit::parse(&event["rate_limit_info"], now) {
-                    *RATE_LIMIT.lock().unwrap() = Some(r);
+                    *RATE_LIMIT.lock().unwrap() = Some(r.clone());
+                    self.rate_limit = Some(r);
                 }
             }
             _ => {}
@@ -321,13 +328,34 @@ pub fn rate_limit(now: u64) -> Option<RateLimit> {
         .filter(|r| r.worth_showing(now))
 }
 
+/// When a call was stopped by the plan's usage or rate limit, when it
+/// resets: `Some(Some(epoch_ms))` when known, `Some(None)` when not. The
+/// CLI's `rate_limit_event` with status "rejected" decides on its own; the
+/// error text is the fallback.
+pub fn limit_hit(res: &AgentResult, now: u64) -> Option<Option<u64>> {
+    if let Some(r) = res.rate_limit.as_ref().filter(|r| r.status == "rejected") {
+        let from_text = usage_limit_at(&res.result, now).flatten();
+        return Some(r.resets_at.or(from_text));
+    }
+    if !res.is_error {
+        return None;
+    }
+    usage_limit_at(&res.result, now)
+}
+
 /// If an agent error is the provider's usage or rate limit, when it resets:
 /// `Some(Some(epoch_ms))` when the message says, `Some(None)` when it does
 /// not. `None` for any other error.
 pub fn usage_limit(message: &str) -> Option<Option<u64>> {
+    usage_limit_at(message, crate::runlog::now_ms() as u64)
+}
+
+fn usage_limit_at(message: &str, now: u64) -> Option<Option<u64>> {
     let m = message.to_lowercase();
     let hit = [
         "usage limit",
+        "session limit",
+        "weekly limit",
         "limit reached",
         "rate limit",
         "rate_limit",
@@ -336,16 +364,99 @@ pub fn usage_limit(message: &str) -> Option<Option<u64>> {
         "quota",
     ]
     .iter()
-    .any(|k| m.contains(k));
+    .any(|k| m.contains(k))
+        || (m.contains("hit your") && m.contains("limit"));
     if !hit {
         return None;
     }
     // `Claude AI usage limit reached|1767225600`: seconds since the epoch.
-    let reset = message
+    let stamp = message
         .rsplit_once('|')
         .and_then(|(_, n)| n.trim().parse::<u64>().ok())
         .map(|s| if s < 1_000_000_000_000 { s * 1000 } else { s });
-    Some(reset)
+    // `resets 12am (America/Sao_Paulo)`, `resets 3pm`, `resets 3:30pm`.
+    Some(stamp.or_else(|| {
+        let (h, min, tz) = parse_resets(&m)?;
+        let offset = utc_offset_minutes(tz.as_deref())?;
+        Some(next_clock(now, offset, h, min))
+    }))
+}
+
+/// The hour (0-23), minute and time zone of a "resets 3pm (Area/City)".
+fn parse_resets(m: &str) -> Option<(u32, u32, Option<String>)> {
+    let rest = &m[m.find("resets ")? + "resets ".len()..];
+    let word: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == ':')
+        .collect();
+    let (clock, pm) = if let Some(c) = word.strip_suffix("pm") {
+        (c, true)
+    } else {
+        (word.strip_suffix("am")?, false)
+    };
+    let (h, min) = match clock.split_once(':') {
+        Some((h, m)) => (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?),
+        None => (clock.parse::<u32>().ok()?, 0),
+    };
+    if !(1..=12).contains(&h) || min > 59 {
+        return None;
+    }
+    let h = h % 12 + if pm { 12 } else { 0 };
+    // The zone keeps its case in the original text, but IANA names are
+    // looked up case-sensitively: rebuild it from the lowercased one.
+    let tz = rest
+        .split_once('(')
+        .and_then(|(_, t)| t.split_once(')'))
+        .map(|(t, _)| {
+            t.split('/')
+                .map(|part| {
+                    part.split('_')
+                        .map(|w| {
+                            let mut c = w.chars();
+                            c.next()
+                                .map(|f| f.to_uppercase().chain(c).collect::<String>())
+                                .unwrap_or_default()
+                        })
+                        .collect::<Vec<_>>()
+                        .join("_")
+                })
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .filter(|t| !t.is_empty());
+    Some((h, min, tz))
+}
+
+/// Minutes east of UTC now, for `tz` (an IANA name) or the system's zone.
+fn utc_offset_minutes(tz: Option<&str>) -> Option<i64> {
+    let mut cmd = Command::new("date");
+    cmd.arg("+%z");
+    if let Some(tz) = tz {
+        cmd.env("TZ", tz);
+    }
+    let out = cmd.output().ok()?;
+    let z = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let (sign, digits) = match z.split_at_checked(1)? {
+        ("-", d) => (-1, d),
+        ("+", d) => (1, d),
+        _ => return None,
+    };
+    let h: i64 = digits.get(..2)?.parse().ok()?;
+    let m: i64 = digits.get(2..4)?.parse().ok()?;
+    Some(sign * (h * 60 + m))
+}
+
+/// The next time after `now` (epoch ms) the clock reads `hour:minute` in a
+/// zone `offset` minutes east of UTC.
+fn next_clock(now: u64, offset: i64, hour: u32, minute: u32) -> u64 {
+    const DAY: i64 = 86_400_000;
+    let local = now as i64 + offset * 60_000;
+    let midnight = local - local.rem_euclid(DAY);
+    let mut at = midnight + (hour as i64 * 60 + minute as i64) * 60_000;
+    if at <= local {
+        at += DAY;
+    }
+    (at - offset * 60_000) as u64
 }
 
 /// Runs the agent, handing each live feed line to `on_feed` as it happens.
@@ -527,7 +638,20 @@ fn run_events(
         res.duration_ms = start.elapsed().as_millis();
         res.tools = collector.tools;
         res.turns = collector.turns;
+        res.rate_limit = collector.rate_limit;
         return Ok(res);
+    }
+    // Stopped by the plan's limit before it could print a result.
+    let rejected = collector
+        .rate_limit
+        .as_ref()
+        .is_some_and(|r| r.status == "rejected");
+    if collector.result.is_none() && rejected {
+        collector.result = Some(AgentResult {
+            is_error: true,
+            result: "Claude usage limit reached".into(),
+            ..Default::default()
+        });
     }
     let Some(mut res) = collector.result else {
         bail!(
@@ -538,6 +662,7 @@ fn run_events(
     res.duration_ms = start.elapsed().as_millis();
     res.tools = collector.tools;
     res.turns = collector.turns;
+    res.rate_limit = collector.rate_limit;
     Ok(res)
 }
 
@@ -604,9 +729,43 @@ mod tests {
             usage_limit("Claude AI usage limit reached|1767225600"),
             Some(Some(1_767_225_600_000))
         );
-        assert_eq!(usage_limit("5-hour limit reached ∙ resets 3pm"), Some(None));
+        // A clock time is read as the next time it comes around.
+        assert!(matches!(
+            usage_limit("5-hour limit reached ∙ resets 3pm"),
+            Some(Some(_))
+        ));
         assert_eq!(usage_limit("API Error: 429 rate_limit_error"), Some(None));
         assert_eq!(usage_limit("tool failed: file not found"), None);
+    }
+
+    #[test]
+    fn reads_the_session_limit_and_its_reset_time() {
+        let msg = "You've hit your session limit · resets 12am (America/Sao_Paulo)";
+        // 2026-12-01 23:40 in São Paulo (UTC-3) is 02:40 UTC on the 2nd.
+        let now = 1_796_179_200_000; // 2026-12-02T02:40:00Z
+        let at = usage_limit_at(msg, now).unwrap().unwrap();
+        assert_eq!(at, 1_796_180_400_000, "midnight in São Paulo, 03:00 UTC");
+        assert_eq!(parse_resets("resets 3:30pm"), Some((15, 30, None)));
+        assert_eq!(parse_resets("resets 12pm"), Some((12, 0, None)));
+        assert_eq!(parse_resets("resets soon"), None);
+        assert_eq!(next_clock(0, 0, 0, 0), 86_400_000, "strictly after now");
+        assert!(usage_limit("You've hit your weekly limit").is_some());
+
+        // The CLI's own event decides, even when the text says nothing.
+        let mut res = AgentResult {
+            is_error: true,
+            result: "something went wrong".into(),
+            ..Default::default()
+        };
+        assert_eq!(limit_hit(&res, now), None);
+        res.rate_limit = RateLimit::parse(
+            &serde_json::json!({"status": "rejected", "resetsAt": 1_796_180_400}),
+            now,
+        );
+        assert_eq!(limit_hit(&res, now), Some(Some(1_796_180_400_000)));
+        res.result = msg.into();
+        res.rate_limit = None;
+        assert_eq!(limit_hit(&res, now), Some(Some(1_796_180_400_000)));
     }
 
     #[test]
