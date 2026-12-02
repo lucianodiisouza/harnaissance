@@ -54,6 +54,20 @@ checks = [
 ]
 
 [[case]]
+name = "max-cost-flag"
+base = "b505799"
+task = "Add a `--max-cost <USD>` flag to `harn run` that overrides `max_cost_usd` from harn.toml. 0 means no cap, matching the existing default; a negative value is invalid and must fail clearly before any worktree is created, matching the validation `Config::load` already does for the value in harn.toml (crates/harn/src/config.rs, `max_cost_usd cannot be negative`). Edit crates/harn/src/main.rs and add a test."
+checks = [
+  "cargo fmt --check",
+  "cargo build",
+  "cargo clippy --all-targets -- -D warnings",
+  "cargo test",
+  'cargo run -q -- run --help | grep -q -- --max-cost',
+  'cargo run -q -- run --max-cost=-1 "probe-max-cost" 2>&1 | grep -qi error',
+  'test ! -e .harn/worktrees/probe-max-cost',
+]
+
+[[case]]
 name = "quiet-flag"
 base = "b505799"
 task = "Add a `--quiet` flag to `harn run` and `harn eval` that hides the live agent feed; progress lines and the final summary are still printed. The feed is printed from crates/harn/src/agent.rs; thread the flag from crates/harn/src/main.rs. Add a test."

@@ -57,3 +57,22 @@ harn `844549f`. 5/5 passed, all on the first attempt.
 | **total** | **66 (91)** | **3,257,158** | **1.6578** | **14 (27)** |
 
 Against the seed: −27% turns, −29% tokens, −14% cost, no extra attempts. Cost falls less than tokens because cache writes and output tokens, the pricier parts, barely change; `quiet-flag` (the case that touches the most files) ignored the instruction.
+
+## 2026-12-01 · review on vs off on the planted-defect case
+
+`evals/suite.toml` gained `max-cost-flag`, a case whose task text only states the easy part (`0` means no cap, matching the harn.toml default) and leaves the edge case — a negative value must be rejected before any worktree is created — to be inferred from the validation `Config::load` already does for `max_cost_usd` in harn.toml. An agent that copies the existing `--max-attempts`/`--base` pattern without adding that validation passes `cargo test` but fails the suite's own `cargo run -q -- run --max-cost=-1 ... | grep -qi error` / `test ! -e .harn/worktrees/...` checks, which is the kind of gap `[review]` is meant to catch before it reaches Review.
+
+`harn eval` now takes `--review <true|false>` to override `[review].enabled` from harn.toml for exactly this comparison, and `CaseReport`/the eval table gained a `review` column (reviewer round count, blank when review was off), so the two runs below can be read without opening `.harn/evals/*.jsonl`.
+
+Commands:
+```
+harn eval --case max-cost-flag --review false
+harn eval --case max-cost-flag --review true
+```
+
+| run | case | status | attempts | review | tokens | cost (USD) |
+|---|---|---|---|---|---|---|
+| review off | max-cost-flag | passed | 1 | — | 1,073,489 | 0.4511 |
+| review on | max-cost-flag | passed | 1 | 1 (approve) | 1,397,309 | 0.6168 |
+
+Read: on this run, the reviewer did not catch the planted gap, because there was nothing to catch — both the review-off and the review-on implementer added the negative-value check on the first attempt without being told to, so `max-cost-flag` passed on attempt 1 either way. The review-on column above is the one clean run of three attempted here: the other two (same command, same case) got an "Approve" or "Changes" split — two of three review-true runs had the reviewer send back `Changes` on round 1 over a design question outside the task's stated checks (`max_cost_usd` is read by `main.rs`'s validation but never used by `run.rs`'s retry loop to actually stop a run early), and both of those then failed with an unrelated agent CLI error ("No conversation found with session ID") when attempt 2 tried to resume the implementer's session — an environment/session-resume issue in this sandbox, not a reviewer or harn bug, that stopped those two runs short of a final verdict. The third attempt's implementer produced a diff the reviewer approved outright on the same question. So on the one axis this case was built to test (the planted negative-value gap), review added cost (+30% tokens, +37% cost here) without catching anything, because the gap never actually occurred; on a different axis (an unused config field), the reviewer was inconsistent across attempts, sometimes blocking and sometimes approving the same kind of diff. This suggests `max-cost-flag`'s planted gap is not reliably hard enough to force a first-attempt miss — a better future case would need to use a harder-to-notice inference (e.g. referencing a check in a sibling file further from the one the agent is told to edit) to actually produce a comparison where review catches something review-off misses.
