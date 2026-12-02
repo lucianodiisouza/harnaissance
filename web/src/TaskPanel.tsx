@@ -787,12 +787,12 @@ function Details({
             <Picker
               label="Add dependency"
               bare
+              searchable
+              searchPlaceholder="Number or title…"
+              placeholder="+ Add dependency"
               value=""
-              onChange={(id) => id && act("PATCH", "", { dependsOn: [...t.dependsOn, id] })}
-              options={[
-                { value: "", label: "+ Add dependency" },
-                ...depCandidates.map((c) => ({ value: c.id, label: `${cardRef(c, prefix)} ${c.title}` })),
-              ]}
+              onChange={(id) => act("PATCH", "", { dependsOn: [...t.dependsOn, id] })}
+              options={depCandidates.map((c) => ({ value: c.id, label: `${cardRef(c, prefix)} ${c.title}` }))}
             />
           )}
         </section>
