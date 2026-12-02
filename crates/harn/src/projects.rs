@@ -130,6 +130,11 @@ impl Registry {
     }
 
     pub fn save_settings(&self, s: &Settings) -> Result<()> {
+        // 16 is a sane upper bound on how many agents run at once, not a
+        // concurrency limit `git::create_worktree` needs: concurrent worktree
+        // creation against one repo is serialized there (see
+        // `git::WORKTREE_LOCK`), verified with 16 concurrent calls in
+        // `git::tests::concurrent_create_worktree_with_the_same_slug_all_succeed`.
         if s.max_parallel == 0 || s.max_parallel > 16 {
             bail!("maxParallel must be between 1 and 16");
         }
