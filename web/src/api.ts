@@ -55,6 +55,19 @@ export type EvalCase = {
 
 export type EvalRun = { id: string; startedAt: number; cases: EvalCase[] };
 
+export type InboxCheck = { name: string; status: "pass" | "fail" | "error" | "pending" };
+
+export type InboxRow = {
+  taskId: string;
+  project: string;
+  projectName: string;
+  title: string;
+  url: string;
+  checks: InboxCheck[];
+  checksOk: boolean;
+  mergeable: boolean | null;
+};
+
 export const totalTokens = (u: Usage) =>
   u.input_tokens + u.output_tokens + u.cache_creation_input_tokens + u.cache_read_input_tokens;
 

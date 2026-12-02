@@ -3,6 +3,7 @@ import { usePoll, type Project, type ServerStatus } from "./api";
 import { Board } from "./Board";
 import { Run } from "./Run";
 import { Evals } from "./Evals";
+import { Inbox } from "./Inbox";
 import { Chat } from "./Chat";
 import { ConfigPage } from "./Config";
 import { AddProject, SettingsDialog } from "./Dialogs";
@@ -23,6 +24,7 @@ export const go = (h: string) => (window.location.hash = h);
 /** `#/p/<project>/<view>/<arg>`; `#/` is the All board. */
 function parse(hash: string) {
   const parts = hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
+  if (parts[0] === "inbox") return { project: "all", view: "inbox", arg: undefined };
   if (parts[0] !== "p" || !parts[1]) return { project: "all", view: "board", arg: undefined };
   return { project: parts[1], view: parts[2] || "board", arg: parts.slice(3).join("/") || undefined };
 }
@@ -48,9 +50,12 @@ export function App() {
           harn<span>aissance</span>
         </a>
         <div className="side-label">Boards</div>
-        <a className={`side-item ${route.project === "all" ? "on" : ""}`} href="#/">
+        <a className={`side-item ${route.view === "board" && route.project === "all" ? "on" : ""}`} href="#/">
           <span>All projects</span>
           <Badge n={list.reduce((s, p) => s + p.counts.running, 0)} live />
+        </a>
+        <a className={`side-item ${route.view === "inbox" ? "on" : ""}`} href="#/inbox">
+          <span>Inbox</span>
         </a>
         {list.map((p) => (
           <Hint key={p.id} text={p.path}>
@@ -77,6 +82,13 @@ export function App() {
           <Offline error={projects.error} />
         ) : route.view === "runs" && route.arg ? (
           <Run project={route.project} log={route.arg} />
+        ) : route.view === "inbox" ? (
+          <>
+            <header className="page-head">
+              <h1>Inbox</h1>
+            </header>
+            <Inbox />
+          </>
         ) : (
           <>
             <header className="page-head">
