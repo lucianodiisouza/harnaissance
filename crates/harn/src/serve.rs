@@ -675,7 +675,14 @@ impl App {
                 Ok(cfg)
             })
             .and_then(|cfg| {
-                run::run_observed(&p.path, &prompt, &cfg, None, existing.as_ref(), &mut |s| {
+                run::run_observed(
+                    &p.path,
+                    &prompt,
+                    &cfg,
+                    None,
+                    existing.as_ref(),
+                    Some(&self.reg),
+                    &mut |s| {
                     let log = s.log.file_name().map(|n| n.to_string_lossy().into_owned());
                     let _ = self.update(p, &task.id, |t| {
                         t.branch = Some(s.branch.clone());
@@ -3182,6 +3189,7 @@ mod tests {
             id: "p".into(),
             name: "p".into(),
             path,
+            group_id: None,
         };
         std::fs::write(
             home.path().join("projects.json"),

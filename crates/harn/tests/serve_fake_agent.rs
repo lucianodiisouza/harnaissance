@@ -1081,3 +1081,146 @@ fn a_task_carries_its_source_set_only_at_creation() {
         "a PATCH body's source is ignored"
     );
 }
+
+/// A repo registered as project `demo`, with a fake agent that logs its
+/// argv (including `--append-system-prompt`) to a log path baked into the
+/// script itself, so parallel tests don't race over a shared env var.
+fn group_test_repo(d: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let repo = d.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let log = d.join("agent.log");
+    let agent = d.join("fake-agent");
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{}'\n\
+             echo fixed > done.txt\necho '{RESULT}'\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = [\"grep -q fixed done.txt\"]\nfixes = []\n[agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    (repo, log)
+}
+
+/// Runs a single card to completion (out of the `running` column) and
+/// returns its run log name.
+fn run_one_card(app: &std::sync::Arc<App>, title: &str) -> String {
+    let t = call(
+        app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "demo", "title": title }),
+    );
+    let id = t["id"].as_str().unwrap().to_string();
+    let url = format!("/api/tasks/{id}");
+    call(app, Method::Patch, &url, json!({ "column": "ready" }));
+    app.tick().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let task = loop {
+        let t = call(app, Method::Get, &url, json!(null));
+        if t["column"] != "running" {
+            break t;
+        }
+        assert!(Instant::now() < deadline, "task never finished");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(task["column"], "review", "{task}");
+    task["runs"][0].as_str().unwrap().to_string()
+}
+
+#[test]
+fn a_group_s_shared_context_file_reaches_the_agent_and_the_run_log() {
+    let d = tempfile::tempdir().unwrap();
+    let group_root = d.path().join("group");
+    std::fs::create_dir(&group_root).unwrap();
+    std::fs::write(group_root.join("HANDOFF.md"), "shared handoff notes").unwrap();
+
+    let (repo, log) = group_test_repo(d.path());
+    let app = App::new(d.path().join("home"));
+    let p = call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    assert_eq!(p["id"], "demo");
+
+    let group = app
+        .reg
+        .add_group("Team", &group_root, vec!["HANDOFF.md".into()])
+        .unwrap();
+    app.reg.set_group("demo", Some(&group.id)).unwrap();
+
+    let log_name = run_one_card(&app, "make done.txt say fixed");
+
+    let argv = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        argv.contains("shared handoff notes"),
+        "the shared file's content should reach the agent: {argv}"
+    );
+
+    let p = call(&app, Method::Get, "/api/projects", json!(null));
+    let path = p[0]["path"].as_str().unwrap();
+    let detail = harn::runs::detail(Path::new(path), &log_name)
+        .unwrap()
+        .unwrap();
+    let start = detail["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["event"] == "run_start")
+        .unwrap();
+    assert_eq!(start["shared_context_files"], json!(["HANDOFF.md"]));
+}
+
+#[test]
+fn a_project_outside_any_group_sees_no_shared_context() {
+    let d = tempfile::tempdir().unwrap();
+    let (repo, log) = group_test_repo(d.path());
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    // A group exists, but this project was never assigned to it.
+    let group_root = d.path().join("group");
+    std::fs::create_dir(&group_root).unwrap();
+    std::fs::write(group_root.join("HANDOFF.md"), "shared handoff notes").unwrap();
+    app.reg
+        .add_group("Team", &group_root, vec!["HANDOFF.md".into()])
+        .unwrap();
+
+    let log_name = run_one_card(&app, "make done.txt say fixed");
+
+    let argv = std::fs::read_to_string(&log).unwrap();
+    assert!(!argv.contains("shared handoff notes"), "{argv}");
+
+    let p = call(&app, Method::Get, "/api/projects", json!(null));
+    let path = p[0]["path"].as_str().unwrap();
+    let detail = harn::runs::detail(Path::new(path), &log_name)
+        .unwrap()
+        .unwrap();
+    let start = detail["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["event"] == "run_start")
+        .unwrap();
+    assert_eq!(start["shared_context_files"], json!([]));
+}

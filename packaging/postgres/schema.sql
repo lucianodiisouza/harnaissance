@@ -12,9 +12,24 @@
 -- not required, before pointing harn at a fresh database.
 
 CREATE TABLE IF NOT EXISTS projects (
-    id   TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    path TEXT NOT NULL
+    id       TEXT PRIMARY KEY,
+    name     TEXT NOT NULL,
+    path     TEXT NOT NULL,
+    group_id TEXT
+);
+
+-- Added after the `projects` table above first shipped; existing
+-- deployments need the column added explicitly.
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS group_id TEXT;
+
+-- A set of projects sharing read-only context files under `root` (see
+-- `projects::Group`).
+CREATE TABLE IF NOT EXISTS groups (
+    id            TEXT PRIMARY KEY,
+    name          TEXT NOT NULL,
+    root          TEXT NOT NULL,
+    -- JSON array of paths relative to `root`.
+    context_files TEXT NOT NULL DEFAULT '[]'
 );
 
 -- A single row (id = 1): server-wide settings, same shape as settings.json.

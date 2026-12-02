@@ -27,17 +27,28 @@ pub const MAX_MAP_BYTES: usize = 32 * 1024;
 pub struct Context {
     /// Repo-relative paths included, in order.
     pub files: Vec<PathBuf>,
+    /// Labels of the already-read shared blocks appended by `shared` (e.g.
+    /// a group's `context_files`), distinct from `files` since they are not
+    /// paths inside `dir`.
+    pub shared: Vec<String>,
     pub text: String,
 }
 
 /// Builds the pack from files under `dir` (the task's worktree).
 pub fn build(dir: &Path, task: &str) -> Context {
-    build_with(dir, task, &[])
+    build_with(dir, task, &[], &[])
 }
 
-/// Like [`build`], adding `extra` repo-relative files (a role's skills) right
-/// after the repository map.
-pub fn build_with(dir: &Path, task: &str, extra: &[String]) -> Context {
+/// Like [`build`], adding `extra` repo-relative files (a role's skills)
+/// right after the repository map, and `shared` already-read
+/// `(label, content)` blocks (e.g. a group's shared docs, which live
+/// outside `dir`) at the end of the pack.
+pub fn build_with(
+    dir: &Path,
+    task: &str,
+    extra: &[String],
+    shared: &[(String, String)],
+) -> Context {
     let mut paths: Vec<PathBuf> = RULES_FILES
         .iter()
         .map(PathBuf::from)
@@ -79,15 +90,7 @@ pub fn build_with(dir: &Path, task: &str, extra: &[String]) -> Context {
                 .find(|f| f.path == rel)
                 .and_then(|entry| symbol_slices(&content, &entry.symbols, task))
         });
-        let mut body = sliced.flatten().unwrap_or(content);
-        if body.len() > max_bytes {
-            let mut cut = max_bytes;
-            while cut > 0 && !body.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            body.truncate(cut);
-            body.push_str("\n[... truncated by harn ...]\n");
-        }
+        let body = truncate(sliced.flatten().unwrap_or(content), max_bytes);
         ctx.text.push_str(&format!(
             "<file path=\"{}\">\n{}\n</file>\n",
             rel.display(),
@@ -95,7 +98,29 @@ pub fn build_with(dir: &Path, task: &str, extra: &[String]) -> Context {
         ));
         ctx.files.push(rel);
     }
+    for (label, content) in shared {
+        let body = truncate(content.clone(), MAX_FILE_BYTES);
+        ctx.text.push_str(&format!(
+            "<file path=\"{}\">\n{}\n</file>\n",
+            label,
+            body.trim_end()
+        ));
+        ctx.shared.push(label.clone());
+    }
     ctx
+}
+
+/// Truncates `body` to `max_bytes`, at a char boundary, with a marker.
+fn truncate(mut body: String, max_bytes: usize) -> String {
+    if body.len() > max_bytes {
+        let mut cut = max_bytes;
+        while cut > 0 && !body.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        body.truncate(cut);
+        body.push_str("\n[... truncated by harn ...]\n");
+    }
+    body
 }
 
 /// Lines in `content` covering the symbols in `symbols` (unsorted; any order)
@@ -239,6 +264,39 @@ mod tests {
         std::fs::write(d.path().join("big.txt"), "a".repeat(MAX_FILE_BYTES + 10)).unwrap();
         let ctx = build(d.path(), "big.txt");
         assert!(ctx.text.contains("truncated by harn"));
+    }
+
+    #[test]
+    fn shared_blocks_are_appended_labeled_and_truncated() {
+        let d = fixture();
+        let shared = vec![
+            (
+                "group/HANDOFF.md".to_string(),
+                "shared handoff notes".to_string(),
+            ),
+            ("group/big.md".to_string(), "b".repeat(MAX_FILE_BYTES + 10)),
+        ];
+        let ctx = build_with(d.path(), "task", &[], &shared);
+        assert_eq!(
+            ctx.shared,
+            vec!["group/HANDOFF.md".to_string(), "group/big.md".to_string()]
+        );
+        assert!(ctx
+            .text
+            .contains("<file path=\"group/HANDOFF.md\">\nshared handoff notes\n</file>"));
+        assert!(ctx.text.contains("truncated by harn"));
+        // Shared blocks are not worktree-relative files.
+        assert!(!ctx.files.iter().any(|f| f.starts_with("group")));
+    }
+
+    #[test]
+    fn a_missing_shared_file_is_simply_absent_from_the_pack() {
+        // `build_with` only assembles blocks already read by the caller, so
+        // a shared file that no longer exists is skipped before this point
+        // (see `run::shared_context`) and never appears here.
+        let d = fixture();
+        let ctx = build_with(d.path(), "task", &[], &[]);
+        assert!(ctx.shared.is_empty());
     }
 
     fn write_index(dir: &std::path::Path, index: &crate::index::Index) {
