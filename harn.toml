@@ -8,7 +8,7 @@ checks = [
 fixes = ["cargo fmt"]
 max_attempts = 3
 # Stop a card once its runs (attempts and reviews) cost this much.
-max_cost_usd = 3
+max_cost_usd = 6
 
 [agent]
 command = "claude"
