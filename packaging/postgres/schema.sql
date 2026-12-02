@@ -30,6 +30,11 @@ CREATE TABLE IF NOT EXISTS settings (
     proxy_settings   TEXT NOT NULL DEFAULT '{}'
 );
 
+-- `CREATE TABLE IF NOT EXISTS` above is a no-op on a `settings` table that
+-- already exists (every VPS-mode deployment from before this column was
+-- added), so the column needs its own migration too.
+ALTER TABLE settings ADD COLUMN IF NOT EXISTS proxy_settings TEXT NOT NULL DEFAULT '{}';
+
 CREATE TABLE IF NOT EXISTS spend (
     id      BIGSERIAL PRIMARY KEY,
     ts      BIGINT NOT NULL,
