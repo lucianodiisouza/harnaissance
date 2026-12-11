@@ -228,6 +228,7 @@ pub enum AgentKind {
     #[default]
     Claude,
     Codex,
+    Agy,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -312,8 +313,12 @@ impl Default for AgentConfig {
 impl Config {
     pub fn parse(text: &str) -> Result<Self> {
         let mut config: Self = toml::from_str(text).context("invalid harn.toml")?;
-        if config.agent.kind == AgentKind::Codex && config.agent.command == "claude" {
-            config.agent.command = "codex".into();
+        if config.agent.command == "claude" {
+            match config.agent.kind {
+                AgentKind::Claude => {}
+                AgentKind::Codex => config.agent.command = "codex".into(),
+                AgentKind::Agy => config.agent.command = "agy".into(),
+            }
         }
         anyhow::ensure!(config.max_attempts >= 1, "max_attempts must be at least 1");
         anyhow::ensure!(
@@ -794,6 +799,15 @@ mod tests {
     fn agent_kind_parses_from_toml() {
         let c = Config::parse("[agent]\nkind = \"codex\"\n").unwrap();
         assert_eq!(c.agent.kind, AgentKind::Codex);
+        assert_eq!(c.agent.command, "codex");
+
+        let c = Config::parse("[agent]\nkind = \"agy\"\n").unwrap();
+        assert_eq!(c.agent.kind, AgentKind::Agy);
+        assert_eq!(c.agent.command, "agy");
+
+        let c = Config::parse("[agent]\nkind = \"agy\"\ncommand = \"/opt/agy\"\n").unwrap();
+        assert_eq!(c.agent.kind, AgentKind::Agy);
+        assert_eq!(c.agent.command, "/opt/agy");
     }
 
     #[test]

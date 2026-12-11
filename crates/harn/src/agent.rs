@@ -227,6 +227,7 @@ pub fn adapter_for(kind: AgentKind) -> Box<dyn Adapter> {
     match kind {
         AgentKind::Claude => Box::new(ClaudeAdapter),
         AgentKind::Codex => Box::new(CodexAdapter),
+        AgentKind::Agy => Box::new(AgyAdapter),
     }
 }
 
@@ -316,6 +317,136 @@ impl Adapter for CodexAdapter {
             total_cost_usd: 0.0,
             ..Default::default()
         })
+    }
+}
+
+/// The Antigravity CLI (`agy -p ... --output-format stream-json`), in
+/// non-interactive print mode. `agy` prints NDJSON events (`init`,
+/// `step_update`, `result`) with conversation ID, turn count and token usage,
+/// but does not report USD cost (`total_cost_usd` is always 0.0).
+pub struct AgyAdapter;
+
+impl Adapter for AgyAdapter {
+    fn args(&self, cfg: &AgentConfig, req: &Request) -> Vec<String> {
+        let mut a: Vec<String> = vec!["--output-format".into(), "stream-json".into()];
+        // `agy` has no `--allowedTools` flag; `permission_mode` maps to its
+        // `--mode` values or `--dangerously-skip-permissions`.
+        match cfg.permission_mode.as_str() {
+            "bypassPermissions" => a.push("--dangerously-skip-permissions".into()),
+            "acceptEdits" | "accept-edits" => a.extend(["--mode".into(), "accept-edits".into()]),
+            "auto" => a.extend(["--mode".into(), "auto".into()]),
+            _ => a.extend(["--mode".into(), "plan".into()]),
+        }
+        if let Some(m) = &cfg.model {
+            a.extend(["--model".into(), m.clone()]);
+        }
+        if let Some(id) = req.resume {
+            a.extend(["--resume".into(), id.into()]);
+        }
+        if cfg.sandbox {
+            a.push("--sandbox".into());
+        }
+        a.extend(cfg.extra_args.iter().cloned());
+        // `agy` has no `--append-system-prompt` flag, so system instructions
+        // are folded into the prompt itself.
+        let prompt = if req.system.is_empty() {
+            req.prompt.to_string()
+        } else {
+            format!("{}\n\n{}", req.system, req.prompt)
+        };
+        a.extend(["-p".into(), prompt]);
+        a
+    }
+
+    fn push(&self, collector: &mut Collector, event: &Value) {
+        match event["event"].as_str() {
+            Some("init") => {
+                collector.permission_mode =
+                    event["init"]["permission_mode"].as_str().map(String::from);
+            }
+            Some("step_update") => {
+                let su = &event["step_update"];
+                if su["step_type"] == "agent_response" && !su["usage"].is_null() {
+                    let id = su["step_index"]
+                        .as_u64()
+                        .map(|i| i.to_string())
+                        .unwrap_or_default();
+                    let turn = collector.turn_for_message(&id);
+                    collector.set_turn_usage(turn, agy_usage(&su["usage"]));
+                }
+            }
+            Some("result") => {
+                if let Some(r) = parse_agy_result_value(&event["result"]) {
+                    collector.set_result(r);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn feed(&self, _event: &Value) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn parse(&self, stdout: &str, exit_ok: bool) -> Result<AgentResult> {
+        let mut res = stdout
+            .lines()
+            .rev()
+            .find_map(parse_agy_line)
+            .context("agent did not print a JSON result")?;
+        if !exit_ok {
+            res.is_error = true;
+        }
+        Ok(res)
+    }
+}
+
+fn agy_usage(v: &Value) -> Usage {
+    Usage {
+        input_tokens: v["input_tokens"].as_u64().unwrap_or(0),
+        output_tokens: v["output_tokens"].as_u64().unwrap_or(0),
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: v["cache_read_tokens"].as_u64().unwrap_or(0),
+    }
+}
+
+fn parse_agy_result_value(v: &Value) -> Option<AgentResult> {
+    if !v.is_object() {
+        return None;
+    }
+    let status = v["status"].as_str()?;
+    let error = v["error"].as_str().unwrap_or("").trim();
+    let response = v["response"].as_str().unwrap_or("").trim();
+    let is_error = status != "SUCCESS" || !error.is_empty();
+    let result = if is_error && !error.is_empty() {
+        error.to_string()
+    } else if !response.is_empty() {
+        response.to_string()
+    } else {
+        error.to_string()
+    };
+    let session_id = v["conversation_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    Some(AgentResult {
+        kind: "result".into(),
+        session_id,
+        is_error,
+        result,
+        num_turns: v["num_turns"].as_u64().unwrap_or(0) as u32,
+        total_cost_usd: 0.0,
+        usage: agy_usage(&v["usage"]),
+        ..Default::default()
+    })
+}
+
+fn parse_agy_line(line: &str) -> Option<AgentResult> {
+    let v: Value = serde_json::from_str(line.trim()).ok()?;
+    if v["event"] == "result" {
+        parse_agy_result_value(&v["result"])
+    } else {
+        parse_agy_result_value(&v)
     }
 }
 
@@ -899,6 +1030,7 @@ fn run_events(
     });
     let mut last = Instant::now();
     let mut killed = None;
+    let streams_json = matches!(cfg.kind, AgentKind::Claude | AgentKind::Agy);
     // Codex prints plain text, not `stream-json` events: there is nothing to
     // feed the collector or `on_event`, so its lines are just kept for the
     // final result.
@@ -907,7 +1039,7 @@ fn run_events(
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(line) => {
                 last = Instant::now();
-                if cfg.kind != AgentKind::Claude {
+                if !streams_json {
                     raw_output.push_str(&line);
                     raw_output.push('\n');
                     continue;
@@ -944,7 +1076,7 @@ fn run_events(
         collector.finish(&mut res);
         return Ok(res);
     }
-    if cfg.kind != AgentKind::Claude {
+    if !streams_json {
         let mut res = adapter.parse(&raw_output, status.success())?;
         res.duration_ms = start.elapsed().as_millis();
         return Ok(res);
@@ -1284,6 +1416,222 @@ mod tests {
         .unwrap();
         assert!(!res.is_error);
         assert_eq!(res.result, "All done.");
+        assert_eq!(res.total_cost_usd, 0.0);
+    }
+
+    #[test]
+    fn agy_adapter_builds_args() {
+        let cfg = AgentConfig {
+            kind: AgentKind::Agy,
+            model: Some("gemini-4-neon".into()),
+            permission_mode: "acceptEdits".into(),
+            sandbox: true,
+            extra_args: vec!["--effort".into(), "medium".into()],
+            ..AgentConfig::default()
+        };
+        let a = AgyAdapter.args(
+            &cfg,
+            &Request {
+                prompt: "do it",
+                system: "ctx",
+                resume: Some("conv-1"),
+            },
+        );
+        assert_eq!(
+            a,
+            [
+                "--output-format",
+                "stream-json",
+                "--mode",
+                "accept-edits",
+                "--model",
+                "gemini-4-neon",
+                "--resume",
+                "conv-1",
+                "--sandbox",
+                "--effort",
+                "medium",
+                "-p",
+                "ctx\n\ndo it",
+            ]
+        );
+
+        let bypass = AgentConfig {
+            kind: AgentKind::Agy,
+            permission_mode: "bypassPermissions".into(),
+            ..AgentConfig::default()
+        };
+        let a = AgyAdapter.args(
+            &bypass,
+            &Request {
+                prompt: "x",
+                system: "",
+                resume: None,
+            },
+        );
+        assert_eq!(
+            a,
+            [
+                "--output-format",
+                "stream-json",
+                "--dangerously-skip-permissions",
+                "-p",
+                "x",
+            ]
+        );
+
+        let readonly = AgentConfig {
+            kind: AgentKind::Agy,
+            permission_mode: "default".into(),
+            ..AgentConfig::default()
+        };
+        let a = AgyAdapter.args(
+            &readonly,
+            &Request {
+                prompt: "review",
+                system: "",
+                resume: None,
+            },
+        );
+        assert_eq!(
+            a,
+            [
+                "--output-format",
+                "stream-json",
+                "--mode",
+                "plan",
+                "-p",
+                "review",
+            ]
+        );
+    }
+
+    #[test]
+    fn agy_adapter_parses_output() {
+        let ok_stream = concat!(
+            r#"{"event":"init","conversation_id":"c1","init":{"permission_mode":"auto"}}"#,
+            "\n",
+            r#"{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"Done.\n","num_turns":2,"usage":{"input_tokens":100,"output_tokens":20,"cache_read_tokens":5}}}"#,
+            "\n"
+        );
+        let res = AgyAdapter.parse(ok_stream, true).unwrap();
+        assert!(!res.is_error);
+        assert_eq!(res.session_id.as_deref(), Some("c1"));
+        assert_eq!(res.result, "Done.");
+        assert_eq!(res.num_turns, 2);
+        assert_eq!(res.total_cost_usd, 0.0);
+        assert_eq!(res.usage.input_tokens, 100);
+        assert_eq!(res.usage.output_tokens, 20);
+        assert_eq!(res.usage.cache_read_input_tokens, 5);
+
+        let err_stream = r#"{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"bad model","num_turns":0,"usage":{}}}"#;
+        let res = AgyAdapter.parse(err_stream, false).unwrap();
+        assert!(res.is_error);
+        assert_eq!(res.session_id, None);
+        assert_eq!(res.result, "bad model");
+    }
+
+    #[test]
+    fn agy_adapter_collects_init_turns_and_result() {
+        use serde_json::json;
+
+        let events = [
+            json!({"event": "init", "conversation_id": "c1", "init": {"permission_mode": "auto"}}),
+            json!({"event": "step_update", "step_update": {
+                "step_index": 1, "state": "DONE", "step_type": "agent_response",
+                "usage": {"input_tokens": 50, "output_tokens": 10, "cache_read_tokens": 2}
+            }}),
+            json!({"event": "result", "result": {
+                "conversation_id": "c1", "status": "SUCCESS", "response": "OK\n",
+                "num_turns": 1,
+                "usage": {"input_tokens": 50, "output_tokens": 10, "cache_read_tokens": 2}
+            }}),
+        ];
+        let mut c = Collector::default();
+        for e in &events {
+            c.push(&AgyAdapter, e);
+        }
+        assert_eq!(c.permission_mode.as_deref(), Some("auto"));
+        assert_eq!(c.turns.len(), 1);
+        assert_eq!(c.turns[0].usage.input_tokens, 50);
+        assert_eq!(c.turns[0].usage.output_tokens, 10);
+        assert_eq!(c.turns[0].usage.cache_read_input_tokens, 2);
+        let res = c.result.unwrap();
+        assert_eq!(res.session_id.as_deref(), Some("c1"));
+        assert_eq!(res.result, "OK");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn runs_a_fake_agy_script() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let script = d.path().join("agy");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho '{\"event\":\"init\",\"conversation_id\":\"c1\",\"init\":{\"permission_mode\":\"auto\"}}'\necho '{\"event\":\"result\",\"result\":{\"conversation_id\":\"c1\",\"status\":\"SUCCESS\",\"response\":\"All done.\",\"num_turns\":1,\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_read_tokens\":0}}}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = AgentConfig {
+            command: script.display().to_string(),
+            kind: AgentKind::Agy,
+            ..AgentConfig::default()
+        };
+        let req = Request {
+            prompt: "x",
+            system: "",
+            resume: None,
+        };
+        let res = run_limited(
+            d.path(),
+            &cfg,
+            &req,
+            &mut |_| {},
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert!(!res.is_error);
+        assert_eq!(res.session_id.as_deref(), Some("c1"));
+        assert_eq!(res.result, "All done.");
+        assert_eq!(res.permission_mode.as_deref(), Some("auto"));
+        assert_eq!(res.total_cost_usd, 0.0);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn runs_a_fake_agy_script() {
+        let d = tempfile::tempdir().unwrap();
+        let script = d.path().join("agy.cmd");
+        std::fs::write(
+            &script,
+            "@echo off\r\necho {\"event\":\"init\",\"conversation_id\":\"c1\",\"init\":{\"permission_mode\":\"auto\"}}\r\necho {\"event\":\"result\",\"result\":{\"conversation_id\":\"c1\",\"status\":\"SUCCESS\",\"response\":\"All done.\",\"num_turns\":1,\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_read_tokens\":0}}}\r\n",
+        )
+        .unwrap();
+        let cfg = AgentConfig {
+            command: script.display().to_string(),
+            kind: AgentKind::Agy,
+            ..AgentConfig::default()
+        };
+        let req = Request {
+            prompt: "x",
+            system: "",
+            resume: None,
+        };
+        let res = run_limited(
+            d.path(),
+            &cfg,
+            &req,
+            &mut |_| {},
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert!(!res.is_error);
+        assert_eq!(res.session_id.as_deref(), Some("c1"));
+        assert_eq!(res.result, "All done.");
+        assert_eq!(res.permission_mode.as_deref(), Some("auto"));
         assert_eq!(res.total_cost_usd, 0.0);
     }
 
