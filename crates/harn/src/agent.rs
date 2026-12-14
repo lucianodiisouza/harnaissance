@@ -199,7 +199,8 @@ impl Collector {
     }
 
     pub fn set_rate_limit(&mut self, rate_limit: RateLimit) {
-        *RATE_LIMIT.lock().unwrap() = Some(rate_limit.clone());
+        let key = rate_limit.kind.clone().unwrap_or_else(|| "unknown".into());
+        RATE_LIMITS.lock().unwrap().insert(key, rate_limit.clone());
         self.rate_limit = Some(rate_limit);
     }
 }
@@ -566,7 +567,10 @@ pub struct RateLimit {
     pub at: u64,
 }
 
-static RATE_LIMIT: std::sync::Mutex<Option<RateLimit>> = std::sync::Mutex::new(None);
+/// The latest observation per window kind ("five_hour", "seven_day", ...), so
+/// an event for one window never overwrites what was last seen for another.
+static RATE_LIMITS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, RateLimit>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 impl RateLimit {
     pub fn parse(info: &Value, now: u64) -> Option<Self> {
@@ -597,12 +601,23 @@ impl RateLimit {
 }
 
 /// The last `rate_limit_event` any agent call printed, while it still matters.
+/// Windows are tracked separately (see [`RATE_LIMITS`]); this picks the most
+/// recently observed one still worth showing, for callers that only want one.
 pub fn rate_limit(now: u64) -> Option<RateLimit> {
-    RATE_LIMIT
+    RATE_LIMITS
         .lock()
         .unwrap()
-        .clone()
+        .values()
         .filter(|r| r.worth_showing(now))
+        .max_by_key(|r| r.at)
+        .cloned()
+}
+
+/// Every window's last observation, regardless of whether it is still worth
+/// showing: callers that decide per-window (like finish mode) need the raw
+/// data, including a reset that has already passed.
+pub fn rate_limits() -> Vec<RateLimit> {
+    RATE_LIMITS.lock().unwrap().values().cloned().collect()
 }
 
 /// An agent call stopped by the plan's limit, as an error a caller can tell
@@ -1084,6 +1099,33 @@ mod tests {
         let mut c = Collector::default();
         c.push(&ClaudeAdapter, &ev);
         assert_eq!(rate_limit(1).unwrap().status, "allowed_warning");
+    }
+
+    #[test]
+    fn tracks_the_latest_observation_per_window_kind() {
+        // Kinds unique to this test: `RATE_LIMITS` is process-global, and
+        // other tests (e.g. `reads_the_rate_limit_event`) also write
+        // "five_hour"/"seven_day" and run concurrently.
+        let window_a = serde_json::json!({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "rejected", "resetsAt": 1767225600, "rateLimitType": "test_window_a", "utilization": 1.0
+        }});
+        let window_b = serde_json::json!({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "allowed_warning", "resetsAt": 1767400000, "rateLimitType": "test_window_b", "utilization": 0.85
+        }});
+        let mut c = Collector::default();
+        c.push(&ClaudeAdapter, &window_a);
+        c.push(&ClaudeAdapter, &window_b);
+        let kinds: std::collections::HashSet<Option<String>> =
+            rate_limits().into_iter().map(|r| r.kind).collect();
+        assert!(kinds.contains(&Some("test_window_a".to_string())));
+        assert!(kinds.contains(&Some("test_window_b".to_string())));
+        // A later test_window_b event does not clobber the earlier
+        // test_window_a one.
+        let still_there = rate_limits()
+            .into_iter()
+            .find(|r| r.kind.as_deref() == Some("test_window_a"))
+            .unwrap();
+        assert_eq!(still_there.status, "rejected");
     }
 
     #[test]

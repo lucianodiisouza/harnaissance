@@ -58,6 +58,9 @@ pub struct App {
     /// Set when an agent hit the provider's usage limit: no card starts
     /// until then.
     pause: Mutex<Pause>,
+    /// Forces finish mode on or off regardless of the usage-limit windows;
+    /// `None` leaves the decision automatic.
+    finish_override: Mutex<Option<bool>>,
     /// The web app's folder, when this server serves one.
     web: std::sync::OnceLock<PathBuf>,
     /// Updating and restarting this server.
@@ -168,7 +171,9 @@ struct Pause {
     strikes: u32,
 }
 
-/// Why the worker is holding new cards back, if it is.
+/// Why the worker is holding new cards back, if it is. `kind` is one of
+/// `"restarting"`, `"paused"`, `"usage_limit"`, `"budget"`, or (reported
+/// separately, not a full stop) `"finish_mode"`.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Hold {
@@ -238,6 +243,7 @@ impl App {
             live: Mutex::new(HashMap::new()),
             drafts: Mutex::new(HashMap::new()),
             pause: Mutex::new(Pause::default()),
+            finish_override: Mutex::new(None),
             web: std::sync::OnceLock::new(),
             update: Mutex::new(update::State {
                 step: "idle".into(),
@@ -340,6 +346,43 @@ impl App {
         Ok(())
     }
 
+    /// A person's forced on/off for finish mode, overriding the automatic
+    /// decision from the usage-limit windows. `None` is automatic.
+    pub fn finish_override(&self) -> Option<bool> {
+        *self.finish_override.lock().unwrap()
+    }
+
+    pub fn set_finish_override(&self, v: Option<bool>) {
+        *self.finish_override.lock().unwrap() = v;
+    }
+
+    /// Whether finish mode is active for `limits`: the override if a person
+    /// set one, otherwise the automatic decision from the usage-limit
+    /// windows the CLI last reported.
+    fn finish_active(&self, limits: &config::Limits, now: u64) -> bool {
+        self.finish_override()
+            .unwrap_or_else(|| crate::finish::active(&agent::rate_limits(), limits, now))
+    }
+
+    /// Finish mode's status for the UI: active when any project's own
+    /// `[limits]` says so (or the override forces it), `None` otherwise.
+    pub fn finish_status(&self) -> Result<Option<Hold>> {
+        let now = crate::runlog::now_ms() as u64;
+        for p in self.reg.list()? {
+            let limits = Config::load(&p.path).map(|c| c.limits).unwrap_or_default();
+            if self.finish_active(&limits, now) {
+                return Ok(Some(Hold {
+                    kind: "finish_mode",
+                    reason: "Near the Claude usage limit: cards already underway keep going, \
+                             fresh cards wait."
+                        .into(),
+                    until: None,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     /// Starts Ready tasks while there are free slots. Returns how many started.
     /// What keeps the worker from starting cards right now, if anything.
     pub fn hold(&self) -> Result<Option<Hold>> {
@@ -414,16 +457,19 @@ impl App {
         let mut to_plan = None;
         {
             let _g = self.lock.lock().unwrap();
+            let now = crate::runlog::now_ms() as u64;
             let mut ready = Vec::new();
             let mut backlog = Vec::new();
             let mut planning = false;
             let mut done = HashSet::new();
             let mut running_touches = Vec::new();
+            let mut finishing: HashMap<String, bool> = HashMap::new();
             for p in self.reg.list()? {
-                let auto_plan = !review_only
-                    && Config::load(&p.path)
-                        .map(|c| c.autopilot.plan)
-                        .unwrap_or(false);
+                let cfg = Config::load(&p.path).ok();
+                let auto_plan = !review_only && cfg.as_ref().is_some_and(|c| c.autopilot.plan);
+                let limits = cfg.map(|c| c.limits).unwrap_or_default();
+                let finish = self.finish_active(&limits, now);
+                finishing.insert(p.id.clone(), finish);
                 let tasks = Board::open(&p.path).list()?;
                 let epics: HashSet<&str> = tasks
                     .iter()
@@ -442,12 +488,13 @@ impl App {
                         if !review_only || is_rework(&t) {
                             ready.push((p.clone(), t));
                         }
-                    } else if auto_plan && unplanned(&t, &epics) {
+                    } else if auto_plan && !finish && unplanned(&t, &epics) {
                         backlog.push((p.clone(), t));
                     }
                 }
             }
-            for (p, mut t) in pick_ready(ready, &done, free, &mut running_touches) {
+            let active_for = |p: &Project| *finishing.get(&p.id).unwrap_or(&false);
+            for (p, mut t) in pick_ready(ready, &done, free, &mut running_touches, active_for) {
                 t.column = Column::Running;
                 t.error = None;
                 Board::open(&p.path).save(&mut t)?;
@@ -1603,6 +1650,8 @@ impl App {
                 let settings = self.reg.settings()?;
                 Ok(json!({
                     "hold": self.hold()?,
+                    // Near the usage limit: fresh cards wait, in-flight ones keep going.
+                    "finishMode": self.finish_status()?,
                     // What the Claude CLI last said about the plan's limit.
                     "limit": agent::rate_limit(now),
                     "spent24h": self.reg.spent_since_day_before(now)?,
@@ -3448,15 +3497,23 @@ fn resend(board: &Board, t: &mut Task, notes: String) {
 /// next call; it does not consume a free slot, and later non-overlapping
 /// Ready cards still get picked. `running_touches` accumulates every picked
 /// card's `touches` as it goes, so a second overlapping card is held too.
+///
+/// While `finish_active(p)` is true for a card's project, cards with no
+/// branch are dropped entirely (nothing fresh starts), and within a project
+/// cards with a branch and pending feedback (tier 1, finishing a change
+/// request) come before cards with a branch and none (tier 2); `queue_cmp`
+/// still orders cards within each tier.
 fn pick_ready<P: PartialEq>(
     ready: Vec<(P, Task)>,
     done: &HashSet<String>,
     free: usize,
     running_touches: &mut Vec<Vec<String>>,
+    finish_active: impl Fn(&P) -> bool,
 ) -> Vec<(P, Task)> {
     let eligible: Vec<(P, Task)> = ready
         .into_iter()
         .filter(|(_, t)| t.depends_on.iter().all(|d| done.contains(d)))
+        .filter(|(p, t)| !finish_active(p) || t.branch.is_some())
         .collect();
     let mut groups: Vec<Vec<(P, Task)>> = Vec::new();
     for item in eligible {
@@ -3466,7 +3523,15 @@ fn pick_ready<P: PartialEq>(
         }
     }
     for g in &mut groups {
-        g.sort_by(|a, b| board::queue_cmp(&a.1, &b.1));
+        if finish_active(&g[0].0) {
+            g.sort_by(|a, b| {
+                finish_tier(&a.1)
+                    .cmp(&finish_tier(&b.1))
+                    .then(board::queue_cmp(&a.1, &b.1))
+            });
+        } else {
+            g.sort_by(|a, b| board::queue_cmp(&a.1, &b.1));
+        }
     }
     let mut iters: Vec<_> = groups.into_iter().map(|g| g.into_iter()).collect();
     let mut picked = Vec::new();
@@ -3492,6 +3557,17 @@ fn pick_ready<P: PartialEq>(
         if !any {
             return picked;
         }
+    }
+}
+
+/// In finish mode, tier 1 (0) is a card with a branch and feedback to apply;
+/// tier 2 (1) is a card with a branch and none. Only called on cards that
+/// already passed `pick_ready`'s no-branch filter.
+fn finish_tier(t: &Task) -> u8 {
+    if t.feedback.is_some() {
+        0
+    } else {
+        1
     }
 }
 
@@ -3675,7 +3751,7 @@ mod tests {
         let free_task = Task::new("p", "free", "", Column::Ready, 3.0);
         let ready = vec![((), blocked.clone()), ((), free_task.clone())];
         let done = HashSet::new();
-        let picked = pick_ready(ready, &done, 2, &mut Vec::new());
+        let picked = pick_ready(ready, &done, 2, &mut Vec::new(), |_| false);
         assert_eq!(picked.len(), 1);
         assert_eq!(picked[0].1.id, free_task.id);
     }
@@ -3686,7 +3762,7 @@ mod tests {
         let b = Task::new("p", "b", "", Column::Ready, 2.0);
         let ready = vec![((), a.clone()), ((), b.clone())];
         let done = HashSet::new();
-        let picked = pick_ready(ready, &done, 2, &mut Vec::new());
+        let picked = pick_ready(ready, &done, 2, &mut Vec::new(), |_| false);
         assert_eq!(picked.len(), 2);
     }
 
@@ -3697,7 +3773,7 @@ mod tests {
         t.depends_on = vec![dep.id.clone()];
         let mut done = HashSet::new();
         done.insert(dep.id.clone());
-        let picked = pick_ready(vec![((), t.clone())], &done, 1, &mut Vec::new());
+        let picked = pick_ready(vec![((), t.clone())], &done, 1, &mut Vec::new(), |_| false);
         assert_eq!(picked.len(), 1);
     }
 
@@ -3710,7 +3786,7 @@ mod tests {
                 ready.push((proj, Task::new("p", proj, "", Column::Ready, i as f64)));
             }
         }
-        let picked = pick_ready(ready, &done, 2, &mut Vec::new());
+        let picked = pick_ready(ready, &done, 2, &mut Vec::new(), |_| false);
         assert_eq!(picked.len(), 2);
         assert_ne!(picked[0].0, picked[1].0);
     }
@@ -3720,7 +3796,13 @@ mod tests {
         let mut t = Task::new("p", "t", "", Column::Ready, 1.0);
         t.touches = vec!["src/x.rs".into()];
         let mut running = vec![vec!["src/x.rs".to_string()]];
-        let picked = pick_ready(vec![((), t.clone())], &HashSet::new(), 1, &mut running);
+        let picked = pick_ready(
+            vec![((), t.clone())],
+            &HashSet::new(),
+            1,
+            &mut running,
+            |_| false,
+        );
         assert!(picked.is_empty(), "the running task touches the same file");
     }
 
@@ -3729,7 +3811,13 @@ mod tests {
         let mut t = Task::new("p", "t", "", Column::Ready, 1.0);
         t.touches = vec!["web/src/Board.tsx".into()];
         let mut running = vec![vec!["web/src".to_string()]];
-        let picked = pick_ready(vec![((), t.clone())], &HashSet::new(), 1, &mut running);
+        let picked = pick_ready(
+            vec![((), t.clone())],
+            &HashSet::new(),
+            1,
+            &mut running,
+            |_| false,
+        );
         assert!(picked.is_empty(), "web/src contains web/src/Board.tsx");
     }
 
@@ -3745,6 +3833,7 @@ mod tests {
             &HashSet::new(),
             2,
             &mut running,
+            |_| false,
         );
         assert_eq!(picked.len(), 1);
         assert_eq!(picked[0].1.id, free_task.id);
@@ -3754,7 +3843,13 @@ mod tests {
     fn pick_ready_runs_an_empty_touches_card_even_while_others_run() {
         let t = Task::new("p", "t", "", Column::Ready, 1.0);
         let mut running = vec![vec!["src/x.rs".to_string()]];
-        let picked = pick_ready(vec![((), t.clone())], &HashSet::new(), 1, &mut running);
+        let picked = pick_ready(
+            vec![((), t.clone())],
+            &HashSet::new(),
+            1,
+            &mut running,
+            |_| false,
+        );
         assert_eq!(picked.len(), 1);
     }
 
@@ -3763,14 +3858,77 @@ mod tests {
         let mut t = Task::new("p", "t", "", Column::Ready, 1.0);
         t.touches = vec!["src/x.rs".into()];
         let mut running = vec![vec!["src/x.rs".to_string()]];
-        let picked = pick_ready(vec![((), t.clone())], &HashSet::new(), 1, &mut running);
+        let picked = pick_ready(
+            vec![((), t.clone())],
+            &HashSet::new(),
+            1,
+            &mut running,
+            |_| false,
+        );
         assert!(picked.is_empty(), "held while src/x.rs is running");
 
         // The blocking task's column changed away from Running: the next
         // tick's running_touches no longer includes it.
         let mut running = Vec::new();
-        let picked = pick_ready(vec![((), t.clone())], &HashSet::new(), 1, &mut running);
+        let picked = pick_ready(
+            vec![((), t.clone())],
+            &HashSet::new(),
+            1,
+            &mut running,
+            |_| false,
+        );
         assert_eq!(picked.len(), 1);
+    }
+
+    #[test]
+    fn finish_mode_excludes_branchless_cards_entirely() {
+        let fresh = Task::new("p", "fresh", "", Column::Ready, 1.0);
+        let picked = pick_ready(
+            vec![((), fresh)],
+            &HashSet::new(),
+            1,
+            &mut Vec::new(),
+            |_| true,
+        );
+        assert!(picked.is_empty(), "no branch: excluded while finishing");
+    }
+
+    #[test]
+    fn finish_mode_runs_feedback_cards_before_branch_only_cards() {
+        let mut no_feedback = Task::new("p", "a", "", Column::Ready, 1.0);
+        no_feedback.branch = Some("a".into());
+        let mut feedback = Task::new("p", "b", "", Column::Ready, 2.0);
+        feedback.branch = Some("b".into());
+        feedback.feedback = Some("fix it".into());
+        let picked = pick_ready(
+            vec![((), no_feedback), ((), feedback.clone())],
+            &HashSet::new(),
+            2,
+            &mut Vec::new(),
+            |_| true,
+        );
+        assert_eq!(picked.len(), 2);
+        assert_eq!(picked[0].1.id, feedback.id, "feedback tier runs first");
+    }
+
+    #[test]
+    fn finish_mode_is_not_applied_when_the_project_is_not_finishing() {
+        let mut a = Task::new("p", "a", "", Column::Ready, 1.0);
+        let mut b = Task::new("q", "b", "", Column::Ready, 2.0);
+        a.branch = Some("a".into());
+        b.branch = None;
+        let picked = pick_ready(
+            vec![("p", a), ("q", b)],
+            &HashSet::new(),
+            2,
+            &mut Vec::new(),
+            |p: &&str| *p == "p",
+        );
+        assert_eq!(
+            picked.len(),
+            2,
+            "q is not in finish mode, so its branchless card still runs"
+        );
     }
 
     /// A server with one project (`p`) backed by a fresh board, under a

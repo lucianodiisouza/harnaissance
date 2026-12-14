@@ -13,6 +13,7 @@ pub mod context;
 pub mod errlog;
 pub mod eval;
 pub mod feed;
+pub mod finish;
 pub mod git;
 pub mod inbox;
 pub mod index;
