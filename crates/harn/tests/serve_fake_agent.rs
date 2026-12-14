@@ -135,6 +135,8 @@ fn ready_task_runs_lands_in_review_and_merges() {
     );
     let done = call(&app, Method::Get, &url, json!(null));
     assert_eq!(done["column"], "done");
+    assert_eq!(done["landedSha"], sh(&repo, "git rev-parse HEAD"), "{done}");
+    assert!(done["landedAt"].as_u64().unwrap() > 0, "{done}");
     assert!(
         sh(&repo, "git branch --list 'harn/*'").is_empty(),
         "branch removed"

@@ -1673,7 +1673,7 @@ impl App {
             (Post, ["api", "inbox", id, "merge"]) => self.merge_pr(id),
             (Get, ["api", "tasks"]) => self.tasks(query_param(query, "project").as_deref()),
             (Post, ["api", "tasks"]) => self.create_task(body),
-            (Get, ["api", "tasks", id]) => Ok(json!(self.task(id)?.2)),
+            (Get, ["api", "tasks", id]) => Ok(self.task_json(&self.task(id)?.2)),
             (Patch, ["api", "tasks", id]) => self.patch_task(id, body),
             (Delete, ["api", "tasks", id]) => self.delete_task(id),
             (Get, ["api", "tasks", id, "diff"]) => {
@@ -2133,6 +2133,18 @@ impl App {
         Ok(v)
     }
 
+    /// A task as JSON, with GitHub's cached PR status under `pr` when it
+    /// has a PR. A failed lookup leaves `pr` out rather than failing.
+    fn task_json(&self, t: &Task) -> Value {
+        let mut v = json!(t);
+        if let Some(url) = &t.pr_url {
+            if let Ok(status) = self.inbox.get(url, || inbox::fetch(url)) {
+                v["pr"] = json!(status);
+            }
+        }
+        v
+    }
+
     fn tasks(&self, project: Option<&str>) -> Reply {
         let _g = self.lock.lock().unwrap();
         let mut out = Vec::new();
@@ -2152,7 +2164,7 @@ impl App {
             for t in tasks {
                 let order = t.order;
                 let pos = position.get(&t.id).copied();
-                let mut v = json!(t);
+                let mut v = self.task_json(&t);
                 v["queuePosition"] = json!(pos);
                 out.push((order, v));
             }
@@ -2474,6 +2486,8 @@ impl App {
         let _ = git::git(&p.path, &["branch", "-D", &branch]);
         t.column = Column::Done;
         t.order = board.next_order(Column::Done)?;
+        t.landed_sha = Some(head.clone());
+        t.landed_at = Some(crate::runlog::now_ms() as u64);
         board.save(&mut t)?;
         let short = &head[..head.len().min(10)];
         board.post(
