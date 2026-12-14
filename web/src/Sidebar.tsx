@@ -162,6 +162,12 @@ export function Sidebar({
                   <span>{s.label}</span>
                 </div>
               )}
+              {!collapsed && s.kind === "group" && s.projects.length > 0 && (
+                <a className={cx("side-item", route.view === "group" && route.arg === s.id && "on")} href={`#/g/${encodeURIComponent(s.id)}`}>
+                  <IconBoards className="side-icon" />
+                  <span>Combined board</span>
+                </a>
+              )}
               {!collapsed && (
                 <div
                   className={cx("side-rows", s.kind === "group" && "side-rows--group")}

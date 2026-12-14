@@ -32,6 +32,7 @@ function parse(hash: string) {
   const parts = hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
   if (parts[0] === "inbox") return { project: "all", view: "inbox", arg: undefined };
   if (parts[0] === "logs") return { project: "all", view: "logs", arg: parts[1] || undefined };
+  if (parts[0] === "g" && parts[1]) return { project: "all", view: "group", arg: parts[1] };
   if (parts[0] !== "p" || !parts[1]) return { project: "all", view: "board", arg: undefined };
   return { project: parts[1], view: parts[2] || "home", arg: parts.slice(3).join("/") || undefined };
 }
@@ -105,6 +106,25 @@ export function App() {
             <PageHead crumbs={["Overview"]} title="Inbox" />
             <Inbox />
           </>
+        ) : route.view === "group" ? (
+          (() => {
+            const g = (groups.data ?? []).find((x) => x.id === route.arg);
+            if (!g) return <p className="muted">{groups.data ? "No such group." : "Loading…"}</p>;
+            const members = new Set(g.projects.map((p) => p.id));
+            return (
+              <>
+                <PageHead crumbs={["Groups"]} title={g.name} />
+                <Board
+                  key={g.id}
+                  project="all"
+                  group={g}
+                  projects={list.filter((p) => members.has(p.id))}
+                  onAddProject={() => setDialog("project")}
+                  onChange={projects.reload}
+                />
+              </>
+            );
+          })()
         ) : route.view === "logs" ? (
           <>
             <PageHead crumbs={["System"]} title="Logs" />
