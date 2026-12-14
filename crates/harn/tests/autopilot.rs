@@ -1,6 +1,7 @@
 //! Autopilot and limits against a fake agent: planned cards queue and merge
 //! on their own, a usage limit pauses the worker and requeues the card, and
 //! the cost cap and the daily budget stop spending.
+#![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -737,5 +738,83 @@ fn autopilot_gives_up_after_too_many_rebase_requeues() {
             .any(|t| t.contains("Still conflicts with main")
                 && t.contains("after 5 automatic rebases")),
         "{texts:?}"
+    );
+}
+
+/// Near the usage limit, autopilot finishes a card already in flight (a
+/// branch with a change request pending) and holds a fresh card and a
+/// backlog card back; once the limit eases, both run as normal. Driven
+/// through the manual override rather than a real `rate_limit_event`: see
+/// the per-kind tracking tests in `agent.rs` and the threshold/reset-floor
+/// tests in `finish.rs` for the event-parsing side of this.
+#[test]
+fn near_the_limit_finishes_in_flight_work_and_holds_fresh_cards_back() {
+    let e = setup("[autopilot]\nqueue = true\nplan = true");
+
+    // A card already in flight: it has a branch, and a change request
+    // waiting for the next run (tier 1).
+    std::fs::write(e.root.join("broken"), "").unwrap();
+    let feedback_id = new_card(&e.app, "ready");
+    let feedback_url = format!("/api/tasks/{feedback_id}");
+    drive(&e.app, &feedback_url, |t| t["column"] == "failed");
+    std::fs::remove_file(e.root.join("broken")).unwrap();
+    call(
+        &e.app,
+        Method::Post,
+        &format!("{feedback_url}/chat"),
+        json!({ "text": "please also handle the edge case" }),
+    );
+    let t = call(&e.app, Method::Get, &feedback_url, json!(null));
+    assert_eq!(t["column"], "ready", "{t}");
+    assert_eq!(t["feedback"], "please also handle the edge case");
+
+    // A fresh Ready card with no branch yet, and an unplanned backlog card.
+    let fresh_id = new_card(&e.app, "ready");
+    let fresh_url = format!("/api/tasks/{fresh_id}");
+    let backlog_id = new_card(&e.app, "backlog");
+    let backlog_url = format!("/api/tasks/{backlog_id}");
+
+    // The usage-limit windows (`agent::rate_limits`) are process-global, so
+    // asserting on them here would be at the mercy of every other test in
+    // this binary that also reports a usage-limit event. The manual
+    // override drives the same `App::finish_active` decision deterministically.
+    e.app.set_finish_override(Some(true));
+
+    assert_eq!(
+        e.app.tick().unwrap(),
+        1,
+        "only the in-flight card starts; the fresh one has no branch yet"
+    );
+    idle(&e.app);
+
+    let fresh = call(&e.app, Method::Get, &fresh_url, json!(null));
+    assert_eq!(
+        fresh["column"], "ready",
+        "held back with no branch: {fresh}"
+    );
+    let backlog = call(&e.app, Method::Get, &backlog_url, json!(null));
+    assert_eq!(backlog["column"], "backlog");
+    assert_eq!(
+        backlog["planning"], false,
+        "not planned while finishing: {backlog}"
+    );
+    let finished = call(&e.app, Method::Get, &feedback_url, json!(null));
+    assert_eq!(finished["column"], "review", "{finished}");
+
+    let s = call(&e.app, Method::Get, "/api/status", json!(null));
+    assert_eq!(s["finishMode"]["kind"], "finish_mode", "{s}");
+
+    // The limit eases: back to automatic (no window is currently near it).
+    e.app.set_finish_override(None);
+
+    let s = call(&e.app, Method::Get, "/api/status", json!(null));
+    assert!(s["finishMode"].is_null(), "{s}");
+
+    let fresh = drive(&e.app, &fresh_url, |t| t["column"] == "review");
+    assert_eq!(fresh["column"], "review");
+    let backlog = drive(&e.app, &backlog_url, |t| t["column"] == "review");
+    assert_eq!(
+        backlog["column"], "review",
+        "planned, run and landed in review once finish mode lifted"
     );
 }

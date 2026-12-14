@@ -28,7 +28,7 @@ export function Run({ project, log }: { project: string; log: string }) {
   return (
     <>
       <BackLink
-        href={`#/p/${encodeURIComponent(project)}`}
+        href={`#/p/${encodeURIComponent(project)}/board`}
         onClick={(e) => {
           if (window.history.length > 1) {
             e.preventDefault();

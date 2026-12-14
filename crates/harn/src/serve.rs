@@ -3,6 +3,7 @@
 //! `max_parallel` agents at once across all projects.
 
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,6 +17,7 @@ use crate::agent;
 use crate::assistant::{self, Action, Sessions};
 use crate::board::{self, Board, ChatEntry, Column, Kind, Source, Task};
 use crate::config::{self, Config};
+use crate::errlog;
 use crate::git;
 use crate::inbox;
 use crate::land;
@@ -44,6 +46,9 @@ pub struct App {
     pub reg: Registry,
     /// Serializes every read-modify-write of task files.
     lock: Mutex<()>,
+    /// One gate per project id: two cards of a project never land at once.
+    /// Held across the checks, so it is never taken while holding `lock`.
+    landing: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Ids of tasks whose agent is running in this process.
     running: Mutex<HashSet<String>>,
     /// What each answering chat session or planning card is doing, by id.
@@ -53,6 +58,9 @@ pub struct App {
     /// Set when an agent hit the provider's usage limit: no card starts
     /// until then.
     pause: Mutex<Pause>,
+    /// Forces finish mode on or off regardless of the usage-limit windows;
+    /// `None` leaves the decision automatic.
+    finish_override: Mutex<Option<bool>>,
     /// The web app's folder, when this server serves one.
     web: std::sync::OnceLock<PathBuf>,
     /// Updating and restarting this server.
@@ -64,6 +72,8 @@ pub struct App {
     pushes: Mutex<HashMap<String, PushRun>>,
     /// Holds the machine awake while `running` is non-empty.
     power: Mutex<crate::power::Hold>,
+    /// Whether this server was started with `--insecure-no-auth`.
+    insecure: std::sync::OnceLock<bool>,
     /// GitHub's state of each card's PR, cached for a short TTL.
     inbox: inbox::Cache,
     /// Logged-in sessions, by opaque session id. In memory only: restarting
@@ -158,7 +168,9 @@ struct Pause {
     strikes: u32,
 }
 
-/// Why the worker is holding new cards back, if it is.
+/// Why the worker is holding new cards back, if it is. `kind` is one of
+/// `"restarting"`, `"paused"`, `"usage_limit"`, `"budget"`, or (reported
+/// separately, not a full stop) `"finish_mode"`.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Hold {
@@ -223,10 +235,12 @@ impl App {
         let app = Arc::new(Self {
             reg: Registry::new(home),
             lock: Mutex::new(()),
+            landing: Mutex::new(HashMap::new()),
             running: Mutex::new(HashSet::new()),
             live: Mutex::new(HashMap::new()),
             drafts: Mutex::new(HashMap::new()),
             pause: Mutex::new(Pause::default()),
+            finish_override: Mutex::new(None),
             web: std::sync::OnceLock::new(),
             update: Mutex::new(update::State {
                 step: "idle".into(),
@@ -235,6 +249,7 @@ impl App {
             this: std::sync::OnceLock::new(),
             pushes: Mutex::new(HashMap::new()),
             power: Mutex::new(crate::power::Hold::default()),
+            insecure: std::sync::OnceLock::new(),
             inbox: inbox::Cache::default(),
             sessions: Mutex::new(HashMap::new()),
             login_attempts: Mutex::new(HashMap::new()),
@@ -327,6 +342,43 @@ impl App {
         Ok(())
     }
 
+    /// A person's forced on/off for finish mode, overriding the automatic
+    /// decision from the usage-limit windows. `None` is automatic.
+    pub fn finish_override(&self) -> Option<bool> {
+        *self.finish_override.lock().unwrap()
+    }
+
+    pub fn set_finish_override(&self, v: Option<bool>) {
+        *self.finish_override.lock().unwrap() = v;
+    }
+
+    /// Whether finish mode is active for `limits`: the override if a person
+    /// set one, otherwise the automatic decision from the usage-limit
+    /// windows the CLI last reported.
+    fn finish_active(&self, limits: &config::Limits, now: u64) -> bool {
+        self.finish_override()
+            .unwrap_or_else(|| crate::finish::active(&agent::rate_limits(), limits, now))
+    }
+
+    /// Finish mode's status for the UI: active when any project's own
+    /// `[limits]` says so (or the override forces it), `None` otherwise.
+    pub fn finish_status(&self) -> Result<Option<Hold>> {
+        let now = crate::runlog::now_ms() as u64;
+        for p in self.reg.list()? {
+            let limits = Config::load(&p.path).map(|c| c.limits).unwrap_or_default();
+            if self.finish_active(&limits, now) {
+                return Ok(Some(Hold {
+                    kind: "finish_mode",
+                    reason: "Near the Claude usage limit: cards already underway keep going, \
+                             fresh cards wait."
+                        .into(),
+                    until: None,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     /// Starts Ready tasks while there are free slots. Returns how many started.
     /// What keeps the worker from starting cards right now, if anything.
     pub fn hold(&self) -> Result<Option<Hold>> {
@@ -374,10 +426,16 @@ impl App {
 
     pub fn tick(self: &Arc<Self>) -> Result<usize> {
         self.restart_when_idle();
+        if let Err(e) = self.file_errors() {
+            eprintln!("harn serve: filing error cards: {e:#}");
+        }
         if self.hold()?.is_some() {
             return Ok(0);
         }
-        self.check_goals()?;
+        let review_only = self.reg.review_only();
+        if !review_only {
+            self.check_goals()?;
+        }
         self.check_land_retries()?;
         let max = self.reg.settings()?.max_parallel as usize;
         let free = max.saturating_sub(self.running.lock().unwrap().len());
@@ -388,15 +446,19 @@ impl App {
         let mut to_plan = None;
         {
             let _g = self.lock.lock().unwrap();
+            let now = crate::runlog::now_ms() as u64;
             let mut ready = Vec::new();
             let mut backlog = Vec::new();
             let mut planning = false;
             let mut done = HashSet::new();
             let mut running_touches = Vec::new();
+            let mut finishing: HashMap<String, bool> = HashMap::new();
             for p in self.reg.list()? {
-                let auto_plan = Config::load(&p.path)
-                    .map(|c| c.autopilot.plan)
-                    .unwrap_or(false);
+                let cfg = Config::load(&p.path).ok();
+                let auto_plan = !review_only && cfg.as_ref().is_some_and(|c| c.autopilot.plan);
+                let limits = cfg.map(|c| c.limits).unwrap_or_default();
+                let finish = self.finish_active(&limits, now);
+                finishing.insert(p.id.clone(), finish);
                 let tasks = Board::open(&p.path).list()?;
                 let epics: HashSet<&str> = tasks
                     .iter()
@@ -412,13 +474,16 @@ impl App {
                         running_touches.push(t.touches.clone());
                     }
                     if t.column == Column::Ready && !t.is_epic() {
-                        ready.push((p.clone(), t));
-                    } else if auto_plan && unplanned(&t, &epics) {
+                        if !review_only || is_rework(&t) {
+                            ready.push((p.clone(), t));
+                        }
+                    } else if auto_plan && !finish && unplanned(&t, &epics) {
                         backlog.push((p.clone(), t));
                     }
                 }
             }
-            for (p, mut t) in pick_ready(ready, &done, free, &mut running_touches) {
+            let active_for = |p: &Project| *finishing.get(&p.id).unwrap_or(&false);
+            for (p, mut t) in pick_ready(ready, &done, free, &mut running_touches, active_for) {
                 t.column = Column::Running;
                 t.error = None;
                 Board::open(&p.path).save(&mut t)?;
@@ -519,7 +584,7 @@ impl App {
             return;
         }
         self.set_update("restarting", "Restarting");
-        eprintln!("harn serve: restarting");
+        errlog::info("restarting");
         if let Err(e) = update::restart() {
             self.fail_update(&e);
         }
@@ -533,6 +598,7 @@ impl App {
     }
 
     fn fail_update(&self, e: &anyhow::Error) {
+        errlog::error_of("update", e);
         let text = format!("{e:#}");
         let mut lines = text.lines();
         let mut u = self.update.lock().unwrap();
@@ -544,13 +610,137 @@ impl App {
     fn server_info(&self) -> Reply {
         let src = update::Source::of_this_binary();
         let version = src.as_ref().and_then(|s| update::version(&s.repo).ok());
+        let finish_override = match self.finish_override() {
+            Some(true) => "on",
+            Some(false) => "off",
+            None => "auto",
+        };
         Ok(json!({
             "source": src.as_ref().map(|s| s.repo.display().to_string()),
             "version": version.as_ref().map(|v| &v.0),
             "dirty": version.as_ref().is_some_and(|v| v.1),
             "paused": self.reg.paused(),
+            "reviewOnly": self.reg.review_only(),
             "update": *self.update.lock().unwrap(),
+            "finishOverride": finish_override,
+            "insecureNoAuth": *self.insecure.get().unwrap_or(&false),
         }))
+    }
+
+    /// The error groups, the server's last lines, and where cards go.
+    fn errors(&self) -> Reply {
+        let Some(log) = errlog::get() else {
+            return Ok(
+                json!({ "groups": [], "lines": [], "settings": errlog::CardSettings::default(), "project": null }),
+            );
+        };
+        let groups: Vec<Value> = log
+            .groups()
+            .into_iter()
+            .map(|g| {
+                let card = g.card.as_deref().and_then(|id| self.find(id).ok().flatten());
+                let mut v = json!(g);
+                v["cardState"] = match card {
+                    Some((p, _, t)) => json!({ "project": p.id, "number": t.number, "column": t.column, "title": t.title }),
+                    None => Value::Null,
+                };
+                v
+            })
+            .collect();
+        let settings = log.card_settings();
+        Ok(json!({
+            "groups": groups,
+            "lines": log.lines(),
+            "settings": settings,
+            "project": self.error_project(&settings).map(|p| p.id),
+        }))
+    }
+
+    /// The project harn's own errors are filed in.
+    fn error_project(&self, s: &errlog::CardSettings) -> Option<Project> {
+        let list = self.reg.list().ok()?;
+        if let Some(id) = &s.project {
+            return list.into_iter().find(|p| &p.id == id);
+        }
+        let repo = update::Source::of_this_binary()?.repo;
+        let repo = repo.canonicalize().unwrap_or(repo);
+        list.into_iter()
+            .find(|p| p.path.canonicalize().ok().as_deref() == Some(repo.as_path()))
+    }
+
+    /// Files a card for every error group that needs one.
+    fn file_errors(&self) -> Result<()> {
+        let Some(log) = errlog::get() else {
+            return Ok(());
+        };
+        if log.card_settings().column == "off" {
+            return Ok(());
+        }
+        for g in log.groups() {
+            if g.muted {
+                continue;
+            }
+            if errlog::needs_card(&g, self.card_open(g.card.as_deref())) {
+                if let Err(e) = self.file_error(&g.id, false) {
+                    eprintln!("harn serve: filing a card for error {}: {}", g.id, e.1);
+                    // No project to file in: try again on the next error.
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn card_open(&self, id: Option<&str>) -> bool {
+        id.and_then(|id| self.find(id).ok().flatten())
+            .is_some_and(|(_, _, t)| t.column != Column::Done)
+    }
+
+    /// Files a card for one error group. `forced` files one even when its
+    /// card is still open, muted, or cards are off (the Logs page's button).
+    fn file_error(&self, id: &str, forced: bool) -> std::result::Result<(), Fail> {
+        let log = errlog::get().ok_or_else(not_found)?;
+        let g = log
+            .groups()
+            .into_iter()
+            .find(|g| g.id == id)
+            .ok_or_else(not_found)?;
+        let settings = log.card_settings();
+        let p = self
+            .error_project(&settings)
+            .ok_or_else(|| conflict("no project to file harn's errors in: register harn's own checkout as a project, or pick one on the Logs page"))?;
+        let open = self.card_open(g.card.as_deref());
+        if !forced && !errlog::needs_card(&g, open) {
+            return Ok(());
+        }
+        if forced && open {
+            return Err(conflict("this error already has an open card"));
+        }
+        let column = if settings.column == "ready" {
+            "ready"
+        } else {
+            "backlog"
+        };
+        let (title, body) = errlog::card_text(&g, g.card.is_some());
+        let t = self.create_task(
+            &json!({
+                "project": p.id,
+                "title": title,
+                "body": body,
+                "column": column,
+                "priority": 1,
+                "source": { "kind": "errlog", "externalId": g.id, "url": format!("#/logs/{}", g.id) },
+            })
+            .to_string(),
+        )?;
+        let card = t["id"].as_str().unwrap_or_default().to_string();
+        let now = crate::runlog::now_ms() as u64;
+        log.update(id, |g| {
+            g.card = Some(card.clone());
+            g.filed_at = Some(now);
+        })?;
+        errlog::info(format!("filed error {id} as card {card}"));
+        Ok(())
     }
 
     fn check_update(&self) -> Reply {
@@ -1272,7 +1462,14 @@ impl App {
         let mut headers = Vec::new();
         match self.route(method, url, body, &auth, &mut headers) {
             Ok(v) => (200, v, headers),
-            Err(Fail(code, msg)) => (code, json!({ "error": msg }), headers),
+            Err(Fail(code, msg)) => {
+                if code >= 500 && code != 502 {
+                    let (m, d) = errlog::split(&msg);
+                    let path = url.split('?').next().unwrap_or(url);
+                    errlog::error("http", m, &format!("{method} {path} → {code}\n{d}"));
+                }
+                (code, json!({ "error": msg }), headers)
+            }
         }
     }
 
@@ -1335,8 +1532,45 @@ impl App {
             (Get, ["api", "projects"]) => self.projects(),
             (Post, ["api", "projects"]) => self.add_project(body),
             (Post, ["api", "projects", "inspect"]) => self.inspect_project(body),
+            (Patch, ["api", "projects", id]) => self.patch_project(id, body),
             (Delete, ["api", "projects", id]) => {
                 if self.reg.remove(id)? {
+                    Ok(json!({ "ok": true }))
+                } else {
+                    Err(not_found())
+                }
+            }
+            (Get, ["api", "groups"]) => self.groups(),
+            (Get, ["api", "sidebar"]) => Ok(json!(crate::sidebar::load(self.reg.home()))),
+            (Put, ["api", "sidebar"]) => {
+                let prefs: crate::sidebar::Prefs = parse(body)?;
+                let projects: Vec<String> = self.reg.list()?.into_iter().map(|p| p.id).collect();
+                let groups: Vec<String> =
+                    self.reg.list_groups()?.into_iter().map(|g| g.id).collect();
+                Ok(json!(crate::sidebar::save(
+                    self.reg.home(),
+                    prefs,
+                    &projects,
+                    &groups
+                )?))
+            }
+            (Get, ["api", "projects", id, "overview"]) => {
+                let p = self.project(id)?;
+                let now = crate::runlog::now_ms() as u64;
+                let spend = self
+                    .reg
+                    .spent_since_day_before_by(std::slice::from_ref(&p.id), now)?;
+                let knobs = Config::load(&p.path).ok().map(|c| c.knobs());
+                let group = match &p.group_id {
+                    Some(g) => self.reg.get_group(g)?,
+                    None => None,
+                };
+                Ok(json!({ "spend24h": spend, "knobs": knobs, "group": group }))
+            }
+            (Post, ["api", "groups"]) => self.add_group(body),
+            (Patch, ["api", "groups", id]) => self.patch_group(id, body),
+            (Delete, ["api", "groups", id]) => {
+                if self.reg.remove_group(id)? {
                     Ok(json!({ "ok": true }))
                 } else {
                     Err(not_found())
@@ -1412,15 +1646,68 @@ impl App {
                 let settings = self.reg.settings()?;
                 Ok(json!({
                     "hold": self.hold()?,
+                    // Near the usage limit: fresh cards wait, in-flight ones keep going.
+                    "finishMode": self.finish_status()?,
                     // What the Claude CLI last said about the plan's limit.
                     "limit": agent::rate_limit(now),
                     "spent24h": self.reg.spent_since_day_before(now)?,
                     "dailyBudgetUsd": settings.daily_budget_usd,
                     "running": self.running.lock().unwrap().len(),
+                    "reviewOnly": self.reg.review_only(),
                     "maxParallel": settings.max_parallel,
                 }))
             }
             (Get, ["api", "server"]) => self.server_info(),
+            (Get, ["api", "errors"]) => self.errors(),
+            (Post, ["api", "errors"]) => {
+                #[derive(Deserialize)]
+                struct B {
+                    message: String,
+                    #[serde(default)]
+                    detail: String,
+                    #[serde(default)]
+                    source: Option<String>,
+                }
+                let b: B = parse(body)?;
+                if b.message.trim().is_empty() {
+                    return Err(bad("message is required"));
+                }
+                let src = b.source.unwrap_or_else(|| "web".into());
+                if !src.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || src.len() > 20 {
+                    return Err(bad("bad source"));
+                }
+                errlog::error(&src, b.message.trim(), &b.detail);
+                Ok(json!({ "ok": true }))
+            }
+            (Delete, ["api", "errors"]) => {
+                errlog::get().ok_or_else(not_found)?.remove(None)?;
+                self.errors()
+            }
+            (Put, ["api", "errors", "settings"]) => {
+                let log = errlog::get().ok_or_else(not_found)?;
+                let s: errlog::CardSettings = parse(body)?;
+                log.save_card_settings(&s)
+                    .map_err(|e| bad(format!("{e:#}")))?;
+                self.errors()
+            }
+            (Post, ["api", "errors", id, "file"]) => {
+                self.file_error(id, true)?;
+                self.errors()
+            }
+            (Post, ["api", "errors", id, "mute"]) | (Post, ["api", "errors", id, "unmute"]) => {
+                let muted = seg[3] == "mute";
+                let log = errlog::get().ok_or_else(not_found)?;
+                if !log.update(id, |g| g.muted = muted)? {
+                    return Err(not_found());
+                }
+                self.errors()
+            }
+            (Delete, ["api", "errors", id]) => {
+                if !errlog::get().ok_or_else(not_found)?.remove(Some(id))? {
+                    return Err(not_found());
+                }
+                self.errors()
+            }
             (Post, ["api", "server", "check"]) => self.check_update(),
             (Post, ["api", "server", "update"]) => self.start_update(true),
             (Post, ["api", "server", "restart"]) => self.start_update(false),
@@ -1428,8 +1715,25 @@ impl App {
                 self.reg.set_paused(true)?;
                 self.server_info()
             }
+            (Post, ["api", "worker", "review-only"]) => {
+                self.reg.set_review_only(true)?;
+                self.server_info()
+            }
+            (Post, ["api", "worker", "all"]) => {
+                self.reg.set_review_only(false)?;
+                self.server_info()
+            }
             (Post, ["api", "worker", "run"]) => {
                 self.reg.set_paused(false)?;
+                self.server_info()
+            }
+            (Post, ["api", "worker", "finish-mode"]) => {
+                #[derive(serde::Deserialize)]
+                struct Body {
+                    on: Option<bool>,
+                }
+                let b: Body = parse(body)?;
+                self.set_finish_override(b.on);
                 self.server_info()
             }
             (Post, ["api", "status", "resume"]) => {
@@ -1449,7 +1753,7 @@ impl App {
             (Post, ["api", "inbox", id, "merge"]) => self.merge_pr(id),
             (Get, ["api", "tasks"]) => self.tasks(query_param(query, "project").as_deref()),
             (Post, ["api", "tasks"]) => self.create_task(body),
-            (Get, ["api", "tasks", id]) => Ok(json!(self.task(id)?.2)),
+            (Get, ["api", "tasks", id]) => Ok(self.task_json(&self.task(id)?.2)),
             (Patch, ["api", "tasks", id]) => self.patch_task(id, body),
             (Delete, ["api", "tasks", id]) => self.delete_task(id),
             (Get, ["api", "tasks", id, "diff"]) => {
@@ -1729,7 +2033,7 @@ impl App {
                 .map(|c| c.board.prefix)
                 .unwrap_or_default();
             out.push(json!({
-                "id": p.id, "name": p.name, "path": p.path, "prefix": prefix,
+                "id": p.id, "name": p.name, "path": p.path, "prefix": prefix, "groupId": p.group_id,
                 "counts": {
                     "backlog": count(Column::Backlog), "ready": count(Column::Ready),
                     "running": count(Column::Running), "review": count(Column::Review),
@@ -1738,6 +2042,104 @@ impl App {
             }));
         }
         Ok(json!(out))
+    }
+
+    /// Every group, with its member projects and their combined spend over
+    /// the last 24 hours.
+    fn groups(&self) -> Reply {
+        let now = crate::runlog::now_ms() as u64;
+        let all_projects = self.reg.list()?;
+        let mut out = Vec::new();
+        for g in self.reg.list_groups()? {
+            let members: Vec<&Project> = all_projects
+                .iter()
+                .filter(|p| p.group_id.as_deref() == Some(g.id.as_str()))
+                .collect();
+            let ids: Vec<String> = members.iter().map(|p| p.id.clone()).collect();
+            let spend = self.reg.spent_since_day_before_by(&ids, now)?;
+            out.push(json!({
+                "id": g.id,
+                "name": g.name,
+                "root": g.root,
+                "contextFiles": g.context_files,
+                "projects": members,
+                "spend24h": spend,
+            }));
+        }
+        Ok(json!(out))
+    }
+
+    fn add_group(&self, body: &str) -> Reply {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct B {
+            name: String,
+            root: Option<String>,
+            #[serde(default)]
+            project_ids: Vec<String>,
+        }
+        let b: B = parse(body)?;
+        let root = b
+            .root
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(expand_home);
+        let g = self
+            .reg
+            .add_group(&b.name, root.as_deref(), &b.project_ids)
+            .map_err(|e| bad(format!("{e:#}")))?;
+        Ok(json!(g))
+    }
+
+    fn patch_group(&self, id: &str, body: &str) -> Reply {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct B {
+            name: Option<String>,
+            /// Empty string clears it.
+            root: Option<String>,
+            context_files: Option<Vec<String>>,
+        }
+        let b: B = parse(body)?;
+        let root = b.root.map(|r| {
+            let r = r.trim();
+            if r.is_empty() {
+                None
+            } else {
+                Some(expand_home(r))
+            }
+        });
+        let g = self
+            .reg
+            .update_group(
+                id,
+                b.name.as_deref(),
+                root.as_ref().map(|o| o.as_deref()),
+                b.context_files,
+            )
+            .map_err(|e| bad(format!("{e:#}")))?;
+        Ok(json!(g))
+    }
+
+    fn patch_project(&self, id: &str, body: &str) -> Reply {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct B {
+            /// Empty string clears it.
+            group_id: Option<String>,
+        }
+        let b: B = parse(body)?;
+        let p = self.project(id)?;
+        let Some(gid) = b.group_id else {
+            return Ok(json!(p));
+        };
+        let gid = Some(gid).filter(|g| !g.is_empty());
+        let updated = self
+            .reg
+            .set_project_group(&p.id, gid.as_deref())
+            .map_err(|e| bad(format!("{e:#}")))?;
+        Ok(json!(updated))
     }
 
     fn add_project(&self, body: &str) -> Reply {
@@ -1811,32 +2213,52 @@ impl App {
         Ok(v)
     }
 
-    fn tasks(&self, project: Option<&str>) -> Reply {
-        let _g = self.lock.lock().unwrap();
-        let mut out = Vec::new();
-        for p in self.reg.list()? {
-            if project.is_some_and(|id| id != p.id && id != "all") {
-                continue;
-            }
-            let tasks = Board::open(&p.path).list()?;
-            let mut ready: Vec<&Task> =
-                tasks.iter().filter(|t| t.column == Column::Ready).collect();
-            ready.sort_by(|a, b| board::queue_cmp(a, b));
-            let position: HashMap<String, usize> = ready
-                .into_iter()
-                .enumerate()
-                .map(|(i, t)| (t.id.clone(), i + 1))
-                .collect();
-            for t in tasks {
-                let order = t.order;
-                let pos = position.get(&t.id).copied();
-                let mut v = json!(t);
-                v["queuePosition"] = json!(pos);
-                out.push((order, v));
+    /// A task as JSON, with GitHub's cached PR status under `pr` when it
+    /// has a PR. A failed lookup leaves `pr` out rather than failing.
+    fn task_json(&self, t: &Task) -> Value {
+        let mut v = json!(t);
+        if let Some(url) = &t.pr_url {
+            if let Ok(status) = self.inbox.get(url, || inbox::fetch(url)) {
+                v["pr"] = json!(status);
             }
         }
-        out.sort_by(|a, b| a.0.total_cmp(&b.0));
-        Ok(json!(out.into_iter().map(|(_, v)| v).collect::<Vec<_>>()))
+        v
+    }
+
+    fn tasks(&self, project: Option<&str>) -> Reply {
+        let mut rows = Vec::new();
+        {
+            let _g = self.lock.lock().unwrap();
+            for p in self.reg.list()? {
+                if project.is_some_and(|id| id != p.id && id != "all") {
+                    continue;
+                }
+                let tasks = Board::open(&p.path).list()?;
+                let mut ready: Vec<&Task> =
+                    tasks.iter().filter(|t| t.column == Column::Ready).collect();
+                ready.sort_by(|a, b| board::queue_cmp(a, b));
+                let position: HashMap<String, usize> = ready
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, t)| (t.id.clone(), i + 1))
+                    .collect();
+                for t in tasks {
+                    let pos = position.get(&t.id).copied();
+                    rows.push((t.order, pos, t));
+                }
+            }
+        }
+        // The lock is released: `gh` lookups must not stall task mutations.
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let out = rows
+            .into_iter()
+            .map(|(_, pos, t)| {
+                let mut v = self.task_json(&t);
+                v["queuePosition"] = json!(pos);
+                v
+            })
+            .collect::<Vec<_>>();
+        Ok(json!(out))
     }
 
     /// Every card across every project with an open PR of harn's, waiting on
@@ -1866,13 +2288,15 @@ impl App {
 
     /// Squash-merges a card's PR on GitHub, then marks the card done.
     fn merge_pr(&self, id: &str) -> Reply {
+        // The `gh` call is a network round trip: run it without the lock.
+        let url = {
+            let _g = self.lock.lock().unwrap();
+            let (_p, _board, t) = self.task(id)?;
+            t.pr_url.ok_or_else(|| conflict("this card has no PR"))?
+        };
+        inbox::merge(&url).map_err(|e| conflict(format!("{e:#}")))?;
         let _g = self.lock.lock().unwrap();
         let (_p, board, mut t) = self.task(id)?;
-        let url = t
-            .pr_url
-            .clone()
-            .ok_or_else(|| conflict("this card has no PR"))?;
-        inbox::merge(&url).map_err(|e| conflict(format!("{e:#}")))?;
         inbox::mark_merged(&board, &mut t)?;
         Ok(json!(t))
     }
@@ -2133,16 +2557,59 @@ impl App {
     /// can tell a [`land::LandError::Conflict`] apart from anything else and
     /// react differently; [`merge_task`] just reports it as a 409.
     fn try_land(&self, id: &str) -> Result<Value> {
-        let _g = self.lock.lock().unwrap();
-        let (p, board, mut t) = self.find(id)?.ok_or_else(not_found_err)?;
-        anyhow::ensure!(
-            t.column == Column::Review,
-            "only tasks in review can be merged"
-        );
-        let branch = t.branch.clone().ok_or_else(|| anyhow!("no branch"))?;
-        let cfg = Config::load(&p.path)?;
+        // Which project, without keeping the lock.
+        let project_id = {
+            let _g = self.lock.lock().unwrap();
+            self.find(id)?.ok_or_else(not_found_err)?.0.id
+        };
+        let gate = self
+            .landing
+            .lock()
+            .unwrap()
+            .entry(project_id)
+            .or_default()
+            .clone();
+        let _landing = gate.lock().unwrap();
+
+        // Snapshot under the global lock; the slow work runs without it.
+        let (p, branch, cfg) = {
+            let _g = self.lock.lock().unwrap();
+            let (p, _, t) = self.find(id)?.ok_or_else(not_found_err)?;
+            anyhow::ensure!(
+                t.column == Column::Review,
+                "only tasks in review can be merged"
+            );
+            let branch = t.branch.clone().ok_or_else(|| anyhow!("no branch"))?;
+            let cfg = Config::load(&p.path)?;
+            (p, branch, cfg)
+        };
         let landed = land::land(&p.path, &branch, &cfg.checks)?;
         let head = landed.head.clone();
+        let short = head[..head.len().min(10)].to_string();
+
+        // Back under the lock, the card may have changed: re-read it.
+        let g = self.lock.lock().unwrap();
+        let board = Board::open(&p.path);
+        let Some(mut t) = board.get(id)? else {
+            // Deleted meanwhile: the merge stands, only the branch is left.
+            let _ = git::git(&p.path, &["branch", "-D", &branch]);
+            return Ok(json!({ "task": null, "head": head, "checkout": landed.checkout_note() }));
+        };
+        if t.column != Column::Review || t.branch.as_deref() != Some(branch.as_str()) {
+            // Moved or sent back while landing: leave it where it is.
+            board.post(
+                id,
+                &ChatEntry::new(
+                    "harn",
+                    "status",
+                    format!(
+                        "{branch} was merged ({short}) while this card was being changed; \
+                         it stays where it is."
+                    ),
+                ),
+            )?;
+            return Ok(json!({ "task": t, "head": head, "checkout": landed.checkout_note() }));
+        }
         if let Some(wt) = t.worktree.take() {
             let _ = git::git(
                 &p.path,
@@ -2152,8 +2619,9 @@ impl App {
         let _ = git::git(&p.path, &["branch", "-D", &branch]);
         t.column = Column::Done;
         t.order = board.next_order(Column::Done)?;
+        t.landed_sha = Some(head.clone());
+        t.landed_at = Some(crate::runlog::now_ms() as u64);
         board.save(&mut t)?;
-        let short = &head[..head.len().min(10)];
         board.post(
             id,
             &ChatEntry::new("harn", "status", format!("Merged {branch} ({short}).")),
@@ -2163,6 +2631,7 @@ impl App {
         }
         close_epics(&board);
         notify_unblocked(&board, id, &t.title);
+        drop(g);
         if cfg.autopilot.push == config::Push::Auto {
             let _ = self.start_push(&p);
         }
@@ -2677,12 +3146,67 @@ fn content_type(path: &Path) -> &'static str {
         Some("png") => "image/png",
         Some("json") => "application/json",
         Some("woff2") => "font/woff2",
+        Some("webmanifest") => "application/manifest+json",
         _ => "application/octet-stream",
     }
 }
 
 fn header(k: &str, v: &str) -> Header {
     Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap()
+}
+
+/// Splits a `Host` or `Origin` host[:port] value into its host and port.
+/// Handles IPv6 literals in brackets (`[::1]:7778`).
+fn split_host_port(s: &str) -> (&str, Option<u16>) {
+    if let Some(rest) = s.strip_prefix('[') {
+        return match rest.split_once(']') {
+            Some((host, rest)) => (host, rest.strip_prefix(':').and_then(|p| p.parse().ok())),
+            None => (s, None),
+        };
+    }
+    match s.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            (host, port.parse().ok())
+        }
+        _ => (s, None),
+    }
+}
+
+/// Whether a `Host` header value names this server: the exact bound address,
+/// or `localhost`/`127.0.0.1`/`[::1]` with the bound port when the server is
+/// bound to loopback. Rejects everything else, including a DNS-rebinding
+/// host like `evil.com`.
+fn host_allowed(host: &str, bound: &SocketAddr) -> bool {
+    if host.eq_ignore_ascii_case(&bound.to_string()) {
+        return true;
+    }
+    if !bound.ip().is_loopback() {
+        return false;
+    }
+    let (h, port) = split_host_port(host);
+    port == Some(bound.port()) && matches!(h, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// The same host check applied to an `Origin: http://host[:port]` value.
+fn origin_allowed(origin: &str, bound: &SocketAddr) -> bool {
+    let host_port = origin.split_once("://").map_or(origin, |(_, rest)| rest);
+    host_allowed(host_port, bound)
+}
+
+/// Refuses a non-loopback bind unless `insecure_no_auth` opts out (the caller
+/// also passes true when a login is on): with no authentication, binding
+/// beyond loopback is remote code execution for anyone who can reach this host.
+fn check_bindable(addr: &SocketAddr, insecure_no_auth: bool) -> Result<()> {
+    if addr.ip().is_loopback() || insecure_no_auth {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "refusing to bind {addr}: harn serve has authentication off, so a non-loopback \
+         bind exposes it (and the Claude login, git push keys and API keys it uses) to \
+         anyone who can reach this host. Bind to 127.0.0.1 behind an authenticated proxy \
+         (Tailscale, Cloudflare Access, or Caddy with auth), or pass --insecure-no-auth to \
+         bind anyway."
+    ))
 }
 
 fn req_header<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
@@ -2740,7 +3264,29 @@ fn ip_in_cidr(ip: std::net::IpAddr, entry: &str) -> bool {
     }
 }
 
-fn respond(app: &App, web: Option<&Path>, mut req: Request) {
+fn respond(app: &App, bound: &SocketAddr, web: Option<&Path>, mut req: Request) {
+    // With a login on, its session and CSRF token (or the trusted proxy) are
+    // the guard, and the Host may be a public name.
+    let guard = app
+        .reg
+        .settings()
+        .map(|s| s.auth.mode == AuthMode::Off)
+        .unwrap_or(true);
+    if guard && !req_header(&req, "Host").is_some_and(|h| host_allowed(h, bound)) {
+        let _ =
+            req.respond(Response::from_string("forbidden: bad Host header").with_status_code(403));
+        return;
+    }
+    if matches!(
+        req.method(),
+        Method::Post | Method::Put | Method::Patch | Method::Delete
+    ) && guard
+        && req_header(&req, "Origin").is_some_and(|o| !origin_allowed(o, bound))
+    {
+        let _ = req
+            .respond(Response::from_string("forbidden: bad Origin header").with_status_code(403));
+        return;
+    }
     let url = req.url().to_string();
     if url.starts_with("/api/") {
         let mut body = String::new();
@@ -2948,15 +3494,23 @@ fn resend(board: &Board, t: &mut Task, notes: String) {
 /// next call; it does not consume a free slot, and later non-overlapping
 /// Ready cards still get picked. `running_touches` accumulates every picked
 /// card's `touches` as it goes, so a second overlapping card is held too.
+///
+/// While `finish_active(p)` is true for a card's project, cards with no
+/// branch are dropped entirely (nothing fresh starts), and within a project
+/// cards with a branch and pending feedback (tier 1, finishing a change
+/// request) come before cards with a branch and none (tier 2); `queue_cmp`
+/// still orders cards within each tier.
 fn pick_ready<P: PartialEq>(
     ready: Vec<(P, Task)>,
     done: &HashSet<String>,
     free: usize,
     running_touches: &mut Vec<Vec<String>>,
+    finish_active: impl Fn(&P) -> bool,
 ) -> Vec<(P, Task)> {
     let eligible: Vec<(P, Task)> = ready
         .into_iter()
         .filter(|(_, t)| t.depends_on.iter().all(|d| done.contains(d)))
+        .filter(|(p, t)| !finish_active(p) || t.branch.is_some())
         .collect();
     let mut groups: Vec<Vec<(P, Task)>> = Vec::new();
     for item in eligible {
@@ -2966,7 +3520,15 @@ fn pick_ready<P: PartialEq>(
         }
     }
     for g in &mut groups {
-        g.sort_by(|a, b| board::queue_cmp(&a.1, &b.1));
+        if finish_active(&g[0].0) {
+            g.sort_by(|a, b| {
+                finish_tier(&a.1)
+                    .cmp(&finish_tier(&b.1))
+                    .then(board::queue_cmp(&a.1, &b.1))
+            });
+        } else {
+            g.sort_by(|a, b| board::queue_cmp(&a.1, &b.1));
+        }
     }
     let mut iters: Vec<_> = groups.into_iter().map(|g| g.into_iter()).collect();
     let mut picked = Vec::new();
@@ -2995,6 +3557,23 @@ fn pick_ready<P: PartialEq>(
     }
 }
 
+/// In finish mode, tier 1 (0) is a card with a branch and feedback to apply;
+/// tier 2 (1) is a card with a branch and none. Only called on cards that
+/// already passed `pick_ready`'s no-branch filter.
+fn finish_tier(t: &Task) -> u8 {
+    if t.feedback.is_some() {
+        0
+    } else {
+        1
+    }
+}
+
+/// Work on a card that already ran: sent back from Review with changes, or
+/// retried after a failure. Review-only mode runs only these.
+fn is_rework(t: &Task) -> bool {
+    t.branch.is_some()
+}
+
 fn unplanned(t: &Task, epics: &HashSet<&str>) -> bool {
     t.column == Column::Backlog
         && !t.is_epic()
@@ -3004,17 +3583,41 @@ fn unplanned(t: &Task, epics: &HashSet<&str>) -> bool {
         && t.parent.as_deref().is_none_or(|p| epics.contains(p))
 }
 
-/// Runs the server until the process is stopped.
-pub fn serve(addr: &str, home: PathBuf, web: Option<PathBuf>) -> Result<()> {
+/// Runs the server until the process is stopped. Refuses to bind beyond
+/// loopback while authentication is off, unless `insecure_no_auth` is set
+/// (see `check_bindable`).
+pub fn serve(
+    addr: &str,
+    home: PathBuf,
+    web: Option<PathBuf>,
+    insecure_no_auth: bool,
+) -> Result<()> {
+    let auth_off = Registry::new(home.clone()).settings()?.auth.mode == AuthMode::Off;
+    if let Ok(parsed) = addr.parse::<SocketAddr>() {
+        check_bindable(&parsed, insecure_no_auth || !auth_off)?;
+    }
     // Listen first: a second server on a taken port must not "recover" the
     // work the first one is doing.
     let server = Server::http(addr).map_err(|e| anyhow!("cannot listen on {addr}: {e}"))?;
+    let bound = server
+        .server_addr()
+        .to_ip()
+        .ok_or_else(|| anyhow!("{addr} is not a TCP address"))?;
+    errlog::init(&home);
+    errlog::hook_panics();
     let app = App::new(home);
+    let exposed = insecure_no_auth && auth_off && !bound.ip().is_loopback();
+    let _ = app.insecure.set(insecure_no_auth);
     if let Some(w) = &web {
         let _ = app.web.set(w.clone());
     }
     app.recover()?;
-    eprintln!("harn serve: http://{addr}");
+    errlog::info(format!("http://{addr}"));
+    if exposed {
+        eprintln!(
+            "harn serve: ** INSECURE: no authentication, listening on {bound} (not loopback) **"
+        );
+    }
     if app.reg.settings()?.auth.mode == AuthMode::Password
         && crate::auth::load_admin(app.reg.home())?.is_none()
     {
@@ -3025,19 +3628,31 @@ pub fn serve(addr: &str, home: PathBuf, web: Option<PathBuf>) -> Result<()> {
     }
     {
         let app = Arc::clone(&app);
-        std::thread::spawn(move || loop {
-            if let Err(e) = app.tick() {
-                eprintln!("harn serve: worker: {e:#}");
+        std::thread::spawn(move || {
+            let mut tick = 0u64;
+            loop {
+                // Every minute, not just once at startup: output scrolls.
+                if exposed && tick.is_multiple_of(60) {
+                    eprintln!(
+                        "harn serve: ** INSECURE: no authentication, reachable at {bound} **"
+                    );
+                }
+                if let Err(e) = app.tick() {
+                    errlog::error_of("worker", &e);
+                }
+                app.power_tick();
+                tick += 1;
+                std::thread::sleep(Duration::from_secs(1));
             }
-            app.power_tick();
-            std::thread::sleep(Duration::from_secs(1));
         });
     }
     let web = web.map(Arc::new);
     for req in server.incoming_requests() {
         let app = Arc::clone(&app);
         let web = web.clone();
-        std::thread::spawn(move || respond(&app, web.as_deref().map(PathBuf::as_path), req));
+        std::thread::spawn(move || {
+            respond(&app, &bound, web.as_deref().map(PathBuf::as_path), req)
+        });
     }
     Ok(())
 }
@@ -3045,6 +3660,58 @@ pub fn serve(addr: &str, home: PathBuf, web: Option<PathBuf>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn loopback(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    #[test]
+    fn host_allowed_accepts_the_exact_bound_address() {
+        let bound = loopback(7778);
+        assert!(host_allowed("127.0.0.1:7778", &bound));
+    }
+
+    #[test]
+    fn host_allowed_accepts_loopback_aliases_with_the_bound_port() {
+        let bound = loopback(7778);
+        assert!(host_allowed("localhost:7778", &bound));
+        assert!(host_allowed("127.0.0.1:7778", &bound));
+        let bound6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 7778));
+        assert!(host_allowed("[::1]:7778", &bound6));
+    }
+
+    #[test]
+    fn host_allowed_rejects_wrong_port_and_rebinding_hosts() {
+        let bound = loopback(7778);
+        assert!(!host_allowed("localhost:1234", &bound));
+        assert!(!host_allowed("evil.com", &bound));
+        assert!(!host_allowed("evil.com:7778", &bound));
+        assert!(!host_allowed("", &bound));
+    }
+
+    #[test]
+    fn host_allowed_rejects_loopback_aliases_when_bound_elsewhere() {
+        let bound = SocketAddr::from(([0, 0, 0, 0], 7778));
+        assert!(!host_allowed("localhost:7778", &bound));
+        assert!(host_allowed("0.0.0.0:7778", &bound));
+    }
+
+    #[test]
+    fn origin_allowed_strips_the_scheme_before_checking_the_host() {
+        let bound = loopback(7778);
+        assert!(origin_allowed("http://127.0.0.1:7778", &bound));
+        assert!(origin_allowed("http://localhost:7778", &bound));
+        assert!(!origin_allowed("http://evil.com:7778", &bound));
+        assert!(!origin_allowed("http://localhost:1234", &bound));
+    }
+
+    #[test]
+    fn check_bindable_allows_loopback_and_opted_in_non_loopback() {
+        assert!(check_bindable(&loopback(7778), false).is_ok());
+        let wide = SocketAddr::from(([0, 0, 0, 0], 7778));
+        assert!(check_bindable(&wide, false).is_err());
+        assert!(check_bindable(&wide, true).is_ok());
+    }
 
     #[test]
     fn trusted_proxy_matches_single_ips_and_cidrs() {
@@ -3074,6 +3741,14 @@ mod tests {
     }
 
     #[test]
+    fn webmanifest_files_get_the_manifest_mime_type() {
+        assert_eq!(
+            content_type(Path::new("manifest.webmanifest")),
+            "application/manifest+json"
+        );
+    }
+
+    #[test]
     fn pick_ready_waits_on_unmet_dependencies() {
         let dep = Task::new("p", "dep", "", Column::Review, 1.0);
         let mut blocked = Task::new("p", "blocked", "", Column::Ready, 2.0);
@@ -3081,7 +3756,7 @@ mod tests {
         let free_task = Task::new("p", "free", "", Column::Ready, 3.0);
         let ready = vec![((), blocked.clone()), ((), free_task.clone())];
         let done = HashSet::new();
-        let picked = pick_ready(ready, &done, 2, &mut Vec::new());
+        let picked = pick_ready(ready, &done, 2, &mut Vec::new(), |_| false);
         assert_eq!(picked.len(), 1);
         assert_eq!(picked[0].1.id, free_task.id);
     }
@@ -3092,7 +3767,7 @@ mod tests {
         let b = Task::new("p", "b", "", Column::Ready, 2.0);
         let ready = vec![((), a.clone()), ((), b.clone())];
         let done = HashSet::new();
-        let picked = pick_ready(ready, &done, 2, &mut Vec::new());
+        let picked = pick_ready(ready, &done, 2, &mut Vec::new(), |_| false);
         assert_eq!(picked.len(), 2);
     }
 
@@ -3103,7 +3778,7 @@ mod tests {
         t.depends_on = vec![dep.id.clone()];
         let mut done = HashSet::new();
         done.insert(dep.id.clone());
-        let picked = pick_ready(vec![((), t.clone())], &done, 1, &mut Vec::new());
+        let picked = pick_ready(vec![((), t.clone())], &done, 1, &mut Vec::new(), |_| false);
         assert_eq!(picked.len(), 1);
     }
 
@@ -3116,7 +3791,7 @@ mod tests {
                 ready.push((proj, Task::new("p", proj, "", Column::Ready, i as f64)));
             }
         }
-        let picked = pick_ready(ready, &done, 2, &mut Vec::new());
+        let picked = pick_ready(ready, &done, 2, &mut Vec::new(), |_| false);
         assert_eq!(picked.len(), 2);
         assert_ne!(picked[0].0, picked[1].0);
     }
@@ -3126,7 +3801,13 @@ mod tests {
         let mut t = Task::new("p", "t", "", Column::Ready, 1.0);
         t.touches = vec!["src/x.rs".into()];
         let mut running = vec![vec!["src/x.rs".to_string()]];
-        let picked = pick_ready(vec![((), t.clone())], &HashSet::new(), 1, &mut running);
+        let picked = pick_ready(
+            vec![((), t.clone())],
+            &HashSet::new(),
+            1,
+            &mut running,
+            |_| false,
+        );
         assert!(picked.is_empty(), "the running task touches the same file");
     }
 
@@ -3135,7 +3816,13 @@ mod tests {
         let mut t = Task::new("p", "t", "", Column::Ready, 1.0);
         t.touches = vec!["web/src/Board.tsx".into()];
         let mut running = vec![vec!["web/src".to_string()]];
-        let picked = pick_ready(vec![((), t.clone())], &HashSet::new(), 1, &mut running);
+        let picked = pick_ready(
+            vec![((), t.clone())],
+            &HashSet::new(),
+            1,
+            &mut running,
+            |_| false,
+        );
         assert!(picked.is_empty(), "web/src contains web/src/Board.tsx");
     }
 
@@ -3151,6 +3838,7 @@ mod tests {
             &HashSet::new(),
             2,
             &mut running,
+            |_| false,
         );
         assert_eq!(picked.len(), 1);
         assert_eq!(picked[0].1.id, free_task.id);
@@ -3160,7 +3848,13 @@ mod tests {
     fn pick_ready_runs_an_empty_touches_card_even_while_others_run() {
         let t = Task::new("p", "t", "", Column::Ready, 1.0);
         let mut running = vec![vec!["src/x.rs".to_string()]];
-        let picked = pick_ready(vec![((), t.clone())], &HashSet::new(), 1, &mut running);
+        let picked = pick_ready(
+            vec![((), t.clone())],
+            &HashSet::new(),
+            1,
+            &mut running,
+            |_| false,
+        );
         assert_eq!(picked.len(), 1);
     }
 
@@ -3169,14 +3863,77 @@ mod tests {
         let mut t = Task::new("p", "t", "", Column::Ready, 1.0);
         t.touches = vec!["src/x.rs".into()];
         let mut running = vec![vec!["src/x.rs".to_string()]];
-        let picked = pick_ready(vec![((), t.clone())], &HashSet::new(), 1, &mut running);
+        let picked = pick_ready(
+            vec![((), t.clone())],
+            &HashSet::new(),
+            1,
+            &mut running,
+            |_| false,
+        );
         assert!(picked.is_empty(), "held while src/x.rs is running");
 
         // The blocking task's column changed away from Running: the next
         // tick's running_touches no longer includes it.
         let mut running = Vec::new();
-        let picked = pick_ready(vec![((), t.clone())], &HashSet::new(), 1, &mut running);
+        let picked = pick_ready(
+            vec![((), t.clone())],
+            &HashSet::new(),
+            1,
+            &mut running,
+            |_| false,
+        );
         assert_eq!(picked.len(), 1);
+    }
+
+    #[test]
+    fn finish_mode_excludes_branchless_cards_entirely() {
+        let fresh = Task::new("p", "fresh", "", Column::Ready, 1.0);
+        let picked = pick_ready(
+            vec![((), fresh)],
+            &HashSet::new(),
+            1,
+            &mut Vec::new(),
+            |_| true,
+        );
+        assert!(picked.is_empty(), "no branch: excluded while finishing");
+    }
+
+    #[test]
+    fn finish_mode_runs_feedback_cards_before_branch_only_cards() {
+        let mut no_feedback = Task::new("p", "a", "", Column::Ready, 1.0);
+        no_feedback.branch = Some("a".into());
+        let mut feedback = Task::new("p", "b", "", Column::Ready, 2.0);
+        feedback.branch = Some("b".into());
+        feedback.feedback = Some("fix it".into());
+        let picked = pick_ready(
+            vec![((), no_feedback), ((), feedback.clone())],
+            &HashSet::new(),
+            2,
+            &mut Vec::new(),
+            |_| true,
+        );
+        assert_eq!(picked.len(), 2);
+        assert_eq!(picked[0].1.id, feedback.id, "feedback tier runs first");
+    }
+
+    #[test]
+    fn finish_mode_is_not_applied_when_the_project_is_not_finishing() {
+        let mut a = Task::new("p", "a", "", Column::Ready, 1.0);
+        let mut b = Task::new("q", "b", "", Column::Ready, 2.0);
+        a.branch = Some("a".into());
+        b.branch = None;
+        let picked = pick_ready(
+            vec![("p", a), ("q", b)],
+            &HashSet::new(),
+            2,
+            &mut Vec::new(),
+            |p: &&str| *p == "p",
+        );
+        assert_eq!(
+            picked.len(),
+            2,
+            "q is not in finish mode, so its branchless card still runs"
+        );
     }
 
     /// A server with one project (`p`) backed by a fresh board, under a
@@ -3379,6 +4136,63 @@ mod tests {
         let (_home, app) = test_app();
         let Fail(code, _) = fail(app.merge_task("nope"));
         assert_eq!(code, 404);
+    }
+
+    #[test]
+    fn groups_round_trip_members_and_spend() {
+        let (_home, app) = test_app();
+        let repo = crate::git::tests::temp_repo();
+        let p2 = app.reg.add(repo.path(), Some("other")).unwrap();
+        app.reg.spend(&p2.id, "run", 1.5).unwrap();
+
+        let (code, v) = app.handle(
+            &Method::Post,
+            "/api/groups",
+            &json!({ "name": "My Product", "projectIds": [p2.id] }).to_string(),
+        );
+        assert_eq!(code, 200, "{v}");
+        let gid = v["id"].as_str().unwrap().to_string();
+        assert_eq!(v["name"], "My Product");
+
+        let (code, v) = app.handle(&Method::Get, "/api/groups", "");
+        assert_eq!(code, 200);
+        let groups = v.as_array().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["projects"].as_array().unwrap().len(), 1);
+        assert!((groups[0]["spend24h"].as_f64().unwrap() - 1.5).abs() < 1e-9);
+
+        let (code, v) = app.handle(
+            &Method::Patch,
+            &format!("/api/groups/{gid}"),
+            &json!({ "name": "Renamed" }).to_string(),
+        );
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["name"], "Renamed");
+
+        // "p" (from test_app) can join the renamed group through the
+        // project-patch route, and leave it the same way.
+        let (code, v) = app.handle(
+            &Method::Patch,
+            "/api/projects/p",
+            &json!({ "groupId": gid }).to_string(),
+        );
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["groupId"], gid);
+        let (code, v) = app.handle(
+            &Method::Patch,
+            "/api/projects/p",
+            &json!({ "groupId": "" }).to_string(),
+        );
+        assert_eq!(code, 200, "{v}");
+        assert!(v["groupId"].is_null());
+
+        let (code, _) = app.handle(&Method::Delete, &format!("/api/groups/{gid}"), "");
+        assert_eq!(code, 200);
+        let (_, v) = app.handle(&Method::Get, "/api/groups", "");
+        assert!(v.as_array().unwrap().is_empty());
+        // The project stays registered, just without a group.
+        let still = app.reg.get(&p2.id).unwrap().unwrap();
+        assert_eq!(still.group_id, None);
     }
 
     #[test]

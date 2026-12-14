@@ -11,26 +11,25 @@
 -- (CREATE TABLE IF NOT EXISTS), so applying this file first is optional,
 -- not required, before pointing harn at a fresh database.
 
+-- A product that spans several separate git repos (not a monorepo):
+-- a name, an optional non-git parent folder, and the shared context files
+-- (JSON array of file names) agents working on member projects should read.
+CREATE TABLE IF NOT EXISTS groups (
+    id            TEXT PRIMARY KEY,
+    name          TEXT NOT NULL,
+    root          TEXT,
+    context_files TEXT NOT NULL DEFAULT '[]'
+);
+
 CREATE TABLE IF NOT EXISTS projects (
     id       TEXT PRIMARY KEY,
     name     TEXT NOT NULL,
     path     TEXT NOT NULL,
-    group_id TEXT
+    group_id TEXT REFERENCES groups (id) ON DELETE SET NULL
 );
 
--- Added after the `projects` table above first shipped; existing
--- deployments need the column added explicitly.
-ALTER TABLE projects ADD COLUMN IF NOT EXISTS group_id TEXT;
-
--- A set of projects sharing read-only context files under `root` (see
--- `projects::Group`).
-CREATE TABLE IF NOT EXISTS groups (
-    id            TEXT PRIMARY KEY,
-    name          TEXT NOT NULL,
-    root          TEXT NOT NULL,
-    -- JSON array of paths relative to `root`.
-    context_files TEXT NOT NULL DEFAULT '[]'
-);
+-- A project registered before groups existed has no group_id column yet.
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS group_id TEXT REFERENCES groups (id) ON DELETE SET NULL;
 
 -- A single row (id = 1): server-wide settings, same shape as settings.json.
 CREATE TABLE IF NOT EXISTS settings (

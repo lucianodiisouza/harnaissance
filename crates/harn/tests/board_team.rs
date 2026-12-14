@@ -1,5 +1,6 @@
 //! The board as a team's work list: card numbers, priority, epics, the
 //! project's card prefix, and the order the worker takes cards in.
+#![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

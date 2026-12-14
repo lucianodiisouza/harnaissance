@@ -1,5 +1,10 @@
-// Minimal push service worker: shows the payload's notification and
-// focuses/opens the app on click. Offline/install behavior is out of scope.
+// Serves two purposes: meeting PWA install criteria (install/activate/fetch,
+// none of which cache or intercept anything) and showing push notifications
+// sent by the backend, focusing/opening the app on click.
+self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
+self.addEventListener("fetch", () => {});
+
 self.addEventListener("push", (event) => {
   let data = { title: "harn", body: "" };
   try {

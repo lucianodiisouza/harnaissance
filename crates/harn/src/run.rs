@@ -127,14 +127,19 @@ fn shared_context(reg: &Registry, root: &Path) -> Vec<(String, String)> {
     else {
         return Vec::new();
     };
-    let Some(group) = reg.group_for(&project).unwrap_or(None) else {
+    let Some(group_root) = project
+        .group_id
+        .as_deref()
+        .and_then(|g| reg.get_group(g).unwrap_or(None))
+        .and_then(|g| g.root.map(|r| (r, g.context_files)))
+    else {
         return Vec::new();
     };
-    group
-        .context_files
+    let (group_root, context_files) = group_root;
+    context_files
         .iter()
         .filter_map(|f| {
-            let content = std::fs::read_to_string(group.root.join(f)).ok()?;
+            let content = std::fs::read_to_string(group_root.join(f)).ok()?;
             Some((f.clone(), content))
         })
         .collect()
