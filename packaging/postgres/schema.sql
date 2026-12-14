@@ -53,6 +53,10 @@ CREATE TABLE IF NOT EXISTS settings (
 ALTER TABLE settings ADD COLUMN IF NOT EXISTS proxy_settings TEXT NOT NULL DEFAULT '{}';
 ALTER TABLE settings ADD COLUMN IF NOT EXISTS oidc_settings TEXT NOT NULL DEFAULT '{}';
 
+-- The daily digest push: whether it is on, and the local hour (0-23) it goes out.
+ALTER TABLE settings ADD COLUMN IF NOT EXISTS digest_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE settings ADD COLUMN IF NOT EXISTS digest_hour SMALLINT NOT NULL DEFAULT 8;
+
 CREATE TABLE IF NOT EXISTS spend (
     id      BIGSERIAL PRIMARY KEY,
     ts      BIGINT NOT NULL,

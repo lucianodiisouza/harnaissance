@@ -613,7 +613,7 @@ impl Registry {
             }
             Backend::Postgres(client) => {
                 let row = client.lock().unwrap().query_opt(
-                    "SELECT max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings, oidc_settings \
+                    "SELECT max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings, oidc_settings, digest_enabled, digest_hour \
                      FROM settings WHERE id = 1",
                     &[],
                 )?;
@@ -633,6 +633,8 @@ impl Registry {
                             proxy: serde_json::from_str(&r.get::<_, String>(5)).unwrap_or_default(),
                             oidc: serde_json::from_str(&r.get::<_, String>(6)).unwrap_or_default(),
                         },
+                        digest_enabled: r.get(7),
+                        digest_hour: r.get::<_, i16>(8) as u8,
                     },
                     None => Settings::default(),
                 })
@@ -667,10 +669,10 @@ impl Registry {
                 let proxy = serde_json::to_string(&s.auth.proxy)?;
                 let oidc = serde_json::to_string(&s.auth.oidc)?;
                 client.lock().unwrap().execute(
-                    "INSERT INTO settings (id, max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings, oidc_settings) \
-                     VALUES (1, $1, $2, $3, $4, $5, $6, $7) \
+                    "INSERT INTO settings (id, max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings, oidc_settings, digest_enabled, digest_hour) \
+                     VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9) \
                      ON CONFLICT (id) DO UPDATE SET max_parallel = $1, daily_budget_usd = $2, \
-                     auth_mode = $3, require_totp = $4, session_hours = $5, proxy_settings = $6, oidc_settings = $7",
+                     auth_mode = $3, require_totp = $4, session_hours = $5, proxy_settings = $6, oidc_settings = $7, digest_enabled = $8, digest_hour = $9",
                     &[
                         &(s.max_parallel as i32),
                         &s.daily_budget_usd,
@@ -679,6 +681,8 @@ impl Registry {
                         &(s.auth.session_hours as i64),
                         &proxy,
                         &oidc,
+                        &s.digest_enabled,
+                        &(s.digest_hour as i16),
                     ],
                 )?;
                 Ok(())
@@ -1126,5 +1130,23 @@ mod tests {
             reg.spent_since_day_before(now + DAY_MS + 1000).unwrap(),
             0.0
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn digest_settings_persist_postgres() {
+        let Some((_home, reg)) = postgres_registry() else {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        };
+        reg.save_settings(&Settings {
+            digest_enabled: true,
+            digest_hour: 6,
+            ..Settings::default()
+        })
+        .unwrap();
+        let s = reg.settings().unwrap();
+        assert!(s.digest_enabled);
+        assert_eq!(s.digest_hour, 6);
     }
 }
