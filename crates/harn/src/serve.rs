@@ -685,27 +685,36 @@ impl App {
             }
             *last = std::time::Instant::now();
         }
-        let _g = self.lock.lock().unwrap();
-        for p in self.reg.list()? {
-            let board = Board::open(&p.path);
-            let mut changed = false;
-            for mut t in board.list()? {
-                if t.column != Column::Review {
-                    continue;
-                }
-                let Some(url) = t.pr_url.clone() else {
-                    continue;
-                };
-                let Ok(state) = gh::pr_state(&p.path, &url) else {
-                    continue;
-                };
-                if state == "MERGED" {
-                    complete_via_pr(&p, &board, &mut t)?;
-                    changed = true;
+        // List the candidates under the lock, ask GitHub without it (each
+        // call is a network round trip), then lock again per card.
+        let mut candidates = Vec::new();
+        {
+            let _g = self.lock.lock().unwrap();
+            for p in self.reg.list()? {
+                match Board::open(&p.path).list() {
+                    Ok(tasks) => candidates.extend(tasks.into_iter().filter_map(|t| {
+                        let url = t.pr_url.clone()?;
+                        (t.column == Column::Review).then(|| (p.clone(), t.id, url))
+                    })),
+                    Err(e) => eprintln!("harn serve: checking PRs of {}: {e:#}", p.name),
                 }
             }
-            if changed {
-                close_epics(&board);
+        }
+        for (p, id, url) in candidates {
+            if !matches!(gh::pr_state(&p.path, &url), Ok(s) if s == "MERGED") {
+                continue;
+            }
+            let _g = self.lock.lock().unwrap();
+            let board = Board::open(&p.path);
+            let Ok(Some(mut t)) = board.get(&id) else {
+                continue;
+            };
+            if t.column != Column::Review || t.pr_url.as_deref() != Some(url.as_str()) {
+                continue;
+            }
+            match complete_via_pr(&p, &board, &mut t) {
+                Ok(()) => close_epics(&board),
+                Err(e) => eprintln!("harn serve: landing {id} after its PR merged: {e:#}"),
             }
         }
         Ok(())
@@ -3183,6 +3192,41 @@ impl App {
             let _ = self.start_push(&p);
         }
         Ok(json!({ "task": t, "head": head, "checkout": landed.checkout_note() }))
+    }
+
+    /// Pushes the card's branch and opens a pull request for it, instead of
+    /// merging locally.
+    fn open_pr(&self, id: &str) -> Reply {
+        // Push and `gh` are network calls: run them without the lock.
+        let (p, branch, title, body) = {
+            let _g = self.lock.lock().unwrap();
+            let (p, _board, t) = self.task(id)?;
+            if t.column != Column::Review {
+                return Err(conflict("only tasks in review can get a pull request"));
+            }
+            if t.pr_url.is_some() {
+                return Err(conflict("this task already has a pull request"));
+            }
+            let branch = t.branch.clone().ok_or_else(|| conflict("no branch"))?;
+            (p, branch, t.title.clone(), t.body.clone())
+        };
+        git::push(&p.path, &branch).map_err(|e| conflict(format!("{e:#}")))?;
+        let url = gh::create_pr(&p.path, &branch, &title, &body)
+            .map_err(|e| conflict(format!("{e:#}")))?;
+        let _g = self.lock.lock().unwrap();
+        let (_p, board, mut t) = self.task(id)?;
+        if t.column != Column::Review || t.pr_url.is_some() {
+            return Err(conflict(
+                "the task changed while its pull request was opened",
+            ));
+        }
+        t.pr_url = Some(url.clone());
+        board.save(&mut t)?;
+        board.post(
+            id,
+            &ChatEntry::new("harn", "status", format!("Opened a pull request: {url}")),
+        )?;
+        Ok(json!({ "task": t, "url": url }))
     }
 
     /// Autopilot's attempt to land an approved card: merges it, and on

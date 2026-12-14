@@ -71,7 +71,7 @@ A role is not a persona: it is what the agent gets and may do. Profiles live in 
 - ✅ Spending limits: a cost cap per card (`max_cost_usd`) and a budget for the last 24 hours (Settings)
 - ✅ Usage limits: a card that hits the provider's limit goes back to Ready and the worker waits for the reset (or backs off 15, 30, 60 minutes)
 - ✅ A server restart puts autopilot cards back in Ready instead of Failed
-- ⬜ Land as a pull request instead of a local merge (`land = "pr"`)
+- ✅ Land as a pull request instead of a local merge (`land = "pr"`)
 - ⬜ A goal for the project chat to break into cards on a schedule, so the backlog refills itself
 - ⬜ Run as a service (launchd on macOS, systemd on a VPS) and keep the Mac awake while cards run
 - ⬜ A push notification when something needs a person; a morning summary of the night
