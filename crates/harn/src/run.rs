@@ -13,6 +13,7 @@ use crate::config::Config;
 use crate::context;
 use crate::git;
 use crate::index;
+use crate::projects::Registry;
 use crate::runlog::RunLog;
 use crate::slug::slugify;
 
@@ -113,22 +114,56 @@ pub struct Started {
     pub log: PathBuf,
 }
 
+/// Already-read `(label, content)` blocks for the group the project rooted
+/// at `root` belongs to, if any: every file in `context_files` that still
+/// exists under the group's root, labeled by its path there. Missing or
+/// unreadable files are skipped rather than failing the run.
+fn shared_context(reg: &Registry, root: &Path) -> Vec<(String, String)> {
+    let Some(project) = reg
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|p| p.path == root)
+    else {
+        return Vec::new();
+    };
+    let Some(group_root) = project
+        .group_id
+        .as_deref()
+        .and_then(|g| reg.get_group(g).unwrap_or(None))
+        .and_then(|g| g.root.map(|r| (r, g.context_files)))
+    else {
+        return Vec::new();
+    };
+    let (group_root, context_files) = group_root;
+    context_files
+        .iter()
+        .filter_map(|f| {
+            let content = std::fs::read_to_string(group_root.join(f)).ok()?;
+            Some((f.clone(), content))
+        })
+        .collect()
+}
+
 /// Runs `task` in the repo containing `cwd`. `base` is the revision the task
 /// branch starts from (defaults to HEAD when `None`). Progress goes to stderr.
 pub fn run(cwd: &Path, task: &str, cfg: &Config, base: Option<&str>) -> Result<Summary> {
-    run_observed(cwd, task, cfg, base, None, &mut |_| {})
+    run_observed(cwd, task, cfg, base, None, None, &mut |_| {})
 }
 
 /// Like [`run`], calling `on_start` once the branch and run log exist, so a
 /// caller (the board) can link to the run while it happens. With `existing`,
 /// the run continues on that worktree and branch instead of making new ones
-/// (a change request on work already done).
+/// (a change request on work already done). `reg`, when given, is used to
+/// find the group `cwd`'s project belongs to, if any, so the group's shared
+/// context files are included.
 pub fn run_observed(
     cwd: &Path,
     task: &str,
     cfg: &Config,
     base: Option<&str>,
     existing: Option<&git::Worktree>,
+    reg: Option<&Registry>,
     on_start: &mut dyn FnMut(&Started),
 ) -> Result<Summary> {
     let root = git::repo_root(cwd)?;
@@ -157,11 +192,15 @@ pub fn run_observed(
         .as_ref()
         .map(|r| r.skills.clone())
         .unwrap_or_default();
-    let ctx = context::build_with(&wt.path, task, &skills);
+    let shared = reg.map(|r| shared_context(r, &root)).unwrap_or_default();
+    let ctx = context::build_with(&wt.path, task, &skills, &shared);
     eprintln!("harn: branch {} in {}", wt.branch, wt.path.display());
     if !ctx.files.is_empty() {
         let names: Vec<String> = ctx.files.iter().map(|p| p.display().to_string()).collect();
         eprintln!("harn: context {}", names.join(", "));
+    }
+    if !ctx.shared.is_empty() {
+        eprintln!("harn: shared context {}", ctx.shared.join(", "));
     }
     let review_cfg = if cfg.review.enabled {
         Some(cfg.for_agent(&cfg.review.agent)?)
@@ -177,6 +216,7 @@ pub fn run_observed(
             "worktree": wt.path,
             "continued": existing.is_some(),
             "context_files": ctx.files,
+            "shared_context_files": ctx.shared,
             "context_bytes": ctx.text.len(),
             "index_md_bytes": map_bytes,
             "checks": cfg.checks,

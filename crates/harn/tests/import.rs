@@ -138,7 +138,7 @@ fn adding_a_group_registers_every_repo_and_lets_one_leave() {
         json!({ "root": product, "name": "Product", "repos": [web, api] }),
     );
     assert_eq!(code, 200, "{r}");
-    assert_eq!(r["group"]["id"], "product");
+    assert_eq!(r["id"], "product");
     let members = r["projects"].as_array().unwrap();
     assert_eq!(members.len(), 2);
     assert!(members.iter().all(|p| p["groupId"] == "product"));
@@ -155,7 +155,7 @@ fn adding_a_group_registers_every_repo_and_lets_one_leave() {
         &app,
         Method::Patch,
         &format!("/api/projects/{web_id}"),
-        json!({ "groupId": null }),
+        json!({ "groupId": "" }),
     );
     assert_eq!(code, 200, "{left}");
     assert!(left["groupId"].is_null());

@@ -4,7 +4,9 @@
   "version": "0.0.1",
   "type": "module",
   "scripts": {
+    "predev": "node scripts/make-icons.cjs",
     "dev": "vite",
+    "prebuild": "node scripts/make-icons.cjs",
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b"
   },
