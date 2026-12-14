@@ -1,0 +1,95 @@
+.logs-settings {
+  display: grid;
+  gap: 14px;
+}
+
+.logs-bar,
+.logs-filter,
+.log-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.logs-bar {
+  margin: 18px 0 10px;
+}
+
+.logs-filter {
+  margin-bottom: 12px;
+}
+
+.logs-filter input {
+  max-width: 320px;
+}
+
+.logs-bar .spacer,
+.log-row .spacer {
+  flex: 1;
+}
+
+.log-group {
+  display: grid;
+  gap: 8px;
+}
+
+.log-group.muted-group {
+  opacity: 0.6;
+}
+
+.log-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.log-msg {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.log-meta {
+  white-space: nowrap;
+}
+
+.log-detail {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+}
+
+.log-detail pre {
+  width: 100%;
+  max-height: 420px;
+  overflow: auto;
+}
+
+.server-lines {
+  display: grid;
+  gap: 10px;
+}
+
+.server-log {
+  margin: 0;
+  max-height: 60vh;
+  overflow: auto;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.server-log .line-error {
+  color: var(--bad, #b42318);
+}

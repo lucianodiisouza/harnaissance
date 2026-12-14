@@ -128,6 +128,7 @@ fn setup_login_and_logout() {
             cookie: Some(&cookie),
             csrf: None,
             bearer: None,
+            ..Auth::default()
         },
     );
     assert_eq!(code, 200);
@@ -142,6 +143,7 @@ fn setup_login_and_logout() {
             cookie: Some(&cookie),
             csrf: None,
             bearer: None,
+            ..Auth::default()
         },
     );
     assert_eq!(code, 403);
@@ -156,6 +158,7 @@ fn setup_login_and_logout() {
             cookie: Some(&cookie),
             csrf: Some("garbage"),
             bearer: None,
+            ..Auth::default()
         },
     );
     assert_eq!(code, 403);
@@ -170,6 +173,7 @@ fn setup_login_and_logout() {
             cookie: Some(&cookie),
             csrf: Some(&csrf),
             bearer: None,
+            ..Auth::default()
         },
     );
     assert_eq!(code, 200);
@@ -183,6 +187,7 @@ fn setup_login_and_logout() {
             cookie: Some(&cookie),
             csrf: Some(&csrf),
             bearer: None,
+            ..Auth::default()
         },
     );
     assert_eq!(code, 200);
@@ -195,6 +200,7 @@ fn setup_login_and_logout() {
             cookie: Some(&cookie),
             csrf: None,
             bearer: None,
+            ..Auth::default()
         },
     );
     assert_eq!(code, 401, "the old cookie no longer works");
@@ -287,6 +293,7 @@ fn an_api_token_authenticates_like_a_session_until_it_is_revoked() {
         cookie: Some(&cookie),
         csrf: Some(&csrf),
         bearer: None,
+        ..Auth::default()
     };
 
     // Creating a token needs a session, same as any other mutating route.
@@ -304,7 +311,7 @@ fn an_api_token_authenticates_like_a_session_until_it_is_revoked() {
         Method::Post,
         "/api/auth/tokens",
         json!({ "name": "ci" }),
-        session,
+        session.clone(),
     );
     assert_eq!(code, 200);
     let id = v["id"].as_str().unwrap().to_string();
@@ -312,7 +319,13 @@ fn an_api_token_authenticates_like_a_session_until_it_is_revoked() {
     assert!(raw.starts_with("harn_"));
 
     // The listing never shows the raw token or its hash.
-    let (code, v) = call(&app, Method::Get, "/api/auth/tokens", Value::Null, session);
+    let (code, v) = call(
+        &app,
+        Method::Get,
+        "/api/auth/tokens",
+        Value::Null,
+        session.clone(),
+    );
     assert_eq!(code, 200);
     assert_eq!(v[0]["id"], json!(id));
     assert!(v[0].get("token").is_none());
@@ -328,6 +341,7 @@ fn an_api_token_authenticates_like_a_session_until_it_is_revoked() {
             cookie: None,
             csrf: None,
             bearer: Some(&raw),
+            ..Auth::default()
         },
     );
     assert_eq!(code, 200);
@@ -342,6 +356,7 @@ fn an_api_token_authenticates_like_a_session_until_it_is_revoked() {
             cookie: None,
             csrf: None,
             bearer: Some(&raw),
+            ..Auth::default()
         },
     );
     assert_eq!(code, 200);
@@ -356,6 +371,7 @@ fn an_api_token_authenticates_like_a_session_until_it_is_revoked() {
             cookie: None,
             csrf: None,
             bearer: Some("harn_nope"),
+            ..Auth::default()
         },
     );
     assert_eq!(code, 401);
@@ -378,6 +394,7 @@ fn an_api_token_authenticates_like_a_session_until_it_is_revoked() {
             cookie: None,
             csrf: None,
             bearer: Some(&raw),
+            ..Auth::default()
         },
     );
     assert_eq!(code, 401, "the revoked token no longer authenticates");

@@ -3,6 +3,7 @@
 //! `max_parallel` agents at once across all projects.
 
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,6 +17,7 @@ use crate::agent;
 use crate::assistant::{self, Action, Sessions};
 use crate::board::{self, Board, ChatEntry, Column, Kind, Source, Task};
 use crate::config::{self, Config};
+use crate::errlog;
 use crate::git;
 use crate::inbox;
 use crate::land;
@@ -44,6 +46,9 @@ pub struct App {
     pub reg: Registry,
     /// Serializes every read-modify-write of task files.
     lock: Mutex<()>,
+    /// One gate per project id: two cards of a project never land at once.
+    /// Held across the checks, so it is never taken while holding `lock`.
+    landing: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Ids of tasks whose agent is running in this process.
     running: Mutex<HashSet<String>>,
     /// What each answering chat session or planning card is doing, by id.
@@ -67,6 +72,8 @@ pub struct App {
     pushes: Mutex<HashMap<String, PushRun>>,
     /// Holds the machine awake while `running` is non-empty.
     power: Mutex<crate::power::Hold>,
+    /// Whether this server was started with `--insecure-no-auth`.
+    insecure: std::sync::OnceLock<bool>,
     /// GitHub's state of each card's PR, cached for a short TTL.
     inbox: inbox::Cache,
     /// Logged-in sessions, by opaque session id. In memory only: restarting
@@ -74,7 +81,20 @@ pub struct App {
     sessions: Mutex<HashMap<String, Session>>,
     /// Consecutive failed logins, by lowercased username, for backoff.
     login_attempts: Mutex<HashMap<String, LoginAttempts>>,
+    /// Cloudflare Access's JWKS for `AuthMode::Proxy`, cached by team
+    /// domain for [`CF_JWKS_TTL`] so every request does not refetch it.
+    cf_jwks: Mutex<Option<CfJwks>>,
 }
+
+/// A cached Cloudflare Access JWKS, keyed by the team domain it came from.
+struct CfJwks {
+    team_domain: String,
+    json: String,
+    fetched_at: std::time::Instant,
+}
+
+/// How long a fetched Cloudflare Access JWKS is trusted before refetching.
+const CF_JWKS_TTL: Duration = Duration::from_secs(3600);
 
 /// A logged-in session: who, its CSRF value (double-submit), and when it
 /// expires (epoch ms).
@@ -102,14 +122,30 @@ fn login_backoff_secs(failures: u32) -> u64 {
     1u64 << (failures - LOGIN_BACKOFF_THRESHOLD).min(6)
 }
 
-/// The request's `Cookie`, `X-CSRF-Token` and `Authorization` headers, as
-/// seen by `respond()`.
-#[derive(Debug, Default, Clone, Copy)]
+/// The request's `Cookie`, `X-CSRF-Token` and `Authorization` headers, plus
+/// what `AuthMode::Proxy` needs, as seen by `respond()`.
+#[derive(Debug, Default, Clone)]
 pub struct Auth<'a> {
     pub cookie: Option<&'a str>,
     pub csrf: Option<&'a str>,
     /// The token after `Bearer `, not the whole header.
     pub bearer: Option<&'a str>,
+    /// Every request header, lowercased by name. `AuthMode::Proxy`'s
+    /// identity header name is configurable (per project settings), and
+    /// Cloudflare Access's `Cf-Access-Jwt-Assertion` is only read in that
+    /// mode, so both are looked up here rather than pulled out eagerly.
+    pub headers: HashMap<String, String>,
+    /// The connecting peer's address, for `AuthMode::Proxy`'s trusted-proxy
+    /// check. `None` for a caller that does not go through a real socket
+    /// (tests, `App::handle`).
+    pub peer: Option<std::net::IpAddr>,
+}
+
+impl Auth<'_> {
+    /// A request header's value, by name, case-insensitively.
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(&name.to_lowercase()).map(String::as_str)
+    }
 }
 
 /// A project's push to its remote: running now, or how the last one ended.
@@ -199,6 +235,7 @@ impl App {
         let app = Arc::new(Self {
             reg: Registry::new(home),
             lock: Mutex::new(()),
+            landing: Mutex::new(HashMap::new()),
             running: Mutex::new(HashSet::new()),
             live: Mutex::new(HashMap::new()),
             drafts: Mutex::new(HashMap::new()),
@@ -212,9 +249,11 @@ impl App {
             this: std::sync::OnceLock::new(),
             pushes: Mutex::new(HashMap::new()),
             power: Mutex::new(crate::power::Hold::default()),
+            insecure: std::sync::OnceLock::new(),
             inbox: inbox::Cache::default(),
             sessions: Mutex::new(HashMap::new()),
             login_attempts: Mutex::new(HashMap::new()),
+            cf_jwks: Mutex::new(None),
         });
         let _ = app.this.set(Arc::downgrade(&app));
         app
@@ -387,10 +426,16 @@ impl App {
 
     pub fn tick(self: &Arc<Self>) -> Result<usize> {
         self.restart_when_idle();
+        if let Err(e) = self.file_errors() {
+            eprintln!("harn serve: filing error cards: {e:#}");
+        }
         if self.hold()?.is_some() {
             return Ok(0);
         }
-        self.check_goals()?;
+        let review_only = self.reg.review_only();
+        if !review_only {
+            self.check_goals()?;
+        }
         self.check_land_retries()?;
         let max = self.reg.settings()?.max_parallel as usize;
         let free = max.saturating_sub(self.running.lock().unwrap().len());
@@ -410,7 +455,7 @@ impl App {
             let mut finishing: HashMap<String, bool> = HashMap::new();
             for p in self.reg.list()? {
                 let cfg = Config::load(&p.path).ok();
-                let auto_plan = cfg.as_ref().is_some_and(|c| c.autopilot.plan);
+                let auto_plan = !review_only && cfg.as_ref().is_some_and(|c| c.autopilot.plan);
                 let limits = cfg.map(|c| c.limits).unwrap_or_default();
                 let finish = self.finish_active(&limits, now);
                 finishing.insert(p.id.clone(), finish);
@@ -429,7 +474,9 @@ impl App {
                         running_touches.push(t.touches.clone());
                     }
                     if t.column == Column::Ready && !t.is_epic() {
-                        ready.push((p.clone(), t));
+                        if !review_only || is_rework(&t) {
+                            ready.push((p.clone(), t));
+                        }
                     } else if auto_plan && !finish && unplanned(&t, &epics) {
                         backlog.push((p.clone(), t));
                     }
@@ -537,7 +584,7 @@ impl App {
             return;
         }
         self.set_update("restarting", "Restarting");
-        eprintln!("harn serve: restarting");
+        errlog::info("restarting");
         if let Err(e) = update::restart() {
             self.fail_update(&e);
         }
@@ -551,6 +598,7 @@ impl App {
     }
 
     fn fail_update(&self, e: &anyhow::Error) {
+        errlog::error_of("update", e);
         let text = format!("{e:#}");
         let mut lines = text.lines();
         let mut u = self.update.lock().unwrap();
@@ -567,8 +615,126 @@ impl App {
             "version": version.as_ref().map(|v| &v.0),
             "dirty": version.as_ref().is_some_and(|v| v.1),
             "paused": self.reg.paused(),
+            "reviewOnly": self.reg.review_only(),
             "update": *self.update.lock().unwrap(),
+            "insecureNoAuth": *self.insecure.get().unwrap_or(&false),
         }))
+    }
+
+    /// The error groups, the server's last lines, and where cards go.
+    fn errors(&self) -> Reply {
+        let Some(log) = errlog::get() else {
+            return Ok(
+                json!({ "groups": [], "lines": [], "settings": errlog::CardSettings::default(), "project": null }),
+            );
+        };
+        let groups: Vec<Value> = log
+            .groups()
+            .into_iter()
+            .map(|g| {
+                let card = g.card.as_deref().and_then(|id| self.find(id).ok().flatten());
+                let mut v = json!(g);
+                v["cardState"] = match card {
+                    Some((p, _, t)) => json!({ "project": p.id, "number": t.number, "column": t.column, "title": t.title }),
+                    None => Value::Null,
+                };
+                v
+            })
+            .collect();
+        let settings = log.card_settings();
+        Ok(json!({
+            "groups": groups,
+            "lines": log.lines(),
+            "settings": settings,
+            "project": self.error_project(&settings).map(|p| p.id),
+        }))
+    }
+
+    /// The project harn's own errors are filed in.
+    fn error_project(&self, s: &errlog::CardSettings) -> Option<Project> {
+        let list = self.reg.list().ok()?;
+        if let Some(id) = &s.project {
+            return list.into_iter().find(|p| &p.id == id);
+        }
+        let repo = update::Source::of_this_binary()?.repo;
+        let repo = repo.canonicalize().unwrap_or(repo);
+        list.into_iter()
+            .find(|p| p.path.canonicalize().ok().as_deref() == Some(repo.as_path()))
+    }
+
+    /// Files a card for every error group that needs one.
+    fn file_errors(&self) -> Result<()> {
+        let Some(log) = errlog::get() else {
+            return Ok(());
+        };
+        if log.card_settings().column == "off" {
+            return Ok(());
+        }
+        for g in log.groups() {
+            if g.muted {
+                continue;
+            }
+            if errlog::needs_card(&g, self.card_open(g.card.as_deref())) {
+                if let Err(e) = self.file_error(&g.id, false) {
+                    eprintln!("harn serve: filing a card for error {}: {}", g.id, e.1);
+                    // No project to file in: try again on the next error.
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn card_open(&self, id: Option<&str>) -> bool {
+        id.and_then(|id| self.find(id).ok().flatten())
+            .is_some_and(|(_, _, t)| t.column != Column::Done)
+    }
+
+    /// Files a card for one error group. `forced` files one even when its
+    /// card is still open, muted, or cards are off (the Logs page's button).
+    fn file_error(&self, id: &str, forced: bool) -> std::result::Result<(), Fail> {
+        let log = errlog::get().ok_or_else(not_found)?;
+        let g = log
+            .groups()
+            .into_iter()
+            .find(|g| g.id == id)
+            .ok_or_else(not_found)?;
+        let settings = log.card_settings();
+        let p = self
+            .error_project(&settings)
+            .ok_or_else(|| conflict("no project to file harn's errors in: register harn's own checkout as a project, or pick one on the Logs page"))?;
+        let open = self.card_open(g.card.as_deref());
+        if !forced && !errlog::needs_card(&g, open) {
+            return Ok(());
+        }
+        if forced && open {
+            return Err(conflict("this error already has an open card"));
+        }
+        let column = if settings.column == "ready" {
+            "ready"
+        } else {
+            "backlog"
+        };
+        let (title, body) = errlog::card_text(&g, g.card.is_some());
+        let t = self.create_task(
+            &json!({
+                "project": p.id,
+                "title": title,
+                "body": body,
+                "column": column,
+                "priority": 1,
+                "source": { "kind": "errlog", "externalId": g.id, "url": format!("#/logs/{}", g.id) },
+            })
+            .to_string(),
+        )?;
+        let card = t["id"].as_str().unwrap_or_default().to_string();
+        let now = crate::runlog::now_ms() as u64;
+        log.update(id, |g| {
+            g.card = Some(card.clone());
+            g.filed_at = Some(now);
+        })?;
+        errlog::info(format!("filed error {id} as card {card}"));
+        Ok(())
     }
 
     fn check_update(&self) -> Reply {
@@ -1283,7 +1449,14 @@ impl App {
         let mut headers = Vec::new();
         match self.route(method, url, body, &auth, &mut headers) {
             Ok(v) => (200, v, headers),
-            Err(Fail(code, msg)) => (code, json!({ "error": msg }), headers),
+            Err(Fail(code, msg)) => {
+                if code >= 500 && code != 502 {
+                    let (m, d) = errlog::split(&msg);
+                    let path = url.split('?').next().unwrap_or(url);
+                    errlog::error("http", m, &format!("{method} {path} → {code}\n{d}"));
+                }
+                (code, json!({ "error": msg }), headers)
+            }
         }
     }
 
@@ -1329,6 +1502,12 @@ impl App {
                 }
             }
         }
+        if settings.auth.mode == AuthMode::Proxy
+            && !open_route
+            && self.proxy_identity(auth, &settings.auth.proxy).is_none()
+        {
+            return Err(Fail(401, "login required".into()));
+        }
 
         match (method, seg.as_slice()) {
             (Post, ["api", "auth", "setup"]) => self.auth_setup(body),
@@ -1340,8 +1519,45 @@ impl App {
             (Get, ["api", "projects"]) => self.projects(),
             (Post, ["api", "projects"]) => self.add_project(body),
             (Post, ["api", "projects", "inspect"]) => self.inspect_project(body),
+            (Patch, ["api", "projects", id]) => self.patch_project(id, body),
             (Delete, ["api", "projects", id]) => {
                 if self.reg.remove(id)? {
+                    Ok(json!({ "ok": true }))
+                } else {
+                    Err(not_found())
+                }
+            }
+            (Get, ["api", "groups"]) => self.groups(),
+            (Get, ["api", "sidebar"]) => Ok(json!(crate::sidebar::load(self.reg.home()))),
+            (Put, ["api", "sidebar"]) => {
+                let prefs: crate::sidebar::Prefs = parse(body)?;
+                let projects: Vec<String> = self.reg.list()?.into_iter().map(|p| p.id).collect();
+                let groups: Vec<String> =
+                    self.reg.list_groups()?.into_iter().map(|g| g.id).collect();
+                Ok(json!(crate::sidebar::save(
+                    self.reg.home(),
+                    prefs,
+                    &projects,
+                    &groups
+                )?))
+            }
+            (Get, ["api", "projects", id, "overview"]) => {
+                let p = self.project(id)?;
+                let now = crate::runlog::now_ms() as u64;
+                let spend = self
+                    .reg
+                    .spent_since_day_before_by(std::slice::from_ref(&p.id), now)?;
+                let knobs = Config::load(&p.path).ok().map(|c| c.knobs());
+                let group = match &p.group_id {
+                    Some(g) => self.reg.get_group(g)?,
+                    None => None,
+                };
+                Ok(json!({ "spend24h": spend, "knobs": knobs, "group": group }))
+            }
+            (Post, ["api", "groups"]) => self.add_group(body),
+            (Patch, ["api", "groups", id]) => self.patch_group(id, body),
+            (Delete, ["api", "groups", id]) => {
+                if self.reg.remove_group(id)? {
                     Ok(json!({ "ok": true }))
                 } else {
                     Err(not_found())
@@ -1424,15 +1640,74 @@ impl App {
                     "spent24h": self.reg.spent_since_day_before(now)?,
                     "dailyBudgetUsd": settings.daily_budget_usd,
                     "running": self.running.lock().unwrap().len(),
+                    "reviewOnly": self.reg.review_only(),
                     "maxParallel": settings.max_parallel,
                 }))
             }
             (Get, ["api", "server"]) => self.server_info(),
+            (Get, ["api", "errors"]) => self.errors(),
+            (Post, ["api", "errors"]) => {
+                #[derive(Deserialize)]
+                struct B {
+                    message: String,
+                    #[serde(default)]
+                    detail: String,
+                    #[serde(default)]
+                    source: Option<String>,
+                }
+                let b: B = parse(body)?;
+                if b.message.trim().is_empty() {
+                    return Err(bad("message is required"));
+                }
+                let src = b.source.unwrap_or_else(|| "web".into());
+                if !src.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || src.len() > 20 {
+                    return Err(bad("bad source"));
+                }
+                errlog::error(&src, b.message.trim(), &b.detail);
+                Ok(json!({ "ok": true }))
+            }
+            (Delete, ["api", "errors"]) => {
+                errlog::get().ok_or_else(not_found)?.remove(None)?;
+                self.errors()
+            }
+            (Put, ["api", "errors", "settings"]) => {
+                let log = errlog::get().ok_or_else(not_found)?;
+                let s: errlog::CardSettings = parse(body)?;
+                log.save_card_settings(&s)
+                    .map_err(|e| bad(format!("{e:#}")))?;
+                self.errors()
+            }
+            (Post, ["api", "errors", id, "file"]) => {
+                self.file_error(id, true)?;
+                self.errors()
+            }
+            (Post, ["api", "errors", id, "mute"]) | (Post, ["api", "errors", id, "unmute"]) => {
+                let muted = seg[3] == "mute";
+                let log = errlog::get().ok_or_else(not_found)?;
+                if !log.update(id, |g| g.muted = muted)? {
+                    return Err(not_found());
+                }
+                self.errors()
+            }
+            (Delete, ["api", "errors", id]) => {
+                if !errlog::get().ok_or_else(not_found)?.remove(Some(id))? {
+                    return Err(not_found());
+                }
+                self.errors()
+            }
             (Post, ["api", "server", "check"]) => self.check_update(),
             (Post, ["api", "server", "update"]) => self.start_update(true),
             (Post, ["api", "server", "restart"]) => self.start_update(false),
             (Post, ["api", "worker", "pause"]) => {
                 self.reg.set_paused(true)?;
+                self.server_info()
+            }
+            (Post, ["api", "worker", "review-only"]) => {
+                self.reg.set_review_only(true)?;
+                self.server_info()
+            }
+            (Post, ["api", "worker", "all"]) => {
+                self.reg.set_review_only(false)?;
                 self.server_info()
             }
             (Post, ["api", "worker", "run"]) => {
@@ -1456,7 +1731,7 @@ impl App {
             (Post, ["api", "inbox", id, "merge"]) => self.merge_pr(id),
             (Get, ["api", "tasks"]) => self.tasks(query_param(query, "project").as_deref()),
             (Post, ["api", "tasks"]) => self.create_task(body),
-            (Get, ["api", "tasks", id]) => Ok(json!(self.task(id)?.2)),
+            (Get, ["api", "tasks", id]) => Ok(self.task_json(&self.task(id)?.2)),
             (Patch, ["api", "tasks", id]) => self.patch_task(id, body),
             (Delete, ["api", "tasks", id]) => self.delete_task(id),
             (Get, ["api", "tasks", id, "diff"]) => {
@@ -1538,6 +1813,51 @@ impl App {
             }
             None => None,
         }
+    }
+
+    /// `AuthMode::Proxy`'s login: the identity header, but only from a
+    /// trusted proxy IP, and (when a Cloudflare team domain is configured)
+    /// only once `Cf-Access-Jwt-Assertion` verifies. `None` means
+    /// unauthenticated, regardless of why.
+    fn proxy_identity(&self, auth: &Auth, cfg: &crate::projects::ProxySettings) -> Option<String> {
+        let trusted = auth
+            .peer
+            .is_some_and(|ip| trusted_proxy(ip, &cfg.trusted_proxies));
+        if !trusted {
+            return None;
+        }
+        if let (Some(domain), Some(aud)) = (&cfg.cloudflare_team_domain, &cfg.cloudflare_audience) {
+            // The header's claims are not trusted by themselves: Cloudflare's
+            // own docs warn the JWT is the real credential, even from a
+            // trusted proxy IP with a plausible-looking header.
+            let jwt = auth.header("Cf-Access-Jwt-Assertion")?;
+            let jwks = self.cloudflare_jwks(domain).ok()?;
+            return crate::cfaccess::verify(jwt, &jwks, aud).ok();
+        }
+        auth.header(&cfg.header)
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(String::from)
+    }
+
+    /// Cloudflare Access's JWKS for `team_domain`, from the cache if fresh,
+    /// fetched and cached otherwise.
+    fn cloudflare_jwks(&self, team_domain: &str) -> Result<String> {
+        {
+            let cache = self.cf_jwks.lock().unwrap();
+            if let Some(c) = cache.as_ref() {
+                if c.team_domain == team_domain && c.fetched_at.elapsed() < CF_JWKS_TTL {
+                    return Ok(c.json.clone());
+                }
+            }
+        }
+        let json = crate::cfaccess::fetch_jwks(team_domain)?;
+        *self.cf_jwks.lock().unwrap() = Some(CfJwks {
+            team_domain: team_domain.to_string(),
+            json: json.clone(),
+            fetched_at: std::time::Instant::now(),
+        });
+        Ok(json)
     }
 
     fn auth_setup(&self, body: &str) -> Reply {
@@ -1691,7 +2011,7 @@ impl App {
                 .map(|c| c.board.prefix)
                 .unwrap_or_default();
             out.push(json!({
-                "id": p.id, "name": p.name, "path": p.path, "prefix": prefix,
+                "id": p.id, "name": p.name, "path": p.path, "prefix": prefix, "groupId": p.group_id,
                 "counts": {
                     "backlog": count(Column::Backlog), "ready": count(Column::Ready),
                     "running": count(Column::Running), "review": count(Column::Review),
@@ -1700,6 +2020,104 @@ impl App {
             }));
         }
         Ok(json!(out))
+    }
+
+    /// Every group, with its member projects and their combined spend over
+    /// the last 24 hours.
+    fn groups(&self) -> Reply {
+        let now = crate::runlog::now_ms() as u64;
+        let all_projects = self.reg.list()?;
+        let mut out = Vec::new();
+        for g in self.reg.list_groups()? {
+            let members: Vec<&Project> = all_projects
+                .iter()
+                .filter(|p| p.group_id.as_deref() == Some(g.id.as_str()))
+                .collect();
+            let ids: Vec<String> = members.iter().map(|p| p.id.clone()).collect();
+            let spend = self.reg.spent_since_day_before_by(&ids, now)?;
+            out.push(json!({
+                "id": g.id,
+                "name": g.name,
+                "root": g.root,
+                "contextFiles": g.context_files,
+                "projects": members,
+                "spend24h": spend,
+            }));
+        }
+        Ok(json!(out))
+    }
+
+    fn add_group(&self, body: &str) -> Reply {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct B {
+            name: String,
+            root: Option<String>,
+            #[serde(default)]
+            project_ids: Vec<String>,
+        }
+        let b: B = parse(body)?;
+        let root = b
+            .root
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(expand_home);
+        let g = self
+            .reg
+            .add_group(&b.name, root.as_deref(), &b.project_ids)
+            .map_err(|e| bad(format!("{e:#}")))?;
+        Ok(json!(g))
+    }
+
+    fn patch_group(&self, id: &str, body: &str) -> Reply {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct B {
+            name: Option<String>,
+            /// Empty string clears it.
+            root: Option<String>,
+            context_files: Option<Vec<String>>,
+        }
+        let b: B = parse(body)?;
+        let root = b.root.map(|r| {
+            let r = r.trim();
+            if r.is_empty() {
+                None
+            } else {
+                Some(expand_home(r))
+            }
+        });
+        let g = self
+            .reg
+            .update_group(
+                id,
+                b.name.as_deref(),
+                root.as_ref().map(|o| o.as_deref()),
+                b.context_files,
+            )
+            .map_err(|e| bad(format!("{e:#}")))?;
+        Ok(json!(g))
+    }
+
+    fn patch_project(&self, id: &str, body: &str) -> Reply {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct B {
+            /// Empty string clears it.
+            group_id: Option<String>,
+        }
+        let b: B = parse(body)?;
+        let p = self.project(id)?;
+        let Some(gid) = b.group_id else {
+            return Ok(json!(p));
+        };
+        let gid = Some(gid).filter(|g| !g.is_empty());
+        let updated = self
+            .reg
+            .set_project_group(&p.id, gid.as_deref())
+            .map_err(|e| bad(format!("{e:#}")))?;
+        Ok(json!(updated))
     }
 
     fn add_project(&self, body: &str) -> Reply {
@@ -1773,32 +2191,52 @@ impl App {
         Ok(v)
     }
 
-    fn tasks(&self, project: Option<&str>) -> Reply {
-        let _g = self.lock.lock().unwrap();
-        let mut out = Vec::new();
-        for p in self.reg.list()? {
-            if project.is_some_and(|id| id != p.id && id != "all") {
-                continue;
-            }
-            let tasks = Board::open(&p.path).list()?;
-            let mut ready: Vec<&Task> =
-                tasks.iter().filter(|t| t.column == Column::Ready).collect();
-            ready.sort_by(|a, b| board::queue_cmp(a, b));
-            let position: HashMap<String, usize> = ready
-                .into_iter()
-                .enumerate()
-                .map(|(i, t)| (t.id.clone(), i + 1))
-                .collect();
-            for t in tasks {
-                let order = t.order;
-                let pos = position.get(&t.id).copied();
-                let mut v = json!(t);
-                v["queuePosition"] = json!(pos);
-                out.push((order, v));
+    /// A task as JSON, with GitHub's cached PR status under `pr` when it
+    /// has a PR. A failed lookup leaves `pr` out rather than failing.
+    fn task_json(&self, t: &Task) -> Value {
+        let mut v = json!(t);
+        if let Some(url) = &t.pr_url {
+            if let Ok(status) = self.inbox.get(url, || inbox::fetch(url)) {
+                v["pr"] = json!(status);
             }
         }
-        out.sort_by(|a, b| a.0.total_cmp(&b.0));
-        Ok(json!(out.into_iter().map(|(_, v)| v).collect::<Vec<_>>()))
+        v
+    }
+
+    fn tasks(&self, project: Option<&str>) -> Reply {
+        let mut rows = Vec::new();
+        {
+            let _g = self.lock.lock().unwrap();
+            for p in self.reg.list()? {
+                if project.is_some_and(|id| id != p.id && id != "all") {
+                    continue;
+                }
+                let tasks = Board::open(&p.path).list()?;
+                let mut ready: Vec<&Task> =
+                    tasks.iter().filter(|t| t.column == Column::Ready).collect();
+                ready.sort_by(|a, b| board::queue_cmp(a, b));
+                let position: HashMap<String, usize> = ready
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, t)| (t.id.clone(), i + 1))
+                    .collect();
+                for t in tasks {
+                    let pos = position.get(&t.id).copied();
+                    rows.push((t.order, pos, t));
+                }
+            }
+        }
+        // The lock is released: `gh` lookups must not stall task mutations.
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let out = rows
+            .into_iter()
+            .map(|(_, pos, t)| {
+                let mut v = self.task_json(&t);
+                v["queuePosition"] = json!(pos);
+                v
+            })
+            .collect::<Vec<_>>();
+        Ok(json!(out))
     }
 
     /// Every card across every project with an open PR of harn's, waiting on
@@ -1828,13 +2266,15 @@ impl App {
 
     /// Squash-merges a card's PR on GitHub, then marks the card done.
     fn merge_pr(&self, id: &str) -> Reply {
+        // The `gh` call is a network round trip: run it without the lock.
+        let url = {
+            let _g = self.lock.lock().unwrap();
+            let (_p, _board, t) = self.task(id)?;
+            t.pr_url.ok_or_else(|| conflict("this card has no PR"))?
+        };
+        inbox::merge(&url).map_err(|e| conflict(format!("{e:#}")))?;
         let _g = self.lock.lock().unwrap();
         let (_p, board, mut t) = self.task(id)?;
-        let url = t
-            .pr_url
-            .clone()
-            .ok_or_else(|| conflict("this card has no PR"))?;
-        inbox::merge(&url).map_err(|e| conflict(format!("{e:#}")))?;
         inbox::mark_merged(&board, &mut t)?;
         Ok(json!(t))
     }
@@ -2095,16 +2535,59 @@ impl App {
     /// can tell a [`land::LandError::Conflict`] apart from anything else and
     /// react differently; [`merge_task`] just reports it as a 409.
     fn try_land(&self, id: &str) -> Result<Value> {
-        let _g = self.lock.lock().unwrap();
-        let (p, board, mut t) = self.find(id)?.ok_or_else(not_found_err)?;
-        anyhow::ensure!(
-            t.column == Column::Review,
-            "only tasks in review can be merged"
-        );
-        let branch = t.branch.clone().ok_or_else(|| anyhow!("no branch"))?;
-        let cfg = Config::load(&p.path)?;
+        // Which project, without keeping the lock.
+        let project_id = {
+            let _g = self.lock.lock().unwrap();
+            self.find(id)?.ok_or_else(not_found_err)?.0.id
+        };
+        let gate = self
+            .landing
+            .lock()
+            .unwrap()
+            .entry(project_id)
+            .or_default()
+            .clone();
+        let _landing = gate.lock().unwrap();
+
+        // Snapshot under the global lock; the slow work runs without it.
+        let (p, branch, cfg) = {
+            let _g = self.lock.lock().unwrap();
+            let (p, _, t) = self.find(id)?.ok_or_else(not_found_err)?;
+            anyhow::ensure!(
+                t.column == Column::Review,
+                "only tasks in review can be merged"
+            );
+            let branch = t.branch.clone().ok_or_else(|| anyhow!("no branch"))?;
+            let cfg = Config::load(&p.path)?;
+            (p, branch, cfg)
+        };
         let landed = land::land(&p.path, &branch, &cfg.checks)?;
         let head = landed.head.clone();
+        let short = head[..head.len().min(10)].to_string();
+
+        // Back under the lock, the card may have changed: re-read it.
+        let g = self.lock.lock().unwrap();
+        let board = Board::open(&p.path);
+        let Some(mut t) = board.get(id)? else {
+            // Deleted meanwhile: the merge stands, only the branch is left.
+            let _ = git::git(&p.path, &["branch", "-D", &branch]);
+            return Ok(json!({ "task": null, "head": head, "checkout": landed.checkout_note() }));
+        };
+        if t.column != Column::Review || t.branch.as_deref() != Some(branch.as_str()) {
+            // Moved or sent back while landing: leave it where it is.
+            board.post(
+                id,
+                &ChatEntry::new(
+                    "harn",
+                    "status",
+                    format!(
+                        "{branch} was merged ({short}) while this card was being changed; \
+                         it stays where it is."
+                    ),
+                ),
+            )?;
+            return Ok(json!({ "task": t, "head": head, "checkout": landed.checkout_note() }));
+        }
         if let Some(wt) = t.worktree.take() {
             let _ = git::git(
                 &p.path,
@@ -2114,8 +2597,9 @@ impl App {
         let _ = git::git(&p.path, &["branch", "-D", &branch]);
         t.column = Column::Done;
         t.order = board.next_order(Column::Done)?;
+        t.landed_sha = Some(head.clone());
+        t.landed_at = Some(crate::runlog::now_ms() as u64);
         board.save(&mut t)?;
-        let short = &head[..head.len().min(10)];
         board.post(
             id,
             &ChatEntry::new("harn", "status", format!("Merged {branch} ({short}).")),
@@ -2125,6 +2609,7 @@ impl App {
         }
         close_epics(&board);
         notify_unblocked(&board, id, &t.title);
+        drop(g);
         if cfg.autopilot.push == config::Push::Auto {
             let _ = self.start_push(&p);
         }
@@ -2647,6 +3132,60 @@ fn header(k: &str, v: &str) -> Header {
     Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap()
 }
 
+/// Splits a `Host` or `Origin` host[:port] value into its host and port.
+/// Handles IPv6 literals in brackets (`[::1]:7778`).
+fn split_host_port(s: &str) -> (&str, Option<u16>) {
+    if let Some(rest) = s.strip_prefix('[') {
+        return match rest.split_once(']') {
+            Some((host, rest)) => (host, rest.strip_prefix(':').and_then(|p| p.parse().ok())),
+            None => (s, None),
+        };
+    }
+    match s.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            (host, port.parse().ok())
+        }
+        _ => (s, None),
+    }
+}
+
+/// Whether a `Host` header value names this server: the exact bound address,
+/// or `localhost`/`127.0.0.1`/`[::1]` with the bound port when the server is
+/// bound to loopback. Rejects everything else, including a DNS-rebinding
+/// host like `evil.com`.
+fn host_allowed(host: &str, bound: &SocketAddr) -> bool {
+    if host.eq_ignore_ascii_case(&bound.to_string()) {
+        return true;
+    }
+    if !bound.ip().is_loopback() {
+        return false;
+    }
+    let (h, port) = split_host_port(host);
+    port == Some(bound.port()) && matches!(h, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// The same host check applied to an `Origin: http://host[:port]` value.
+fn origin_allowed(origin: &str, bound: &SocketAddr) -> bool {
+    let host_port = origin.split_once("://").map_or(origin, |(_, rest)| rest);
+    host_allowed(host_port, bound)
+}
+
+/// Refuses a non-loopback bind unless `insecure_no_auth` opts out (the caller
+/// also passes true when a login is on): with no authentication, binding
+/// beyond loopback is remote code execution for anyone who can reach this host.
+fn check_bindable(addr: &SocketAddr, insecure_no_auth: bool) -> Result<()> {
+    if addr.ip().is_loopback() || insecure_no_auth {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "refusing to bind {addr}: harn serve has authentication off, so a non-loopback \
+         bind exposes it (and the Claude login, git push keys and API keys it uses) to \
+         anyone who can reach this host. Bind to 127.0.0.1 behind an authenticated proxy \
+         (Tailscale, Cloudflare Access, or Caddy with auth), or pass --insecure-no-auth to \
+         bind anyway."
+    ))
+}
+
 fn req_header<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
     req.headers()
         .iter()
@@ -2663,7 +3202,68 @@ fn cookie_value(cookie_header: &str, name: &str) -> Option<String> {
     })
 }
 
-fn respond(app: &App, web: Option<&Path>, mut req: Request) {
+/// Whether `ip` is in any of `trusted`'s entries, each a single IP
+/// (`127.0.0.1`) or a CIDR (`100.64.0.0/10`); used by `AuthMode::Proxy` to
+/// decide whether to trust the identity header a request carries.
+fn trusted_proxy(ip: std::net::IpAddr, trusted: &[String]) -> bool {
+    trusted.iter().any(|entry| ip_in_cidr(ip, entry))
+}
+
+fn ip_in_cidr(ip: std::net::IpAddr, entry: &str) -> bool {
+    use std::net::IpAddr;
+    let (base, bits) = match entry.split_once('/') {
+        Some((b, p)) => (b, p.parse::<u32>().ok()),
+        None => (entry, None),
+    };
+    let Ok(base) = base.trim().parse::<IpAddr>() else {
+        return false;
+    };
+    match (ip, base) {
+        (IpAddr::V4(ip), IpAddr::V4(base)) => {
+            let bits = bits.unwrap_or(32).min(32);
+            let mask = if bits == 0 {
+                0
+            } else {
+                u32::MAX << (32 - bits)
+            };
+            (u32::from(ip) & mask) == (u32::from(base) & mask)
+        }
+        (IpAddr::V6(ip), IpAddr::V6(base)) => {
+            let bits = bits.unwrap_or(128).min(128);
+            let mask = if bits == 0 {
+                0u128
+            } else {
+                u128::MAX << (128 - bits)
+            };
+            (u128::from(ip) & mask) == (u128::from(base) & mask)
+        }
+        _ => false,
+    }
+}
+
+fn respond(app: &App, bound: &SocketAddr, web: Option<&Path>, mut req: Request) {
+    // With a login on, its session and CSRF token (or the trusted proxy) are
+    // the guard, and the Host may be a public name.
+    let guard = app
+        .reg
+        .settings()
+        .map(|s| s.auth.mode == AuthMode::Off)
+        .unwrap_or(true);
+    if guard && !req_header(&req, "Host").is_some_and(|h| host_allowed(h, bound)) {
+        let _ =
+            req.respond(Response::from_string("forbidden: bad Host header").with_status_code(403));
+        return;
+    }
+    if matches!(
+        req.method(),
+        Method::Post | Method::Put | Method::Patch | Method::Delete
+    ) && guard
+        && req_header(&req, "Origin").is_some_and(|o| !origin_allowed(o, bound))
+    {
+        let _ = req
+            .respond(Response::from_string("forbidden: bad Origin header").with_status_code(403));
+        return;
+    }
     let url = req.url().to_string();
     if url.starts_with("/api/") {
         let mut body = String::new();
@@ -2672,6 +3272,17 @@ fn respond(app: &App, web: Option<&Path>, mut req: Request) {
             cookie: req_header(&req, "Cookie"),
             csrf: req_header(&req, "X-CSRF-Token"),
             bearer: req_header(&req, "Authorization").and_then(|h| h.strip_prefix("Bearer ")),
+            headers: req
+                .headers()
+                .iter()
+                .map(|h| {
+                    (
+                        h.field.as_str().as_str().to_lowercase(),
+                        h.value.as_str().to_string(),
+                    )
+                })
+                .collect(),
+            peer: req.remote_addr().map(|a| a.ip()),
         };
         let (code, value, extra) = app.handle_authed(req.method(), &url, &body, auth);
         let mut res = Response::from_string(value.to_string())
@@ -2934,6 +3545,12 @@ fn finish_tier(t: &Task) -> u8 {
     }
 }
 
+/// Work on a card that already ran: sent back from Review with changes, or
+/// retried after a failure. Review-only mode runs only these.
+fn is_rework(t: &Task) -> bool {
+    t.branch.is_some()
+}
+
 fn unplanned(t: &Task, epics: &HashSet<&str>) -> bool {
     t.column == Column::Backlog
         && !t.is_epic()
@@ -2943,17 +3560,41 @@ fn unplanned(t: &Task, epics: &HashSet<&str>) -> bool {
         && t.parent.as_deref().is_none_or(|p| epics.contains(p))
 }
 
-/// Runs the server until the process is stopped.
-pub fn serve(addr: &str, home: PathBuf, web: Option<PathBuf>) -> Result<()> {
+/// Runs the server until the process is stopped. Refuses to bind beyond
+/// loopback while authentication is off, unless `insecure_no_auth` is set
+/// (see `check_bindable`).
+pub fn serve(
+    addr: &str,
+    home: PathBuf,
+    web: Option<PathBuf>,
+    insecure_no_auth: bool,
+) -> Result<()> {
+    let auth_off = Registry::new(home.clone()).settings()?.auth.mode == AuthMode::Off;
+    if let Ok(parsed) = addr.parse::<SocketAddr>() {
+        check_bindable(&parsed, insecure_no_auth || !auth_off)?;
+    }
     // Listen first: a second server on a taken port must not "recover" the
     // work the first one is doing.
     let server = Server::http(addr).map_err(|e| anyhow!("cannot listen on {addr}: {e}"))?;
+    let bound = server
+        .server_addr()
+        .to_ip()
+        .ok_or_else(|| anyhow!("{addr} is not a TCP address"))?;
+    errlog::init(&home);
+    errlog::hook_panics();
     let app = App::new(home);
+    let exposed = insecure_no_auth && auth_off && !bound.ip().is_loopback();
+    let _ = app.insecure.set(insecure_no_auth);
     if let Some(w) = &web {
         let _ = app.web.set(w.clone());
     }
     app.recover()?;
-    eprintln!("harn serve: http://{addr}");
+    errlog::info(format!("http://{addr}"));
+    if exposed {
+        eprintln!(
+            "harn serve: ** INSECURE: no authentication, listening on {bound} (not loopback) **"
+        );
+    }
     if app.reg.settings()?.auth.mode == AuthMode::Password
         && crate::auth::load_admin(app.reg.home())?.is_none()
     {
@@ -2964,19 +3605,31 @@ pub fn serve(addr: &str, home: PathBuf, web: Option<PathBuf>) -> Result<()> {
     }
     {
         let app = Arc::clone(&app);
-        std::thread::spawn(move || loop {
-            if let Err(e) = app.tick() {
-                eprintln!("harn serve: worker: {e:#}");
+        std::thread::spawn(move || {
+            let mut tick = 0u64;
+            loop {
+                // Every minute, not just once at startup: output scrolls.
+                if exposed && tick.is_multiple_of(60) {
+                    eprintln!(
+                        "harn serve: ** INSECURE: no authentication, reachable at {bound} **"
+                    );
+                }
+                if let Err(e) = app.tick() {
+                    errlog::error_of("worker", &e);
+                }
+                app.power_tick();
+                tick += 1;
+                std::thread::sleep(Duration::from_secs(1));
             }
-            app.power_tick();
-            std::thread::sleep(Duration::from_secs(1));
         });
     }
     let web = web.map(Arc::new);
     for req in server.incoming_requests() {
         let app = Arc::clone(&app);
         let web = web.clone();
-        std::thread::spawn(move || respond(&app, web.as_deref().map(PathBuf::as_path), req));
+        std::thread::spawn(move || {
+            respond(&app, &bound, web.as_deref().map(PathBuf::as_path), req)
+        });
     }
     Ok(())
 }
@@ -2984,6 +3637,74 @@ pub fn serve(addr: &str, home: PathBuf, web: Option<PathBuf>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn loopback(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    #[test]
+    fn host_allowed_accepts_the_exact_bound_address() {
+        let bound = loopback(7778);
+        assert!(host_allowed("127.0.0.1:7778", &bound));
+    }
+
+    #[test]
+    fn host_allowed_accepts_loopback_aliases_with_the_bound_port() {
+        let bound = loopback(7778);
+        assert!(host_allowed("localhost:7778", &bound));
+        assert!(host_allowed("127.0.0.1:7778", &bound));
+        let bound6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 7778));
+        assert!(host_allowed("[::1]:7778", &bound6));
+    }
+
+    #[test]
+    fn host_allowed_rejects_wrong_port_and_rebinding_hosts() {
+        let bound = loopback(7778);
+        assert!(!host_allowed("localhost:1234", &bound));
+        assert!(!host_allowed("evil.com", &bound));
+        assert!(!host_allowed("evil.com:7778", &bound));
+        assert!(!host_allowed("", &bound));
+    }
+
+    #[test]
+    fn host_allowed_rejects_loopback_aliases_when_bound_elsewhere() {
+        let bound = SocketAddr::from(([0, 0, 0, 0], 7778));
+        assert!(!host_allowed("localhost:7778", &bound));
+        assert!(host_allowed("0.0.0.0:7778", &bound));
+    }
+
+    #[test]
+    fn origin_allowed_strips_the_scheme_before_checking_the_host() {
+        let bound = loopback(7778);
+        assert!(origin_allowed("http://127.0.0.1:7778", &bound));
+        assert!(origin_allowed("http://localhost:7778", &bound));
+        assert!(!origin_allowed("http://evil.com:7778", &bound));
+        assert!(!origin_allowed("http://localhost:1234", &bound));
+    }
+
+    #[test]
+    fn check_bindable_allows_loopback_and_opted_in_non_loopback() {
+        assert!(check_bindable(&loopback(7778), false).is_ok());
+        let wide = SocketAddr::from(([0, 0, 0, 0], 7778));
+        assert!(check_bindable(&wide, false).is_err());
+        assert!(check_bindable(&wide, true).is_ok());
+    }
+
+    #[test]
+    fn trusted_proxy_matches_single_ips_and_cidrs() {
+        let ip = |s: &str| s.parse().unwrap();
+        assert!(trusted_proxy(ip("127.0.0.1"), &["127.0.0.1".into()]));
+        assert!(!trusted_proxy(ip("127.0.0.2"), &["127.0.0.1".into()]));
+        assert!(trusted_proxy(ip("100.64.1.2"), &["100.64.0.0/10".into()]));
+        assert!(!trusted_proxy(ip("100.128.0.1"), &["100.64.0.0/10".into()]));
+        assert!(trusted_proxy(ip("::1"), &["::1/128".into()]));
+        assert!(trusted_proxy(
+            ip("10.0.0.5"),
+            &["192.168.0.0/16".into(), "10.0.0.0/8".into()]
+        ));
+        assert!(!trusted_proxy(ip("10.0.0.5"), &[]));
+        assert!(!trusted_proxy(ip("10.0.0.5"), &["not-an-ip".into()]));
+    }
 
     #[test]
     fn decodes_percent_escapes_and_query() {
@@ -3194,6 +3915,7 @@ mod tests {
             id: "p".into(),
             name: "p".into(),
             path,
+            group_id: None,
         };
         std::fs::write(
             home.path().join("projects.json"),
@@ -3208,11 +3930,238 @@ mod tests {
         reply.expect_err("expected an error reply")
     }
 
+    fn proxy_settings(cfg: crate::projects::ProxySettings) -> crate::projects::Settings {
+        crate::projects::Settings {
+            auth: crate::projects::AuthSettings {
+                mode: AuthMode::Proxy,
+                proxy: cfg,
+                ..crate::projects::AuthSettings::default()
+            },
+            ..crate::projects::Settings::default()
+        }
+    }
+
+    #[test]
+    fn a_header_from_an_untrusted_ip_is_unauthenticated() {
+        let (_home, app) = test_app();
+        app.reg
+            .save_settings(&proxy_settings(crate::projects::ProxySettings {
+                header: "X-Forwarded-User".into(),
+                trusted_proxies: vec!["127.0.0.1".into()],
+                ..Default::default()
+            }))
+            .unwrap();
+        let (code, _, _) = app.handle_authed(
+            &Method::Get,
+            "/api/projects",
+            "",
+            Auth {
+                headers: [("x-forwarded-user".to_string(), "alice".to_string())].into(),
+                peer: Some("10.0.0.9".parse().unwrap()),
+                ..Auth::default()
+            },
+        );
+        assert_eq!(code, 401, "10.0.0.9 is not a trusted proxy");
+    }
+
+    #[test]
+    fn a_header_from_a_trusted_ip_logs_the_user_in() {
+        let (_home, app) = test_app();
+        app.reg
+            .save_settings(&proxy_settings(crate::projects::ProxySettings {
+                header: "X-Forwarded-User".into(),
+                trusted_proxies: vec!["127.0.0.1".into()],
+                ..Default::default()
+            }))
+            .unwrap();
+        let (code, _, _) = app.handle_authed(
+            &Method::Get,
+            "/api/projects",
+            "",
+            Auth {
+                headers: [("x-forwarded-user".to_string(), "alice".to_string())].into(),
+                peer: Some("127.0.0.1".parse().unwrap()),
+                ..Auth::default()
+            },
+        );
+        assert_eq!(code, 200);
+    }
+
+    #[test]
+    fn a_missing_header_from_a_trusted_ip_is_still_unauthenticated() {
+        let (_home, app) = test_app();
+        app.reg
+            .save_settings(&proxy_settings(crate::projects::ProxySettings {
+                header: "X-Forwarded-User".into(),
+                trusted_proxies: vec!["127.0.0.1".into()],
+                ..Default::default()
+            }))
+            .unwrap();
+        let (code, _, _) = app.handle_authed(
+            &Method::Get,
+            "/api/projects",
+            "",
+            Auth {
+                peer: Some("127.0.0.1".parse().unwrap()),
+                ..Auth::default()
+            },
+        );
+        assert_eq!(code, 401, "no identity header at all");
+    }
+
+    #[test]
+    fn a_forged_cloudflare_jwt_is_rejected_even_from_a_trusted_ip() {
+        use crate::cfaccess::support::{keypair, sign};
+        let (_home, app) = test_app();
+        // The team's real JWKS, as if already fetched and cached.
+        let (_real_pem, real_jwks, real_kid) = keypair();
+        *app.cf_jwks.lock().unwrap() = Some(CfJwks {
+            team_domain: "myteam.cloudflareaccess.com".into(),
+            json: real_jwks,
+            fetched_at: std::time::Instant::now(),
+        });
+        app.reg
+            .save_settings(&proxy_settings(crate::projects::ProxySettings {
+                header: "Cf-Access-Authenticated-User-Email".into(),
+                trusted_proxies: vec!["127.0.0.1".into()],
+                cloudflare_team_domain: Some("myteam.cloudflareaccess.com".into()),
+                cloudflare_audience: Some("my-aud".into()),
+            }))
+            .unwrap();
+        // Forged: signed with a different key, reusing the real `kid`, with
+        // a plausible-looking identity header alongside it.
+        let (forged_pem, _unused_jwks, _) = keypair();
+        let forged = sign(
+            &forged_pem,
+            &real_kid,
+            &serde_json::json!({
+                "email": "mallory@example.com",
+                "aud": "my-aud",
+                "exp": 9_999_999_999u64,
+            }),
+        );
+        let (code, _, _) = app.handle_authed(
+            &Method::Get,
+            "/api/projects",
+            "",
+            Auth {
+                headers: [
+                    (
+                        "cf-access-authenticated-user-email".to_string(),
+                        "mallory@example.com".to_string(),
+                    ),
+                    ("cf-access-jwt-assertion".to_string(), forged),
+                ]
+                .into(),
+                peer: Some("127.0.0.1".parse().unwrap()),
+                ..Auth::default()
+            },
+        );
+        assert_eq!(code, 401, "the JWT was not signed by the team's real key");
+    }
+
+    #[test]
+    fn a_genuine_cloudflare_jwt_from_a_trusted_ip_logs_the_user_in() {
+        use crate::cfaccess::support::{keypair, sign};
+        let (_home, app) = test_app();
+        let (private_pem, jwks, kid) = keypair();
+        *app.cf_jwks.lock().unwrap() = Some(CfJwks {
+            team_domain: "myteam.cloudflareaccess.com".into(),
+            json: jwks,
+            fetched_at: std::time::Instant::now(),
+        });
+        app.reg
+            .save_settings(&proxy_settings(crate::projects::ProxySettings {
+                header: "Cf-Access-Authenticated-User-Email".into(),
+                trusted_proxies: vec!["127.0.0.1".into()],
+                cloudflare_team_domain: Some("myteam.cloudflareaccess.com".into()),
+                cloudflare_audience: Some("my-aud".into()),
+            }))
+            .unwrap();
+        let jwt = sign(
+            &private_pem,
+            &kid,
+            &serde_json::json!({
+                "email": "alice@example.com",
+                "aud": "my-aud",
+                "exp": 9_999_999_999u64,
+            }),
+        );
+        let (code, _, _) = app.handle_authed(
+            &Method::Get,
+            "/api/projects",
+            "",
+            Auth {
+                headers: [("cf-access-jwt-assertion".to_string(), jwt)].into(),
+                peer: Some("127.0.0.1".parse().unwrap()),
+                ..Auth::default()
+            },
+        );
+        assert_eq!(code, 200);
+    }
+
     #[test]
     fn merging_a_missing_task_is_a_404_not_a_409() {
         let (_home, app) = test_app();
         let Fail(code, _) = fail(app.merge_task("nope"));
         assert_eq!(code, 404);
+    }
+
+    #[test]
+    fn groups_round_trip_members_and_spend() {
+        let (_home, app) = test_app();
+        let repo = crate::git::tests::temp_repo();
+        let p2 = app.reg.add(repo.path(), Some("other")).unwrap();
+        app.reg.spend(&p2.id, "run", 1.5).unwrap();
+
+        let (code, v) = app.handle(
+            &Method::Post,
+            "/api/groups",
+            &json!({ "name": "My Product", "projectIds": [p2.id] }).to_string(),
+        );
+        assert_eq!(code, 200, "{v}");
+        let gid = v["id"].as_str().unwrap().to_string();
+        assert_eq!(v["name"], "My Product");
+
+        let (code, v) = app.handle(&Method::Get, "/api/groups", "");
+        assert_eq!(code, 200);
+        let groups = v.as_array().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["projects"].as_array().unwrap().len(), 1);
+        assert!((groups[0]["spend24h"].as_f64().unwrap() - 1.5).abs() < 1e-9);
+
+        let (code, v) = app.handle(
+            &Method::Patch,
+            &format!("/api/groups/{gid}"),
+            &json!({ "name": "Renamed" }).to_string(),
+        );
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["name"], "Renamed");
+
+        // "p" (from test_app) can join the renamed group through the
+        // project-patch route, and leave it the same way.
+        let (code, v) = app.handle(
+            &Method::Patch,
+            "/api/projects/p",
+            &json!({ "groupId": gid }).to_string(),
+        );
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["groupId"], gid);
+        let (code, v) = app.handle(
+            &Method::Patch,
+            "/api/projects/p",
+            &json!({ "groupId": "" }).to_string(),
+        );
+        assert_eq!(code, 200, "{v}");
+        assert!(v["groupId"].is_null());
+
+        let (code, _) = app.handle(&Method::Delete, &format!("/api/groups/{gid}"), "");
+        assert_eq!(code, 200);
+        let (_, v) = app.handle(&Method::Get, "/api/groups", "");
+        assert!(v.as_array().unwrap().is_empty());
+        // The project stays registered, just without a group.
+        let still = app.reg.get(&p2.id).unwrap().unwrap();
+        assert_eq!(still.group_id, None);
     }
 
     #[test]

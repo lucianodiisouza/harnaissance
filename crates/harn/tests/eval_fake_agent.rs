@@ -1,5 +1,6 @@
 //! End-to-end `harn eval` against a fake agent script: a two-case suite where
 //! one case passes and one fails its checks, run without network.
+#![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
