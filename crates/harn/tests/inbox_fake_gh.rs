@@ -164,3 +164,63 @@ fn lists_pr_backed_cards_and_merges_one() {
     let inbox = call(&app, Method::Get, "/api/inbox", json!(null));
     assert_eq!(inbox.as_array().unwrap().len(), 1, "{inbox}");
 }
+
+#[test]
+fn task_endpoints_attach_the_pr_status() {
+    let d = tempfile::tempdir().unwrap();
+    let bin = d.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let gh = bin.join("gh");
+    std::fs::write(&gh, FAKE_GH).unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    // SAFETY: the other test in this file only sets the same PATH prefix
+    // semantics for its own fake gh, which answers the same urls.
+    unsafe { std::env::set_var("PATH", format!("{}:{old_path}", bin.display())) };
+
+    let repo = d.path().join("a");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::write(repo.join("harn.toml"), "checks = []\nfixes = []\n").unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "A" }),
+    );
+    let with = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "a", "title": "has a pr" }),
+    );
+    let broken = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "a", "title": "lookup fails" }),
+    );
+    let id = with["id"].as_str().unwrap();
+    give_pr(&repo, id, "https://github.com/x/y/pull/1");
+    give_pr(
+        &repo,
+        broken["id"].as_str().unwrap(),
+        "https://github.com/x/y/pull/99",
+    );
+
+    let one = call(&app, Method::Get, &format!("/api/tasks/{id}"), json!(null));
+    assert_eq!(one["pr"]["title"], "PR one", "{one}");
+    assert_eq!(one["pr"]["checksOk"], true);
+
+    let all = call(&app, Method::Get, "/api/tasks?project=a", json!(null));
+    let rows = all.as_array().unwrap();
+    let row = rows.iter().find(|r| r["id"] == id).unwrap();
+    assert_eq!(row["pr"]["title"], "PR one");
+    let bad = rows.iter().find(|r| r["id"] == broken["id"]).unwrap();
+    assert!(bad.get("pr").is_none_or(|p| p.is_null()), "{bad}");
+}

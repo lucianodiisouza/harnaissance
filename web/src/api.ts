@@ -160,6 +160,8 @@ export type ServerInfo = {
   version: string | null;
   dirty: boolean;
   paused: boolean;
+  /** Started with `--insecure-no-auth`: bound beyond loopback, no auth. */
+  insecureNoAuth: boolean;
   /** Only cards sent back from Review (or retried) run; nothing is planned. */
   reviewOnly: boolean;
   update: {

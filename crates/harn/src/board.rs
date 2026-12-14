@@ -147,6 +147,12 @@ pub struct Task {
     /// transient failure waiting out a backoff. `None` when not waiting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub land_retry_at: Option<u64>,
+    /// The commit this card landed as on the main branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_sha: Option<String>,
+    /// Epoch ms when the card landed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_at: Option<u64>,
     /// Repo-relative file or folder paths this card is expected to change.
     /// Two cards whose `touches` overlap never run at the same time.
     #[serde(default)]
@@ -187,6 +193,8 @@ impl Task {
             pr_url: None,
             land_attempts: 0,
             land_retry_at: None,
+            landed_sha: None,
+            landed_at: None,
             touches: Vec::new(),
         }
     }
@@ -591,6 +599,26 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn landed_fields_round_trip_and_are_omitted_when_absent() {
+        let mut t = Task::new("p", "t", "", Column::Done, 1.0);
+        let v = serde_json::to_value(&t).unwrap();
+        assert!(v.get("landedSha").is_none());
+        assert!(v.get("landedAt").is_none());
+        let back: Task = serde_json::from_value(v).unwrap();
+        assert_eq!(back.landed_sha, None);
+        assert_eq!(back.landed_at, None);
+
+        t.landed_sha = Some("abc123".into());
+        t.landed_at = Some(42);
+        let v = serde_json::to_value(&t).unwrap();
+        assert_eq!(v["landedSha"], "abc123");
+        assert_eq!(v["landedAt"], 42);
+        let back: Task = serde_json::from_value(v).unwrap();
+        assert_eq!(back.landed_sha.as_deref(), Some("abc123"));
+        assert_eq!(back.landed_at, Some(42));
+    }
 
     #[test]
     fn saves_lists_and_deletes_tasks_in_order() {
