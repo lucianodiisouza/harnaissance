@@ -2146,31 +2146,39 @@ impl App {
     }
 
     fn tasks(&self, project: Option<&str>) -> Reply {
-        let _g = self.lock.lock().unwrap();
-        let mut out = Vec::new();
-        for p in self.reg.list()? {
-            if project.is_some_and(|id| id != p.id && id != "all") {
-                continue;
-            }
-            let tasks = Board::open(&p.path).list()?;
-            let mut ready: Vec<&Task> =
-                tasks.iter().filter(|t| t.column == Column::Ready).collect();
-            ready.sort_by(|a, b| board::queue_cmp(a, b));
-            let position: HashMap<String, usize> = ready
-                .into_iter()
-                .enumerate()
-                .map(|(i, t)| (t.id.clone(), i + 1))
-                .collect();
-            for t in tasks {
-                let order = t.order;
-                let pos = position.get(&t.id).copied();
-                let mut v = self.task_json(&t);
-                v["queuePosition"] = json!(pos);
-                out.push((order, v));
+        let mut rows = Vec::new();
+        {
+            let _g = self.lock.lock().unwrap();
+            for p in self.reg.list()? {
+                if project.is_some_and(|id| id != p.id && id != "all") {
+                    continue;
+                }
+                let tasks = Board::open(&p.path).list()?;
+                let mut ready: Vec<&Task> =
+                    tasks.iter().filter(|t| t.column == Column::Ready).collect();
+                ready.sort_by(|a, b| board::queue_cmp(a, b));
+                let position: HashMap<String, usize> = ready
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, t)| (t.id.clone(), i + 1))
+                    .collect();
+                for t in tasks {
+                    let pos = position.get(&t.id).copied();
+                    rows.push((t.order, pos, t));
+                }
             }
         }
-        out.sort_by(|a, b| a.0.total_cmp(&b.0));
-        Ok(json!(out.into_iter().map(|(_, v)| v).collect::<Vec<_>>()))
+        // The lock is released: `gh` lookups must not stall task mutations.
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let out = rows
+            .into_iter()
+            .map(|(_, pos, t)| {
+                let mut v = self.task_json(&t);
+                v["queuePosition"] = json!(pos);
+                v
+            })
+            .collect::<Vec<_>>();
+        Ok(json!(out))
     }
 
     /// Every card across every project with an open PR of harn's, waiting on
