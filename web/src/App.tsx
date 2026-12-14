@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useCallback, type ReactNode } from "react";
-import { api, usePoll, type Group, type Project, type ServerStatus } from "./api";
+import { api, usePoll, type Group, type Project, type ServerInfo, type ServerStatus } from "./api";
 import { Board } from "./Board";
 import { Run } from "./Run";
 import { Evals } from "./Evals";
@@ -68,6 +68,7 @@ export function App() {
       />
 
       <main className="main">
+        <InsecureBanner />
         <LimitBanner />
         <ReviewOnlyBanner />
         <ErrorBoundary key={route.view + route.project}>
@@ -191,6 +192,26 @@ function Offline({ error }: { error: string }) {
       <pre>cargo run -q -- serve</pre>
       <p className="muted small">{error}</p>
     </Card>
+  );
+}
+
+/**
+ * Shown on every page while this harn runs with `--insecure-no-auth` on a
+ * non-loopback bind: there is no login yet, so anyone who can reach the
+ * host can run agents with this user's Claude login and git push keys.
+ */
+function InsecureBanner() {
+  const { data } = usePoll<ServerInfo>("/api/server", 10000);
+  if (!data?.insecureNoAuth) return null;
+  return (
+    <div className="limit-banner reached" role="alert">
+      <b>No authentication: reachable from the network</b>
+      <span className="limit-why">
+        Started with --insecure-no-auth on a non-loopback address. Anyone who can reach this host can run agents
+        with your Claude login and git push keys. Put it behind an authenticated proxy (Tailscale, Cloudflare
+        Access, Caddy with auth) or bind to loopback.
+      </span>
+    </div>
   );
 }
 

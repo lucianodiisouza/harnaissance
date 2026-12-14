@@ -3,6 +3,7 @@
 //! `max_parallel` agents at once across all projects.
 
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -65,6 +66,8 @@ pub struct App {
     pushes: Mutex<HashMap<String, PushRun>>,
     /// Holds the machine awake while `running` is non-empty.
     power: Mutex<crate::power::Hold>,
+    /// Whether this server was started with `--insecure-no-auth`.
+    insecure: std::sync::OnceLock<bool>,
     /// GitHub's state of each card's PR, cached for a short TTL.
     inbox: inbox::Cache,
     /// Logged-in sessions, by opaque session id. In memory only: restarting
@@ -236,6 +239,7 @@ impl App {
             this: std::sync::OnceLock::new(),
             pushes: Mutex::new(HashMap::new()),
             power: Mutex::new(crate::power::Hold::default()),
+            insecure: std::sync::OnceLock::new(),
             inbox: inbox::Cache::default(),
             sessions: Mutex::new(HashMap::new()),
             login_attempts: Mutex::new(HashMap::new()),
@@ -562,6 +566,7 @@ impl App {
             "paused": self.reg.paused(),
             "reviewOnly": self.reg.review_only(),
             "update": *self.update.lock().unwrap(),
+            "insecureNoAuth": *self.insecure.get().unwrap_or(&false),
         }))
     }
 
@@ -3029,6 +3034,60 @@ fn header(k: &str, v: &str) -> Header {
     Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap()
 }
 
+/// Splits a `Host` or `Origin` host[:port] value into its host and port.
+/// Handles IPv6 literals in brackets (`[::1]:7778`).
+fn split_host_port(s: &str) -> (&str, Option<u16>) {
+    if let Some(rest) = s.strip_prefix('[') {
+        return match rest.split_once(']') {
+            Some((host, rest)) => (host, rest.strip_prefix(':').and_then(|p| p.parse().ok())),
+            None => (s, None),
+        };
+    }
+    match s.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            (host, port.parse().ok())
+        }
+        _ => (s, None),
+    }
+}
+
+/// Whether a `Host` header value names this server: the exact bound address,
+/// or `localhost`/`127.0.0.1`/`[::1]` with the bound port when the server is
+/// bound to loopback. Rejects everything else, including a DNS-rebinding
+/// host like `evil.com`.
+fn host_allowed(host: &str, bound: &SocketAddr) -> bool {
+    if host.eq_ignore_ascii_case(&bound.to_string()) {
+        return true;
+    }
+    if !bound.ip().is_loopback() {
+        return false;
+    }
+    let (h, port) = split_host_port(host);
+    port == Some(bound.port()) && matches!(h, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// The same host check applied to an `Origin: http://host[:port]` value.
+fn origin_allowed(origin: &str, bound: &SocketAddr) -> bool {
+    let host_port = origin.split_once("://").map_or(origin, |(_, rest)| rest);
+    host_allowed(host_port, bound)
+}
+
+/// Refuses a non-loopback bind unless `insecure_no_auth` opts out (the caller
+/// also passes true when a login is on): with no authentication, binding
+/// beyond loopback is remote code execution for anyone who can reach this host.
+fn check_bindable(addr: &SocketAddr, insecure_no_auth: bool) -> Result<()> {
+    if addr.ip().is_loopback() || insecure_no_auth {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "refusing to bind {addr}: harn serve has authentication off, so a non-loopback \
+         bind exposes it (and the Claude login, git push keys and API keys it uses) to \
+         anyone who can reach this host. Bind to 127.0.0.1 behind an authenticated proxy \
+         (Tailscale, Cloudflare Access, or Caddy with auth), or pass --insecure-no-auth to \
+         bind anyway."
+    ))
+}
+
 fn req_header<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
     req.headers()
         .iter()
@@ -3084,7 +3143,29 @@ fn ip_in_cidr(ip: std::net::IpAddr, entry: &str) -> bool {
     }
 }
 
-fn respond(app: &App, web: Option<&Path>, mut req: Request) {
+fn respond(app: &App, bound: &SocketAddr, web: Option<&Path>, mut req: Request) {
+    // With a login on, its session and CSRF token (or the trusted proxy) are
+    // the guard, and the Host may be a public name.
+    let guard = app
+        .reg
+        .settings()
+        .map(|s| s.auth.mode == AuthMode::Off)
+        .unwrap_or(true);
+    if guard && !req_header(&req, "Host").is_some_and(|h| host_allowed(h, bound)) {
+        let _ =
+            req.respond(Response::from_string("forbidden: bad Host header").with_status_code(403));
+        return;
+    }
+    if matches!(
+        req.method(),
+        Method::Post | Method::Put | Method::Patch | Method::Delete
+    ) && guard
+        && req_header(&req, "Origin").is_some_and(|o| !origin_allowed(o, bound))
+    {
+        let _ = req
+            .respond(Response::from_string("forbidden: bad Origin header").with_status_code(403));
+        return;
+    }
     let url = req.url().to_string();
     if url.starts_with("/api/") {
         let mut body = String::new();
@@ -3354,19 +3435,41 @@ fn unplanned(t: &Task, epics: &HashSet<&str>) -> bool {
         && t.parent.as_deref().is_none_or(|p| epics.contains(p))
 }
 
-/// Runs the server until the process is stopped.
-pub fn serve(addr: &str, home: PathBuf, web: Option<PathBuf>) -> Result<()> {
+/// Runs the server until the process is stopped. Refuses to bind beyond
+/// loopback while authentication is off, unless `insecure_no_auth` is set
+/// (see `check_bindable`).
+pub fn serve(
+    addr: &str,
+    home: PathBuf,
+    web: Option<PathBuf>,
+    insecure_no_auth: bool,
+) -> Result<()> {
+    let auth_off = Registry::new(home.clone()).settings()?.auth.mode == AuthMode::Off;
+    if let Ok(parsed) = addr.parse::<SocketAddr>() {
+        check_bindable(&parsed, insecure_no_auth || !auth_off)?;
+    }
     // Listen first: a second server on a taken port must not "recover" the
     // work the first one is doing.
     let server = Server::http(addr).map_err(|e| anyhow!("cannot listen on {addr}: {e}"))?;
+    let bound = server
+        .server_addr()
+        .to_ip()
+        .ok_or_else(|| anyhow!("{addr} is not a TCP address"))?;
     errlog::init(&home);
     errlog::hook_panics();
     let app = App::new(home);
+    let exposed = insecure_no_auth && auth_off && !bound.ip().is_loopback();
+    let _ = app.insecure.set(insecure_no_auth);
     if let Some(w) = &web {
         let _ = app.web.set(w.clone());
     }
     app.recover()?;
     errlog::info(format!("http://{addr}"));
+    if exposed {
+        eprintln!(
+            "harn serve: ** INSECURE: no authentication, listening on {bound} (not loopback) **"
+        );
+    }
     if app.reg.settings()?.auth.mode == AuthMode::Password
         && crate::auth::load_admin(app.reg.home())?.is_none()
     {
@@ -3377,19 +3480,31 @@ pub fn serve(addr: &str, home: PathBuf, web: Option<PathBuf>) -> Result<()> {
     }
     {
         let app = Arc::clone(&app);
-        std::thread::spawn(move || loop {
-            if let Err(e) = app.tick() {
-                errlog::error_of("worker", &e);
+        std::thread::spawn(move || {
+            let mut tick = 0u64;
+            loop {
+                // Every minute, not just once at startup: output scrolls.
+                if exposed && tick.is_multiple_of(60) {
+                    eprintln!(
+                        "harn serve: ** INSECURE: no authentication, reachable at {bound} **"
+                    );
+                }
+                if let Err(e) = app.tick() {
+                    errlog::error_of("worker", &e);
+                }
+                app.power_tick();
+                tick += 1;
+                std::thread::sleep(Duration::from_secs(1));
             }
-            app.power_tick();
-            std::thread::sleep(Duration::from_secs(1));
         });
     }
     let web = web.map(Arc::new);
     for req in server.incoming_requests() {
         let app = Arc::clone(&app);
         let web = web.clone();
-        std::thread::spawn(move || respond(&app, web.as_deref().map(PathBuf::as_path), req));
+        std::thread::spawn(move || {
+            respond(&app, &bound, web.as_deref().map(PathBuf::as_path), req)
+        });
     }
     Ok(())
 }
@@ -3397,6 +3512,58 @@ pub fn serve(addr: &str, home: PathBuf, web: Option<PathBuf>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn loopback(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    #[test]
+    fn host_allowed_accepts_the_exact_bound_address() {
+        let bound = loopback(7778);
+        assert!(host_allowed("127.0.0.1:7778", &bound));
+    }
+
+    #[test]
+    fn host_allowed_accepts_loopback_aliases_with_the_bound_port() {
+        let bound = loopback(7778);
+        assert!(host_allowed("localhost:7778", &bound));
+        assert!(host_allowed("127.0.0.1:7778", &bound));
+        let bound6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 7778));
+        assert!(host_allowed("[::1]:7778", &bound6));
+    }
+
+    #[test]
+    fn host_allowed_rejects_wrong_port_and_rebinding_hosts() {
+        let bound = loopback(7778);
+        assert!(!host_allowed("localhost:1234", &bound));
+        assert!(!host_allowed("evil.com", &bound));
+        assert!(!host_allowed("evil.com:7778", &bound));
+        assert!(!host_allowed("", &bound));
+    }
+
+    #[test]
+    fn host_allowed_rejects_loopback_aliases_when_bound_elsewhere() {
+        let bound = SocketAddr::from(([0, 0, 0, 0], 7778));
+        assert!(!host_allowed("localhost:7778", &bound));
+        assert!(host_allowed("0.0.0.0:7778", &bound));
+    }
+
+    #[test]
+    fn origin_allowed_strips_the_scheme_before_checking_the_host() {
+        let bound = loopback(7778);
+        assert!(origin_allowed("http://127.0.0.1:7778", &bound));
+        assert!(origin_allowed("http://localhost:7778", &bound));
+        assert!(!origin_allowed("http://evil.com:7778", &bound));
+        assert!(!origin_allowed("http://localhost:1234", &bound));
+    }
+
+    #[test]
+    fn check_bindable_allows_loopback_and_opted_in_non_loopback() {
+        assert!(check_bindable(&loopback(7778), false).is_ok());
+        let wide = SocketAddr::from(([0, 0, 0, 0], 7778));
+        assert!(check_bindable(&wide, false).is_err());
+        assert!(check_bindable(&wide, true).is_ok());
+    }
 
     #[test]
     fn trusted_proxy_matches_single_ips_and_cidrs() {
