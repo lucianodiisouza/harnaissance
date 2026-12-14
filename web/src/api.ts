@@ -111,6 +111,20 @@ export type Task = {
   dependsOn: string[];
   /** 1-based position among this project's Ready cards; null off the Ready column. */
   queuePosition: number | null;
+  /** The card's pull request, when it has one (omitted by the server otherwise). */
+  prUrl?: string | null;
+  /** The commit the card landed as, and when (ms). */
+  landedSha?: string | null;
+  landedAt?: number | null;
+  /** GitHub's cached view of the PR; absent when there is none or the lookup failed. */
+  pr?: {
+    title: string;
+    url: string;
+    state: string;
+    mergeable: string;
+    checks: { name: string; conclusion: string }[];
+    checksOk: boolean;
+  } | null;
 };
 
 export type AgentProfile = {
