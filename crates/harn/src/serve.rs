@@ -46,6 +46,9 @@ pub struct App {
     pub reg: Registry,
     /// Serializes every read-modify-write of task files.
     lock: Mutex<()>,
+    /// One gate per project id: two cards of a project never land at once.
+    /// Held across the checks, so it is never taken while holding `lock`.
+    landing: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Ids of tasks whose agent is running in this process.
     running: Mutex<HashSet<String>>,
     /// What each answering chat session or planning card is doing, by id.
@@ -227,6 +230,7 @@ impl App {
         let app = Arc::new(Self {
             reg: Registry::new(home),
             lock: Mutex::new(()),
+            landing: Mutex::new(HashMap::new()),
             running: Mutex::new(HashSet::new()),
             live: Mutex::new(HashMap::new()),
             drafts: Mutex::new(HashMap::new()),
@@ -2213,13 +2217,15 @@ impl App {
 
     /// Squash-merges a card's PR on GitHub, then marks the card done.
     fn merge_pr(&self, id: &str) -> Reply {
+        // The `gh` call is a network round trip: run it without the lock.
+        let url = {
+            let _g = self.lock.lock().unwrap();
+            let (_p, _board, t) = self.task(id)?;
+            t.pr_url.ok_or_else(|| conflict("this card has no PR"))?
+        };
+        inbox::merge(&url).map_err(|e| conflict(format!("{e:#}")))?;
         let _g = self.lock.lock().unwrap();
         let (_p, board, mut t) = self.task(id)?;
-        let url = t
-            .pr_url
-            .clone()
-            .ok_or_else(|| conflict("this card has no PR"))?;
-        inbox::merge(&url).map_err(|e| conflict(format!("{e:#}")))?;
         inbox::mark_merged(&board, &mut t)?;
         Ok(json!(t))
     }
@@ -2480,16 +2486,59 @@ impl App {
     /// can tell a [`land::LandError::Conflict`] apart from anything else and
     /// react differently; [`merge_task`] just reports it as a 409.
     fn try_land(&self, id: &str) -> Result<Value> {
-        let _g = self.lock.lock().unwrap();
-        let (p, board, mut t) = self.find(id)?.ok_or_else(not_found_err)?;
-        anyhow::ensure!(
-            t.column == Column::Review,
-            "only tasks in review can be merged"
-        );
-        let branch = t.branch.clone().ok_or_else(|| anyhow!("no branch"))?;
-        let cfg = Config::load(&p.path)?;
+        // Which project, without keeping the lock.
+        let project_id = {
+            let _g = self.lock.lock().unwrap();
+            self.find(id)?.ok_or_else(not_found_err)?.0.id
+        };
+        let gate = self
+            .landing
+            .lock()
+            .unwrap()
+            .entry(project_id)
+            .or_default()
+            .clone();
+        let _landing = gate.lock().unwrap();
+
+        // Snapshot under the global lock; the slow work runs without it.
+        let (p, branch, cfg) = {
+            let _g = self.lock.lock().unwrap();
+            let (p, _, t) = self.find(id)?.ok_or_else(not_found_err)?;
+            anyhow::ensure!(
+                t.column == Column::Review,
+                "only tasks in review can be merged"
+            );
+            let branch = t.branch.clone().ok_or_else(|| anyhow!("no branch"))?;
+            let cfg = Config::load(&p.path)?;
+            (p, branch, cfg)
+        };
         let landed = land::land(&p.path, &branch, &cfg.checks)?;
         let head = landed.head.clone();
+        let short = head[..head.len().min(10)].to_string();
+
+        // Back under the lock, the card may have changed: re-read it.
+        let g = self.lock.lock().unwrap();
+        let board = Board::open(&p.path);
+        let Some(mut t) = board.get(id)? else {
+            // Deleted meanwhile: the merge stands, only the branch is left.
+            let _ = git::git(&p.path, &["branch", "-D", &branch]);
+            return Ok(json!({ "task": null, "head": head, "checkout": landed.checkout_note() }));
+        };
+        if t.column != Column::Review || t.branch.as_deref() != Some(branch.as_str()) {
+            // Moved or sent back while landing: leave it where it is.
+            board.post(
+                id,
+                &ChatEntry::new(
+                    "harn",
+                    "status",
+                    format!(
+                        "{branch} was merged ({short}) while this card was being changed; \
+                         it stays where it is."
+                    ),
+                ),
+            )?;
+            return Ok(json!({ "task": t, "head": head, "checkout": landed.checkout_note() }));
+        }
         if let Some(wt) = t.worktree.take() {
             let _ = git::git(
                 &p.path,
@@ -2502,7 +2551,6 @@ impl App {
         t.landed_sha = Some(head.clone());
         t.landed_at = Some(crate::runlog::now_ms() as u64);
         board.save(&mut t)?;
-        let short = &head[..head.len().min(10)];
         board.post(
             id,
             &ChatEntry::new("harn", "status", format!("Merged {branch} ({short}).")),
@@ -2512,6 +2560,7 @@ impl App {
         }
         close_epics(&board);
         notify_unblocked(&board, id, &t.title);
+        drop(g);
         if cfg.autopilot.push == config::Push::Auto {
             let _ = self.start_push(&p);
         }
