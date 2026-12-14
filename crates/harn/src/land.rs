@@ -13,6 +13,28 @@ use anyhow::{anyhow, bail, Context, Result};
 use crate::checks;
 use crate::git::{exclude_harn_dir, git, HARN_DIR};
 
+/// A merge failure a caller can tell apart from the rest: a real conflict,
+/// recoverable only by rebasing the branch, as opposed to a transient
+/// failure (a lost race, a flaky check) worth retrying as is.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LandError {
+    Conflict { base: String, files: Vec<String> },
+}
+
+impl std::fmt::Display for LandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LandError::Conflict { base, files } => write!(
+                f,
+                "conflicts with {base} in {}; send it back to the agent or merge by hand",
+                files.join(", ")
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LandError {}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Landed {
     /// The base branch that moved.
@@ -119,14 +141,15 @@ fn merge_in_scratch(
         if git(&wt, &["merge", "--no-ff", "--quiet", "-m", &msg, branch]).is_err() {
             let files = git(&wt, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
             let _ = git(&wt, &["merge", "--abort"]);
-            let files: Vec<&str> = files.lines().collect();
+            let files: Vec<String> = files.lines().map(String::from).collect();
             if files.is_empty() {
                 bail!("could not merge {branch} into {base}");
             }
-            bail!(
-                "{branch} conflicts with {base} in {}; send it back to the agent or merge by hand",
-                files.join(", ")
-            );
+            return Err(LandError::Conflict {
+                base: base.to_string(),
+                files,
+            }
+            .into());
         }
         let results = checks::run_all(&wt, checks_)?;
         if !results.iter().all(|r| r.ok) {
@@ -301,6 +324,13 @@ mod tests {
             format!("{e:#}").contains("conflicts with main in README.md"),
             "{e:#}"
         );
+        match e.downcast_ref::<LandError>() {
+            Some(LandError::Conflict { base, files }) => {
+                assert_eq!(base, "main");
+                assert_eq!(files, &["README.md".to_string()]);
+            }
+            other => panic!("expected a Conflict, got {other:?}"),
+        }
         assert_eq!(git(r, &["rev-parse", "main"]).unwrap(), before);
         assert_eq!(git(r, &["status", "--porcelain"]).unwrap(), "");
     }

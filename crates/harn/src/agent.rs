@@ -199,7 +199,8 @@ impl Collector {
     }
 
     pub fn set_rate_limit(&mut self, rate_limit: RateLimit) {
-        *RATE_LIMIT.lock().unwrap() = Some(rate_limit.clone());
+        let key = rate_limit.kind.clone().unwrap_or_else(|| "unknown".into());
+        RATE_LIMITS.lock().unwrap().insert(key, rate_limit.clone());
         self.rate_limit = Some(rate_limit);
     }
 }
@@ -211,16 +212,22 @@ pub trait Adapter {
     /// The argument list for the CLI, without the program name.
     fn args(&self, cfg: &AgentConfig, req: &Request) -> Vec<String>;
     /// Folds one parsed JSON line of the agent's output into `collector`.
+    /// Only called for a CLI whose output is a `stream-json` event stream.
     fn push(&self, collector: &mut Collector, event: &Value);
-    /// The live feed lines worth showing for one event.
+    /// The live feed lines worth showing for one event. Only called for a
+    /// CLI whose output is a `stream-json` event stream.
     fn feed(&self, event: &Value) -> Vec<String>;
+    /// Builds the final result from the whole stdout and whether the
+    /// process exited successfully, for a CLI with no event stream to
+    /// collect from (`push`/`feed` are not called for it).
+    fn parse(&self, stdout: &str, exit_ok: bool) -> Result<AgentResult>;
 }
 
 /// The adapter for this project's configured agent.
 pub fn adapter_for(kind: AgentKind) -> Box<dyn Adapter> {
     match kind {
         AgentKind::Claude => Box::new(ClaudeAdapter),
-        AgentKind::Codex => todo!("Codex adapter: see the dependent task"),
+        AgentKind::Codex => Box::new(CodexAdapter),
     }
 }
 
@@ -256,6 +263,60 @@ impl Adapter for ClaudeAdapter {
 
     fn feed(&self, event: &Value) -> Vec<String> {
         crate::feed::render(event)
+    }
+
+    fn parse(&self, stdout: &str, _exit_ok: bool) -> Result<AgentResult> {
+        parse(stdout)
+    }
+}
+
+/// The Codex CLI (`codex exec`), in non-interactive mode. Codex prints plain
+/// text rather than a `stream-json` event stream, so this adapter only has a
+/// single-line result to show: no live tool-call feed, no cost reporting
+/// (Codex does not print one, so `total_cost_usd` is always 0.0), and no
+/// session resume (`--resume` is Claude-only and has no Codex equivalent, so
+/// `req.resume` is ignored).
+pub struct CodexAdapter;
+
+impl Adapter for CodexAdapter {
+    fn args(&self, cfg: &AgentConfig, req: &Request) -> Vec<String> {
+        let mut a: Vec<String> = vec!["exec".into(), "--skip-git-repo-check".into()];
+        // Codex has no `--allowedTools` equivalent to let specific commands
+        // through; its sandbox is coarser, so `permission_mode` picks one of
+        // Codex's own approval levels instead.
+        a.push(match cfg.permission_mode.as_str() {
+            "bypassPermissions" => "--dangerously-bypass-approvals-and-sandbox".into(),
+            "acceptEdits" => "--full-auto".into(),
+            _ => "--sandbox=read-only".into(),
+        });
+        if let Some(m) = &cfg.model {
+            a.extend(["--model".into(), m.clone()]);
+        }
+        a.extend(cfg.extra_args.iter().cloned());
+        // Codex exec has no flag for extra system instructions, so they are
+        // folded into the prompt itself.
+        let prompt = if req.system.is_empty() {
+            req.prompt.to_string()
+        } else {
+            format!("{}\n\n{}", req.system, req.prompt)
+        };
+        a.push(prompt);
+        a
+    }
+
+    fn push(&self, _collector: &mut Collector, _event: &Value) {}
+
+    fn feed(&self, _event: &Value) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn parse(&self, stdout: &str, exit_ok: bool) -> Result<AgentResult> {
+        Ok(AgentResult {
+            is_error: !exit_ok,
+            result: stdout.trim().to_string(),
+            total_cost_usd: 0.0,
+            ..Default::default()
+        })
     }
 }
 
@@ -506,7 +567,10 @@ pub struct RateLimit {
     pub at: u64,
 }
 
-static RATE_LIMIT: std::sync::Mutex<Option<RateLimit>> = std::sync::Mutex::new(None);
+/// The latest observation per window kind ("five_hour", "seven_day", ...), so
+/// an event for one window never overwrites what was last seen for another.
+static RATE_LIMITS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, RateLimit>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 impl RateLimit {
     pub fn parse(info: &Value, now: u64) -> Option<Self> {
@@ -537,12 +601,23 @@ impl RateLimit {
 }
 
 /// The last `rate_limit_event` any agent call printed, while it still matters.
+/// Windows are tracked separately (see [`RATE_LIMITS`]); this picks the most
+/// recently observed one still worth showing, for callers that only want one.
 pub fn rate_limit(now: u64) -> Option<RateLimit> {
-    RATE_LIMIT
+    RATE_LIMITS
         .lock()
         .unwrap()
-        .clone()
+        .values()
         .filter(|r| r.worth_showing(now))
+        .max_by_key(|r| r.at)
+        .cloned()
+}
+
+/// Every window's last observation, regardless of whether it is still worth
+/// showing: callers that decide per-window (like finish mode) need the raw
+/// data, including a reset that has already passed.
+pub fn rate_limits() -> Vec<RateLimit> {
+    RATE_LIMITS.lock().unwrap().values().cloned().collect()
 }
 
 /// An agent call stopped by the plan's limit, as an error a caller can tell
@@ -839,10 +914,19 @@ fn run_events(
     });
     let mut last = Instant::now();
     let mut killed = None;
+    // Codex prints plain text, not `stream-json` events: there is nothing to
+    // feed the collector or `on_event`, so its lines are just kept for the
+    // final result.
+    let mut raw_output = String::new();
     loop {
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(line) => {
                 last = Instant::now();
+                if cfg.kind != AgentKind::Claude {
+                    raw_output.push_str(&line);
+                    raw_output.push('\n');
+                    continue;
+                }
                 let Ok(event) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
@@ -873,6 +957,11 @@ fn run_events(
         res.result = why;
         res.duration_ms = start.elapsed().as_millis();
         collector.finish(&mut res);
+        return Ok(res);
+    }
+    if cfg.kind != AgentKind::Claude {
+        let mut res = adapter.parse(&raw_output, status.success())?;
+        res.duration_ms = start.elapsed().as_millis();
         return Ok(res);
     }
     // Stopped by the plan's limit before it could print a result.
@@ -1013,6 +1102,33 @@ mod tests {
     }
 
     #[test]
+    fn tracks_the_latest_observation_per_window_kind() {
+        // Kinds unique to this test: `RATE_LIMITS` is process-global, and
+        // other tests (e.g. `reads_the_rate_limit_event`) also write
+        // "five_hour"/"seven_day" and run concurrently.
+        let window_a = serde_json::json!({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "rejected", "resetsAt": 1767225600, "rateLimitType": "test_window_a", "utilization": 1.0
+        }});
+        let window_b = serde_json::json!({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "allowed_warning", "resetsAt": 1767400000, "rateLimitType": "test_window_b", "utilization": 0.85
+        }});
+        let mut c = Collector::default();
+        c.push(&ClaudeAdapter, &window_a);
+        c.push(&ClaudeAdapter, &window_b);
+        let kinds: std::collections::HashSet<Option<String>> =
+            rate_limits().into_iter().map(|r| r.kind).collect();
+        assert!(kinds.contains(&Some("test_window_a".to_string())));
+        assert!(kinds.contains(&Some("test_window_b".to_string())));
+        // A later test_window_b event does not clobber the earlier
+        // test_window_a one.
+        let still_there = rate_limits()
+            .into_iter()
+            .find(|r| r.kind.as_deref() == Some("test_window_a"))
+            .unwrap();
+        assert_eq!(still_there.status, "rejected");
+    }
+
+    #[test]
     fn spots_usage_limits() {
         assert_eq!(
             usage_limit("Claude AI usage limit reached|1767225600"),
@@ -1058,6 +1174,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn kills_an_agent_that_goes_quiet() {
         use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
@@ -1137,6 +1254,79 @@ mod tests {
         );
         assert!(!a.contains(&"--append-system-prompt".to_string()));
         assert!(!a.contains(&"--resume".to_string()));
+    }
+
+    #[test]
+    fn codex_adapter_builds_args() {
+        let cfg = AgentConfig {
+            kind: AgentKind::Codex,
+            model: Some("gpt-5-codex".into()),
+            permission_mode: "acceptEdits".into(),
+            ..AgentConfig::default()
+        };
+        let a = CodexAdapter.args(
+            &cfg,
+            &Request {
+                prompt: "do it",
+                system: "ctx",
+                resume: Some("ignored"),
+            },
+        );
+        assert_eq!(
+            a,
+            [
+                "exec",
+                "--skip-git-repo-check",
+                "--full-auto",
+                "--model",
+                "gpt-5-codex",
+                "ctx\n\ndo it",
+            ]
+        );
+    }
+
+    #[test]
+    fn codex_adapter_parses_output() {
+        let res = CodexAdapter.parse("some thinking\nDone.\n", true).unwrap();
+        assert_eq!(res.result, "some thinking\nDone.");
+        assert!(!res.is_error);
+        assert_eq!(res.total_cost_usd, 0.0);
+
+        let res = CodexAdapter.parse("boom", false).unwrap();
+        assert!(res.is_error);
+        assert_eq!(res.result, "boom");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn runs_a_fake_codex_script() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let script = d.path().join("codex");
+        std::fs::write(&script, "#!/bin/sh\necho 'All done.'\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = AgentConfig {
+            command: script.display().to_string(),
+            kind: AgentKind::Codex,
+            ..AgentConfig::default()
+        };
+        let req = Request {
+            prompt: "x",
+            system: "",
+            resume: None,
+        };
+        let res = run_limited(
+            d.path(),
+            &cfg,
+            &req,
+            &mut |_| {},
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert!(!res.is_error);
+        assert_eq!(res.result, "All done.");
+        assert_eq!(res.total_cost_usd, 0.0);
     }
 
     fn env(pairs: &[&str]) -> Vec<(String, String)> {

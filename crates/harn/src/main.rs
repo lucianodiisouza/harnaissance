@@ -43,6 +43,9 @@ enum Command {
         /// Keep each case's worktree and branch after it finishes.
         #[arg(long)]
         keep: bool,
+        /// Override `review.enabled` from harn.toml for this run.
+        #[arg(long, value_name = "BOOL")]
+        review: Option<bool>,
     },
     /// Build or update the repository's hash index.
     Index,
@@ -54,6 +57,10 @@ enum Command {
         /// Serve the built web app from this directory (e.g. web/dist).
         #[arg(long, value_name = "DIR")]
         web: Option<std::path::PathBuf>,
+        /// Allow binding to a non-loopback address despite having no
+        /// authentication yet. Logs a loud warning on every start.
+        #[arg(long)]
+        insecure_no_auth: bool,
     },
     /// Install or remove `harn serve` as an OS-managed background service.
     Service {
@@ -68,6 +75,14 @@ enum ServiceAction {
     Install,
     /// Stop the service and remove its unit file.
     Uninstall,
+}
+
+/// Overrides `config.review.enabled` when `review` is set, leaving it
+/// untouched otherwise.
+fn apply_review_override(config: &mut Config, review: Option<bool>) {
+    if let Some(enabled) = review {
+        config.review.enabled = enabled;
+    }
 }
 
 fn main() -> Result<()> {
@@ -100,6 +115,7 @@ fn main() -> Result<()> {
             case,
             max_attempts,
             keep,
+            review,
         } => {
             let cwd = std::env::current_dir()?;
             let root = harn::git::repo_root(&cwd)?;
@@ -107,8 +123,15 @@ fn main() -> Result<()> {
             if let Some(n) = max_attempts {
                 config.max_attempts = n;
             }
+            apply_review_override(&mut config, review);
             let suite_path = suite.unwrap_or_else(|| eval::DEFAULT_SUITE.to_string());
-            let cases = eval::load(std::path::Path::new(&suite_path))?;
+            let suite_path_buf = std::path::Path::new(&suite_path);
+            let resolved = if suite_path_buf.is_absolute() {
+                suite_path_buf.to_path_buf()
+            } else {
+                root.join(suite_path_buf)
+            };
+            let cases = eval::load(&resolved)?;
             let selected = eval::filter(&cases, &case)?;
             let summary = eval::run_suite(&cwd, &selected, &config, keep)?;
             print!("{}", eval::render(&summary));
@@ -131,7 +154,11 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
-        Command::Serve { addr, web } => {
+        Command::Serve {
+            addr,
+            web,
+            insecure_no_auth,
+        } => {
             // Checks and agents inherit this PATH; launchd's has no cargo.
             let path = std::env::var_os("PATH");
             let cargo = harn::update::find_cargo();
@@ -142,7 +169,7 @@ fn main() -> Result<()> {
                 );
                 std::env::set_var("PATH", p);
             }
-            harn::serve::serve(&addr, harn::projects::home(), web)
+            harn::serve::serve(&addr, harn::projects::home(), web, insecure_no_auth)
         }
         Command::Service { action } => {
             let user_home = harn::service::user_home()?;
@@ -233,6 +260,7 @@ mod tests {
             case,
             max_attempts,
             keep,
+            review,
         } = cli.command
         else {
             panic!("expected Eval");
@@ -241,6 +269,7 @@ mod tests {
         assert!(case.is_empty());
         assert_eq!(max_attempts, None);
         assert!(!keep);
+        assert_eq!(review, None);
     }
 
     #[test]
@@ -257,6 +286,8 @@ mod tests {
             "--max-attempts",
             "2",
             "--keep",
+            "--review",
+            "true",
         ])
         .unwrap();
         let Command::Eval {
@@ -264,6 +295,7 @@ mod tests {
             case,
             max_attempts,
             keep,
+            review,
         } = cli.command
         else {
             panic!("expected Eval");
@@ -272,5 +304,19 @@ mod tests {
         assert_eq!(case, vec!["a".to_string(), "b".to_string()]);
         assert_eq!(max_attempts, Some(2));
         assert!(keep);
+        assert_eq!(review, Some(true));
+    }
+
+    #[test]
+    fn review_flag_overrides_config_when_applied() {
+        let mut config = Config::default();
+        assert!(!config.review.enabled);
+        apply_review_override(&mut config, Some(true));
+        assert!(config.review.enabled);
+
+        let mut config = Config::default();
+        config.review.enabled = true;
+        apply_review_override(&mut config, None);
+        assert!(config.review.enabled, "untouched when the flag is absent");
     }
 }

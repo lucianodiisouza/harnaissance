@@ -394,11 +394,11 @@ function ServerControls() {
     if (step === "waiting" || step === "restarting") setRestarting(true);
     else if (restarting && !down && step === "idle") window.location.reload();
   }, [step, down, restarting]);
-  const act = (url: string) => async () => {
+  const act = (url: string, body?: unknown) => async () => {
     setBusy(true);
     setError(null);
     try {
-      await api("POST", url);
+      await api("POST", url, body);
       reload();
     } catch (e) {
       setError((e as Error).message);
@@ -427,6 +427,17 @@ function ServerControls() {
         <Button size="sm" disabled={busy} onClick={act(info.paused ? "/api/worker/run" : "/api/worker/pause")}>
           {info.paused ? "Run worker" : "Pause worker"}
         </Button>
+        <Hint
+          text={
+            info.reviewOnly
+              ? "Back to normal: every Ready card runs, Backlog is planned, standing goals fire."
+              : "Only cards sent back from Review (or retried) run. New Ready cards wait; no planning, no standing goals."
+          }
+        >
+          <Button size="sm" disabled={busy} onClick={act(info.reviewOnly ? "/api/worker/all" : "/api/worker/review-only")}>
+            {info.reviewOnly ? "Run all cards" : "Review only"}
+          </Button>
+        </Hint>
         {info.source && (
           <>
             <Button size="sm" disabled={busy || working} onClick={act("/api/server/check")}>
@@ -445,6 +456,16 @@ function ServerControls() {
       </Actions>
       {status && <p className="muted small">{status}</p>}
       {step === "failed" && info.update.log.length > 0 && <ErrorBlock boxed>{info.update.log.join("\n")}</ErrorBlock>}
+      <Choice
+        label="Finish mode"
+        value={info.finishOverride}
+        onChange={(v) => act("/api/worker/finish-mode", { on: v === "auto" ? null : v === "on" })()}
+        options={[
+          { value: "auto", label: "Auto", hint: "Kicks in on its own near the usage limit." },
+          { value: "on", label: "Force on", hint: "Running cards finish, nothing new starts, regardless of usage." },
+          { value: "off", label: "Force off", hint: "New cards keep starting even near the usage limit." },
+        ]}
+      />
       {error && <FieldError>{error}</FieldError>}
     </div>
   );

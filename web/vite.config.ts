@@ -5,6 +5,11 @@ import tailwindcss from "@tailwindcss/vite";
 
 // The board talks to `harn serve` (default 127.0.0.1:7778). In dev, Vite
 // proxies /api there; in production `harn serve --web web/dist` serves both.
+// `harn serve` guards every request with a loopback Host/Origin check (see
+// `serve.rs`'s `host_allowed`/`origin_allowed`), so the proxy must rewrite
+// the Host header to the target (`changeOrigin: true`) and drop the
+// browser's own Origin header (`http://localhost:7777`), or the backend
+// would 403 it.
 //
 // The PWA manifest, icons and service worker are plain static files under
 // `web/public/` (see manifest.webmanifest and sw.js) rather than a Vite
@@ -15,6 +20,14 @@ export default defineConfig({
   server: {
     port: 7777,
     strictPort: true,
-    proxy: { "/api": process.env.HARN_API ?? "http://127.0.0.1:7778" },
+    proxy: {
+      "/api": {
+        target: process.env.HARN_API ?? "http://127.0.0.1:7778",
+        changeOrigin: true,
+        configure: (proxy) => {
+          proxy.on("proxyReq", (proxyReq) => proxyReq.removeHeader("origin"));
+        },
+      },
+    },
   },
 });

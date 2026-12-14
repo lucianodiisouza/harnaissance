@@ -55,6 +55,19 @@ export type EvalCase = {
 
 export type EvalRun = { id: string; startedAt: number; cases: EvalCase[] };
 
+export type InboxCheck = { name: string; status: "pass" | "fail" | "error" | "pending" };
+
+export type InboxRow = {
+  taskId: string;
+  project: string;
+  projectName: string;
+  title: string;
+  url: string;
+  checks: InboxCheck[];
+  checksOk: boolean;
+  mergeable: boolean | null;
+};
+
 export const totalTokens = (u: Usage) =>
   u.input_tokens + u.output_tokens + u.cache_creation_input_tokens + u.cache_read_input_tokens;
 
@@ -90,12 +103,28 @@ export type Task = {
   pending?: string | null;
   /** The epic this card is in, or the card the planner split it from. */
   parent: string | null;
+  /** Files or folders the planner expects this card to change. */
+  touches: string[];
   priority: Priority;
   kind: "task" | "epic";
   /** Other cards on this board that must be Done before this one runs. */
   dependsOn: string[];
   /** 1-based position among this project's Ready cards; null off the Ready column. */
   queuePosition: number | null;
+  /** The card's pull request, when it has one (omitted by the server otherwise). */
+  prUrl?: string | null;
+  /** The commit the card landed as, and when (ms). */
+  landedSha?: string | null;
+  landedAt?: number | null;
+  /** GitHub's cached view of the PR; absent when there is none or the lookup failed. */
+  pr?: {
+    title: string;
+    url: string;
+    state: string;
+    mergeable: string;
+    checks: { name: string; conclusion: string }[];
+    checksOk: boolean;
+  } | null;
 };
 
 export type AgentProfile = {
@@ -120,6 +149,8 @@ export type Project = {
   /** The card prefix from harn.toml's [board]; empty for #12. */
   prefix: string;
   counts: Record<Column, number>;
+  /** The group it belongs to, if any. */
+  groupId?: string | null;
   /** Only in the answer to adding a project. */
   wroteToml?: boolean;
   indexed?: { files: number; symbols: number };
@@ -134,7 +165,11 @@ export type Settings = {
   digestHour: number;
 };
 
-export type Hold = { kind: "usage_limit" | "budget" | "paused" | "restarting"; reason: string; until: number | null };
+export type Hold = {
+  kind: "usage_limit" | "budget" | "paused" | "restarting" | "finish_mode";
+  reason: string;
+  until: number | null;
+};
 
 /** This harn server: its checkout, version, the worker pause and an update in progress. */
 export type ServerInfo = {
@@ -143,12 +178,18 @@ export type ServerInfo = {
   version: string | null;
   dirty: boolean;
   paused: boolean;
+  /** Started with `--insecure-no-auth`: bound beyond loopback, no auth. */
+  insecureNoAuth: boolean;
+  /** Only cards sent back from Review (or retried) run; nothing is planned. */
+  reviewOnly: boolean;
   update: {
     step: "idle" | "checking" | "pulling" | "building" | "waiting" | "restarting" | "failed";
     message: string;
     behind: number | null;
     log: string[];
   };
+  /** The manual override of finish mode: forced on/off, or left to the usual detection. */
+  finishOverride: "auto" | "on" | "off";
 };
 /** What the Claude CLI last said about the plan's usage limit (its rate_limit_event). */
 export type RateLimit = {
@@ -161,12 +202,15 @@ export type RateLimit = {
 
 export type ServerStatus = {
   hold: Hold | null;
+  /** Set while finish mode holds fresh cards back (automatic near the usage limit, or forced on). */
+  finishMode?: Hold | null;
   /** Only while near or at the limit, and before the window resets. */
   limit?: RateLimit | null;
   spent24h: number;
   dailyBudgetUsd: number;
   running: number;
   maxParallel: number;
+  reviewOnly?: boolean;
 };
 
 /** Calls the harn serve API; throws the server's error message on failure. */
@@ -233,3 +277,56 @@ export function useAgents(project: string | null): AgentsInfo | null {
   }, [project]);
   return info;
 }
+
+/** One kind of harn failure, grouped by fingerprint (see `errlog.rs`). */
+export type ErrorGroup = {
+  id: string;
+  source: string;
+  message: string;
+  detail: string;
+  count: number;
+  firstAt: number;
+  lastAt: number;
+  card: string | null;
+  filedAt: number | null;
+  muted: boolean;
+  cardState: { project: string; number: number; column: Column; title: string } | null;
+};
+
+export type ErrorCardSettings = { column: "off" | "backlog" | "ready"; project: string | null };
+
+export type ErrorLog = {
+  groups: ErrorGroup[];
+  lines: { at: number; level: "info" | "error"; text: string }[];
+  settings: ErrorCardSettings;
+  /** Where cards go right now; null when no project matches. */
+  project: string | null;
+};
+
+/** A product that spans several repos (see `projects.rs` `Group`). */
+export type Group = {
+  id: string;
+  name: string;
+  root: string | null;
+  contextFiles: string[];
+  projects: { id: string; name: string; path: string }[];
+  spend24h: number;
+};
+
+/** How the sidebar lists projects; saved on the server (`sidebar.rs`). */
+export type SidebarPrefs = { pinned: string[]; archived: string[]; order: string[]; collapsed: string[] };
+
+export type ProjectOverview = {
+  spend24h: number;
+  knobs: {
+    queue: boolean;
+    plan: boolean;
+    land: string;
+    push: string;
+    review: boolean;
+    maxCostUsd: number;
+    goal: string;
+    goalEveryMinutes: number;
+  } | null;
+  group: { id: string; name: string; root: string | null; contextFiles: string[] } | null;
+};

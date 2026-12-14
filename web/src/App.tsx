@@ -1,12 +1,19 @@
 import { useEffect, useRef, useState } from "react";
-import { usePoll, type Project, type ServerStatus } from "./api";
+import { useCallback, type ReactNode } from "react";
+import { api, usePoll, type Group, type Project, type ServerInfo, type ServerStatus } from "./api";
 import { Board } from "./Board";
 import { Run } from "./Run";
 import { Evals } from "./Evals";
+import { Inbox } from "./Inbox";
+import { Logs } from "./Logs";
+import { ErrorBoundary } from "./ErrorBoundary";
 import { Chat } from "./Chat";
 import { ConfigPage } from "./Config";
 import { AddProject, SettingsDialog } from "./Dialogs";
-import { Badge, Button, Card, Hint, Tabs, Toast } from "./ui";
+import { Sidebar } from "./Sidebar";
+import { Overview } from "./Overview";
+import { Switcher, useSwitcherKey } from "./Switcher";
+import { Button, Card, Tabs, Toast } from "./ui";
 
 function useHash() {
   const [hash, setHash] = useState(window.location.hash || "#/");
@@ -20,17 +27,22 @@ function useHash() {
 
 export const go = (h: string) => (window.location.hash = h);
 
-/** `#/p/<project>/<view>/<arg>`; `#/` is the All board. */
+/** `#/p/<project>/<view>/<arg>`; `#/` is the All board. A project with no view opens on its overview. */
 function parse(hash: string) {
   const parts = hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
+  if (parts[0] === "inbox") return { project: "all", view: "inbox", arg: undefined };
+  if (parts[0] === "logs") return { project: "all", view: "logs", arg: parts[1] || undefined };
   if (parts[0] !== "p" || !parts[1]) return { project: "all", view: "board", arg: undefined };
-  return { project: parts[1], view: parts[2] || "board", arg: parts.slice(3).join("/") || undefined };
+  return { project: parts[1], view: parts[2] || "home", arg: parts.slice(3).join("/") || undefined };
 }
 
 export function App() {
   const route = parse(useHash());
   const projects = usePoll<Project[]>("/api/projects", 3000);
-  const [dialog, setDialog] = useState<"project" | "settings" | null>(null);
+  const groups = usePoll<Group[]>("/api/groups", 10000);
+  const [dialog, setDialog] = useState<"project" | "settings" | "search" | null>(null);
+  const openSwitcher = useCallback(() => setDialog("search"), []);
+  useSwitcherKey(openSwitcher);
   const [notice, setNotice] = useState<string | null>(null);
   useEffect(() => {
     if (!notice) return;
@@ -64,62 +76,72 @@ export function App() {
   const list = projects.data ?? [];
   const current = list.find((p) => p.id === route.project);
   const base = `#/p/${encodeURIComponent(route.project)}`;
+  const group = current?.groupId ? (groups.data ?? []).find((g) => g.id === current.groupId) : undefined;
 
   return (
     <div className="app">
-      <aside className="side">
-        <a className="brand" href="#/">
-          harn<span>aissance</span>
-        </a>
-        <div className="side-label">Boards</div>
-        <a className={`side-item ${route.project === "all" ? "on" : ""}`} href="#/">
-          <span>All projects</span>
-          <Badge n={list.reduce((s, p) => s + p.counts.running, 0)} live />
-        </a>
-        {list.map((p) => (
-          <Hint key={p.id} text={p.path}>
-            <a className={`side-item ${route.project === p.id ? "on" : ""}`} href={`#/p/${encodeURIComponent(p.id)}`}>
-              <span>{p.name}</span>
-              <Badge n={p.counts.running} live />
-              <Badge n={p.counts.review} />
-            </a>
-          </Hint>
-        ))}
-        <Button className="side-add" onClick={() => setDialog("project")}>
-          + Add project
-        </Button>
-        <div className="side-foot">
-          <Button className="side-item" onClick={() => setDialog("settings")}>
-            Settings
-          </Button>
-        </div>
-      </aside>
+      <Sidebar
+        route={route}
+        projects={list}
+        groups={groups.data ?? []}
+        onGroupsChanged={groups.reload}
+        onAddProject={() => setDialog("project")}
+        onSettings={() => setDialog("settings")}
+        onSearch={openSwitcher}
+        onProjectsChanged={projects.reload}
+      />
 
       <main className="main">
-        <LimitBanner />
+        <InsecureBanner />
+        <LimitBanner reviewCount={list.reduce((s, p) => s + p.counts.review, 0)} />
+        <ReviewOnlyBanner />
+        <ErrorBoundary key={route.view + route.project}>
         {projects.error && !projects.data ? (
           <Offline error={projects.error} />
         ) : route.view === "runs" && route.arg ? (
           <Run project={route.project} log={route.arg} />
+        ) : route.view === "inbox" ? (
+          <>
+            <PageHead crumbs={["Overview"]} title="Inbox" />
+            <Inbox />
+          </>
+        ) : route.view === "logs" ? (
+          <>
+            <PageHead crumbs={["System"]} title="Logs" />
+            <Logs open={route.arg} projects={list} />
+          </>
         ) : (
           <>
-            <header className="page-head">
-              <h1>{route.project === "all" ? "All projects" : current?.name ?? route.project}</h1>
+            <PageHead
+              crumbs={
+                route.project === "all"
+                  ? ["Overview"]
+                  : [
+                      "Projects",
+                      ...(group ? [group.name] : []),
+                    ]
+              }
+              title={route.project === "all" ? "All projects" : current?.name ?? route.project}
+              avatar={route.project !== "all" ? (current?.name ?? route.project) : undefined}
+            >
               {current && <code className="muted">{current.path}</code>}
               {route.project !== "all" && (
                 <Tabs
                   variant="pill"
                   value={route.view === "t" ? "board" : route.view}
                   items={[
-                    { id: "board", label: "Board", href: base },
+                    { id: "home", label: "Overview", href: base },
+                    { id: "board", label: "Board", href: `${base}/board` },
                     { id: "chat", label: "Chat", href: `${base}/chat` },
                     { id: "config", label: "Config", href: `${base}/config` },
                     { id: "evals", label: "Evals", href: `${base}/evals` },
                   ]}
                 />
               )}
-            </header>
-            {route.view === "chat" && route.project !== "all" ? (
+            </PageHead>
+            {route.view === "home" ? (
+              current ? <Overview project={current} /> : <p className="muted">{projects.data ? "No such project." : "Loading…"}</p>
+            ) : route.view === "chat" && route.project !== "all" ? (
               <Chat project={route.project} session={route.arg} />
             ) : route.view === "config" ? (
               <ConfigPage project={route.project} onRemoved={() => { projects.reload(); go("#/"); }} />
@@ -136,6 +158,7 @@ export function App() {
             )}
           </>
         )}
+        </ErrorBoundary>
       </main>
 
       {dialog === "project" && (
@@ -144,7 +167,7 @@ export function App() {
           onAdded={(p) => {
             setDialog(null);
             projects.reload();
-            go(`#/p/${encodeURIComponent(p.id)}`);
+            go(`#/p/${encodeURIComponent(p.id)}/board`);
             const done = [p.wroteToml && "wrote harn.toml", p.indexed && `mapped ${p.indexed.files.toLocaleString()} files`]
               .filter(Boolean)
               .join(" and ");
@@ -158,7 +181,30 @@ export function App() {
         </Toast>
       )}
       {dialog === "settings" && <SettingsDialog onClose={() => setDialog(null)} />}
+      {dialog === "search" && <Switcher projects={list} onClose={() => setDialog(null)} onSettings={() => setDialog("settings")} />}
     </div>
+  );
+}
+
+/** A page's header: where it sits (crumbs), its title, then whatever follows (path, tabs). */
+function PageHead({ crumbs, title, avatar, children }: { crumbs: ReactNode[]; title: string; avatar?: string; children?: ReactNode }) {
+  return (
+    <header className="page-head">
+      <nav className="crumbs" aria-label="Breadcrumb">
+        {crumbs.map((c, i) => (
+          <span key={i}>{c}</span>
+        ))}
+      </nav>
+      <h1>
+        {avatar && (
+          <i className="side-avatar head-avatar" aria-hidden>
+            {avatar.slice(0, 1).toUpperCase()}
+          </i>
+        )}
+        {title}
+      </h1>
+      {children}
+    </header>
   );
 }
 
@@ -173,6 +219,54 @@ function Offline({ error }: { error: string }) {
   );
 }
 
+/**
+ * Shown on every page while this harn runs with `--insecure-no-auth` on a
+ * non-loopback bind: there is no login yet, so anyone who can reach the
+ * host can run agents with this user's Claude login and git push keys.
+ */
+function InsecureBanner() {
+  const { data } = usePoll<ServerInfo>("/api/server", 10000);
+  if (!data?.insecureNoAuth) return null;
+  return (
+    <div className="limit-banner reached" role="alert">
+      <b>No authentication: reachable from the network</b>
+      <span className="limit-why">
+        Started with --insecure-no-auth on a non-loopback address. Anyone who can reach this host can run agents
+        with your Claude login and git push keys. Put it behind an authenticated proxy (Tailscale, Cloudflare
+        Access, Caddy with auth) or bind to loopback.
+      </span>
+    </div>
+  );
+}
+
+/** Says the worker is in review-only mode, on every page, with the way out. */
+function ReviewOnlyBanner() {
+  const { data, reload } = usePoll<ServerStatus>("/api/status", 5000);
+  const [busy, setBusy] = useState(false);
+  if (!data?.reviewOnly) return null;
+  const off = async () => {
+    setBusy(true);
+    try {
+      await api("POST", "/api/worker/all");
+      reload();
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="limit-banner near" role="status">
+      <b>Review only</b>
+      <span>new cards wait in Ready</span>
+      <span className="limit-why">
+        Only cards sent back from Review (or retried) run. Nothing is planned from Backlog and standing goals don't fire.{" "}
+        <Button size="sm" variant="ghost" disabled={busy} onClick={off}>
+          Run all cards
+        </Button>
+      </span>
+    </div>
+  );
+}
+
 const WINDOWS: Record<string, string> = {
   five_hour: "5-hour window",
   seven_day: "weekly limit",
@@ -182,15 +276,37 @@ const WINDOWS: Record<string, string> = {
 
 /**
  * The Claude plan's usage limit, on every page: red once it is reached (the
- * cards wait in Ready until the reset), yellow when the CLI says it is near.
+ * cards wait in Ready until the reset), yellow when the CLI says it is near,
+ * blue while finish mode holds new cards back so running work can wrap up.
  * Only what the CLI reports; harn does not estimate usage.
  */
-function LimitBanner() {
+function LimitBanner({ reviewCount }: { reviewCount: number }) {
   const { data } = usePoll<ServerStatus>("/api/status", 10000);
   const hold = data?.hold?.kind === "usage_limit" ? data.hold : null;
+  const finishMode = data?.finishMode ?? null;
   const limit = data?.limit ?? null;
   const reached = !!hold || limit?.status === "rejected";
   const near = !reached && limit?.status === "allowed_warning";
+  const nudge = reviewCount > 0 && (reached || near || !!finishMode) ? (
+    <span className="limit-nudge">
+      {reviewCount} card{reviewCount === 1 ? "" : "s"} wait for your review — reviewing costs no tokens.
+    </span>
+  ) : null;
+  if (finishMode) {
+    const window = limit?.kind ? WINDOWS[limit.kind] ?? limit.kind.replace(/_/g, " ") : null;
+    const used = limit?.utilization != null ? `${Math.round(limit.utilization * 100)}%` : null;
+    const resets = limit?.resetsAt ?? finishMode.until ?? null;
+    return (
+      <div className="limit-banner finishing" role="status">
+        <b>Finish mode</b>
+        <span className="limit-why">
+          {used && window ? `Near the ${window} (${used}${resets ? `, resets ${atDay(resets)}` : ""}): ` : ""}
+          finishing work in progress, no new cards.
+        </span>
+        {nudge}
+      </div>
+    );
+  }
   if (!reached && !near) return null;
   const at = (ts: number) => new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   const resets = limit?.resetsAt ?? hold?.until ?? null;
@@ -206,6 +322,13 @@ function LimitBanner() {
           ? "Cards wait in Ready and start again on their own after the reset."
           : "Cards keep running; they pause on their own if the limit is reached."}
       </span>
+      {nudge}
     </div>
   );
+}
+
+/** "Fri 09:00" — day and time, for a reset that may not be today. */
+function atDay(ts: number) {
+  const d = new Date(ts);
+  return `${d.toLocaleDateString([], { weekday: "short" })} ${d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
 }

@@ -31,6 +31,9 @@ pub struct Config {
     pub autopilot: Autopilot,
     /// How the board shows this project's cards.
     pub board: BoardConfig,
+    /// Near the Claude plan's usage limit, hold new work and finish what is
+    /// already running.
+    pub limits: Limits,
     /// The role this run plays, set by [`Config::for_agent`]; not read from the file.
     #[serde(skip)]
     pub role: Option<Role>,
@@ -86,6 +89,10 @@ pub struct Profile {
     /// Extra environment variables for this profile's `claude` call;
     /// merged onto `[agent.env]`, overriding same-named keys.
     pub env: Option<BTreeMap<String, String>>,
+    /// Glob-like patterns (`*` within a segment, `**` for any number of
+    /// segments, e.g. `web/**`) matched against a card's mentioned files to
+    /// auto-pick this profile. Empty means never matched by file.
+    pub paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -123,6 +130,32 @@ pub struct BoardConfig {
     pub prefix: String,
 }
 
+/// Near the Claude plan's usage limit, hold new work and finish what is
+/// already running instead.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    /// Whether the worker enters finish mode near the usage limit at all.
+    pub finish_mode: bool,
+    /// A window counts as "near the limit" once its utilization reaches this
+    /// fraction (0-1), or the CLI itself says `allowed_warning`.
+    pub finish_threshold: f64,
+    /// Finish mode only kicks in if the window has at least this many
+    /// minutes left before it resets; a reset moments away is not worth
+    /// holding new work back for.
+    pub finish_min_minutes_to_reset: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            finish_mode: true,
+            finish_threshold: 0.8,
+            finish_min_minutes_to_reset: 60,
+        }
+    }
+}
+
 /// A card prefix: empty, or up to 10 letters and digits starting with a letter.
 pub fn valid_prefix(p: &str) -> bool {
     p.is_empty()
@@ -146,6 +179,11 @@ pub struct Autopilot {
     /// After a merge, push the branch to the remote (`auto`), only when
     /// someone presses Push (`manual`), or never show it (`off`).
     pub push: Push,
+    /// A standing goal the chat pursues on its own, refilling the backlog.
+    /// Empty means no goal.
+    pub goal: String,
+    /// How often the goal fires, in minutes. 0 means off.
+    pub goal_every_minutes: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -272,6 +310,7 @@ impl Default for Config {
             max_cost_usd: 0.0,
             autopilot: Autopilot::default(),
             board: BoardConfig::default(),
+            limits: Limits::default(),
             role: None,
             local_allow: BTreeMap::new(),
         }
@@ -302,7 +341,10 @@ impl Default for AgentConfig {
 
 impl Config {
     pub fn parse(text: &str) -> Result<Self> {
-        let config: Self = toml::from_str(text).context("invalid harn.toml")?;
+        let mut config: Self = toml::from_str(text).context("invalid harn.toml")?;
+        if config.agent.kind == AgentKind::Codex && config.agent.command == "claude" {
+            config.agent.command = "codex".into();
+        }
         anyhow::ensure!(config.max_attempts >= 1, "max_attempts must be at least 1");
         anyhow::ensure!(
             config.max_cost_usd >= 0.0,
@@ -423,6 +465,12 @@ pub struct Knobs {
     /// The card prefix (`[board] prefix`); empty for `#12`.
     #[serde(default)]
     pub prefix: String,
+    /// A standing goal the chat pursues on its own; empty for none.
+    #[serde(default)]
+    pub goal: String,
+    /// How often the goal fires, in minutes. 0 means off.
+    #[serde(default)]
+    pub goal_every_minutes: u64,
 }
 
 impl Config {
@@ -437,6 +485,8 @@ impl Config {
             timeout_minutes: self.agent.timeout_minutes,
             idle_minutes: self.agent.idle_minutes,
             prefix: self.board.prefix.clone(),
+            goal: self.autopilot.goal.clone(),
+            goal_every_minutes: self.autopilot.goal_every_minutes,
         }
     }
 }
@@ -544,6 +594,20 @@ pub fn set_knobs(text: &str, k: &Knobs) -> Result<String> {
         "prefix",
         value(k.prefix.trim()),
         k.prefix.trim().is_empty(),
+    );
+    put(
+        &mut doc,
+        Some("autopilot"),
+        "goal",
+        value(k.goal.trim()),
+        k.goal.trim().is_empty(),
+    );
+    put(
+        &mut doc,
+        Some("autopilot"),
+        "goal_every_minutes",
+        value(k.goal_every_minutes as i64),
+        k.goal_every_minutes == 0,
     );
     let out = doc.to_string();
     Config::parse(&out)?;
@@ -778,6 +842,25 @@ mod tests {
     }
 
     #[test]
+    fn limits_default_to_finish_mode_on_at_80_percent_with_an_hour_floor() {
+        let c = Config::default();
+        assert!(c.limits.finish_mode);
+        assert_eq!(c.limits.finish_threshold, 0.8);
+        assert_eq!(c.limits.finish_min_minutes_to_reset, 60);
+    }
+
+    #[test]
+    fn limits_section_overrides_the_defaults() {
+        let c = Config::parse(
+            "[limits]\nfinish_mode = false\nfinish_threshold = 0.5\nfinish_min_minutes_to_reset = 15\n",
+        )
+        .unwrap();
+        assert!(!c.limits.finish_mode);
+        assert_eq!(c.limits.finish_threshold, 0.5);
+        assert_eq!(c.limits.finish_min_minutes_to_reset, 15);
+    }
+
+    #[test]
     fn suggests_a_rule_for_a_refused_call() {
         let bash = |c: &str| suggest_rule("Bash", &serde_json::json!({ "command": c }));
         assert_eq!(
@@ -938,6 +1021,7 @@ mod tests {
         assert!(c.for_agent("nope").is_err());
         let names: Vec<String> = c.profile_names().into_iter().map(|p| p.0).collect();
         assert_eq!(names, vec!["web", "planner", "reviewer"]);
+        assert_eq!(c.agents["web"].paths, Vec::<String>::new());
     }
 
     #[test]
