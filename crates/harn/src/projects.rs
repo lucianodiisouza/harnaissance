@@ -3,17 +3,58 @@
 //! `<home>` is `$HARN_HOME`, or `~/.harn`.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
+use postgres::{Client, NoTls};
 use serde::{Deserialize, Serialize};
 
 use crate::slug::slugify;
 
+/// The schema `Backend::Postgres` creates on every connection
+/// (`CREATE TABLE IF NOT EXISTS`), kept in sync with
+/// `packaging/postgres/schema.sql`.
+const SCHEMA: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../packaging/postgres/schema.sql"
+));
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Project {
     pub id: String,
     pub name: String,
     pub path: PathBuf,
+    /// The group this project belongs to, if any. A project belongs to at
+    /// most one group.
+    #[serde(default)]
+    pub group_id: Option<String>,
+}
+
+/// A product that spans several separate git repos (not a monorepo):
+/// a name, an optional non-git parent folder, and the shared context files
+/// (e.g. `HANDOFF.md`) agents working on its member projects should read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Group {
+    pub id: String,
+    pub name: String,
+    pub root: Option<PathBuf>,
+    pub context_files: Vec<String>,
+}
+
+/// Context files looked for under a group's `root`, kept when present.
+const DEFAULT_CONTEXT_FILES: &[&str] = &["CLAUDE.md", "HANDOFF.md", "AGENTS.md"];
+
+fn default_context_files(root: Option<&Path>) -> Vec<String> {
+    let Some(root) = root else {
+        return Vec::new();
+    };
+    DEFAULT_CONTEXT_FILES
+        .iter()
+        .filter(|f| root.join(f).exists())
+        .map(|f| f.to_string())
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -46,9 +87,46 @@ pub enum AuthMode {
     Off,
     /// A single admin username/password, with server-side sessions.
     Password,
+    /// Trusts an authenticating reverse proxy (Tailscale, Cloudflare
+    /// Access) in front of `harn serve`: an identity header is accepted
+    /// only from a trusted proxy IP, per [`ProxySettings`].
+    Proxy,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// Config for `AuthMode::Proxy`: which header carries the authenticated
+/// user, which proxy IPs may set it, and (for Cloudflare Access) how to
+/// verify its JWT rather than trusting the header's claims unchecked.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProxySettings {
+    /// The header the proxy sets with the authenticated user's identity,
+    /// e.g. `Tailscale-User-Login` or `X-Forwarded-User`.
+    pub header: String,
+    /// IPs or CIDRs (e.g. `100.64.0.0/10`, `127.0.0.1`) allowed to set
+    /// `header`; a request from any other address is unauthenticated.
+    pub trusted_proxies: Vec<String>,
+    /// Cloudflare Access team domain (e.g. `myteam.cloudflareaccess.com`).
+    /// Set together with `cloudflare_audience` to also verify the
+    /// `Cf-Access-Jwt-Assertion` header's JWT against Cloudflare's
+    /// published JWKS, instead of trusting `header` alone.
+    pub cloudflare_team_domain: Option<String>,
+    /// The Access application's audience (AUD) tag, required to verify the
+    /// JWT once `cloudflare_team_domain` is set.
+    pub cloudflare_audience: Option<String>,
+}
+
+impl Default for ProxySettings {
+    fn default() -> Self {
+        Self {
+            header: "X-Forwarded-User".into(),
+            trusted_proxies: Vec::new(),
+            cloudflare_team_domain: None,
+            cloudflare_audience: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AuthSettings {
     pub mode: AuthMode,
@@ -57,6 +135,8 @@ pub struct AuthSettings {
     pub require_totp: bool,
     /// How long a session cookie lasts after login.
     pub session_hours: u64,
+    /// Config for `AuthMode::Proxy`.
+    pub proxy: ProxySettings,
 }
 
 impl Default for AuthSettings {
@@ -65,6 +145,7 @@ impl Default for AuthSettings {
             mode: AuthMode::Off,
             require_totp: false,
             session_hours: 24 * 7,
+            proxy: ProxySettings::default(),
         }
     }
 }
@@ -91,13 +172,58 @@ pub fn home() -> PathBuf {
     base.join(".harn")
 }
 
+/// Where `Registry` keeps projects, settings and spend: local JSON/JSONL
+/// files under `home`, or a Postgres database when `DATABASE_URL` is set.
+/// `paused`/`set_paused` always use `home`: that is a local worker flag, not
+/// registry state shared across a hosted deployment.
+enum Backend {
+    File,
+    Postgres(Box<Mutex<Client>>),
+}
+
 pub struct Registry {
     home: PathBuf,
+    backend: Backend,
 }
 
 impl Registry {
+    /// Local files under `home`, or Postgres when `DATABASE_URL` is set and
+    /// reachable; falls back to local files (with a message on stderr) if
+    /// the database is configured but connecting fails, so a bad
+    /// `DATABASE_URL` cannot take `harn serve` down entirely.
     pub fn new(home: PathBuf) -> Self {
-        Self { home }
+        let url = std::env::var("DATABASE_URL")
+            .ok()
+            .filter(|u| !u.trim().is_empty());
+        match Self::try_connect(home.clone(), url.as_deref()) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!(
+                    "harn: could not use DATABASE_URL, falling back to local files under {}: {e:#}",
+                    home.display()
+                );
+                Self {
+                    home,
+                    backend: Backend::File,
+                }
+            }
+        }
+    }
+
+    /// Builds a registry explicitly: Postgres when `database_url` is
+    /// `Some`, local files otherwise. Used by tests so they can pick a
+    /// backend without touching the process-wide `DATABASE_URL` env var.
+    pub fn try_connect(home: PathBuf, database_url: Option<&str>) -> Result<Self> {
+        let backend = match database_url {
+            Some(url) => {
+                let mut client =
+                    Client::connect(url, NoTls).with_context(|| format!("connecting to {url}"))?;
+                client.batch_execute(SCHEMA)?;
+                Backend::Postgres(Box::new(Mutex::new(client)))
+            }
+            None => Backend::File,
+        };
+        Ok(Self { home, backend })
     }
 
     pub fn home(&self) -> &Path {
@@ -105,7 +231,24 @@ impl Registry {
     }
 
     pub fn list(&self) -> Result<Vec<Project>> {
-        read_json(&self.home.join("projects.json"))
+        match &self.backend {
+            Backend::File => read_json(&self.home.join("projects.json")),
+            Backend::Postgres(client) => {
+                let rows = client.lock().unwrap().query(
+                    "SELECT id, name, path, group_id FROM projects ORDER BY id",
+                    &[],
+                )?;
+                Ok(rows
+                    .into_iter()
+                    .map(|r| Project {
+                        id: r.get(0),
+                        name: r.get(1),
+                        path: PathBuf::from(r.get::<_, String>(2)),
+                        group_id: r.get(3),
+                    })
+                    .collect())
+            }
+        }
     }
 
     pub fn get(&self, id: &str) -> Result<Option<Project>> {
@@ -117,7 +260,7 @@ impl Registry {
     pub fn add(&self, path: &Path, name: Option<&str>) -> Result<Project> {
         let root = crate::git::repo_root(path)
             .with_context(|| format!("{} is not inside a git repository", path.display()))?;
-        let mut all = self.list()?;
+        let all = self.list()?;
         if let Some(p) = all.iter().find(|p| p.path == root) {
             bail!("{} is already registered as {}", root.display(), p.id);
         }
@@ -141,30 +284,319 @@ impl Registry {
             id,
             name,
             path: root,
+            group_id: None,
         };
-        all.push(p.clone());
-        write_json(&self.home.join("projects.json"), &all)?;
+        match &self.backend {
+            Backend::File => {
+                let mut all = all;
+                all.push(p.clone());
+                write_json(&self.home.join("projects.json"), &all)?;
+            }
+            Backend::Postgres(client) => {
+                client.lock().unwrap().execute(
+                    "INSERT INTO projects (id, name, path) VALUES ($1, $2, $3)",
+                    &[&p.id, &p.name, &p.path.to_string_lossy().into_owned()],
+                )?;
+            }
+        }
         Ok(p)
     }
 
     /// Forgets a project. Its repository and `.harn/` stay as they are.
     pub fn remove(&self, id: &str) -> Result<bool> {
-        let mut all = self.list()?;
-        let before = all.len();
-        all.retain(|p| p.id != id);
-        if all.len() == before {
-            return Ok(false);
+        match &self.backend {
+            Backend::File => {
+                let mut all = self.list()?;
+                let before = all.len();
+                all.retain(|p| p.id != id);
+                if all.len() == before {
+                    return Ok(false);
+                }
+                write_json(&self.home.join("projects.json"), &all)?;
+                Ok(true)
+            }
+            Backend::Postgres(client) => {
+                let n = client
+                    .lock()
+                    .unwrap()
+                    .execute("DELETE FROM projects WHERE id = $1", &[&id])?;
+                Ok(n > 0)
+            }
         }
-        write_json(&self.home.join("projects.json"), &all)?;
-        Ok(true)
+    }
+
+    // ---- groups -------------------------------------------------------
+
+    pub fn list_groups(&self) -> Result<Vec<Group>> {
+        match &self.backend {
+            Backend::File => read_json(&self.home.join("groups.json")),
+            Backend::Postgres(client) => {
+                let rows = client.lock().unwrap().query(
+                    "SELECT id, name, root, context_files FROM groups ORDER BY id",
+                    &[],
+                )?;
+                Ok(rows
+                    .into_iter()
+                    .map(|r| {
+                        let root: Option<String> = r.get(2);
+                        let context_files: String = r.get(3);
+                        Group {
+                            id: r.get(0),
+                            name: r.get(1),
+                            root: root.map(PathBuf::from),
+                            context_files: serde_json::from_str(&context_files).unwrap_or_default(),
+                        }
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    pub fn get_group(&self, id: &str) -> Result<Option<Group>> {
+        Ok(self.list_groups()?.into_iter().find(|g| g.id == id))
+    }
+
+    /// Registers a group from an optional non-git parent folder and the ids
+    /// of projects already on the board. Each id must exist and not
+    /// already belong to another group.
+    pub fn add_group(
+        &self,
+        name: &str,
+        root: Option<&Path>,
+        project_ids: &[String],
+    ) -> Result<Group> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("a group name is required");
+        }
+        let all = self.list()?;
+        for id in project_ids {
+            let p = all
+                .iter()
+                .find(|p| &p.id == id)
+                .ok_or_else(|| anyhow!("no such project: {id}"))?;
+            if let Some(g) = &p.group_id {
+                bail!("{id} is already in group {g}");
+            }
+        }
+        let groups = self.list_groups()?;
+        let base = slugify(name);
+        let mut id = base.clone();
+        let mut n = 1;
+        while groups.iter().any(|g| g.id == id) {
+            n += 1;
+            id = format!("{base}-{n}");
+        }
+        let g = Group {
+            id,
+            name: name.to_string(),
+            root: root.map(Path::to_path_buf),
+            context_files: default_context_files(root),
+        };
+        match &self.backend {
+            Backend::File => {
+                let mut groups = groups;
+                groups.push(g.clone());
+                write_json(&self.home.join("groups.json"), &groups)?;
+            }
+            Backend::Postgres(client) => {
+                client.lock().unwrap().execute(
+                    "INSERT INTO groups (id, name, root, context_files) VALUES ($1, $2, $3, $4)",
+                    &[
+                        &g.id,
+                        &g.name,
+                        &g.root.as_ref().map(|r| r.to_string_lossy().into_owned()),
+                        &serde_json::to_string(&g.context_files)?,
+                    ],
+                )?;
+            }
+        }
+        for pid in project_ids {
+            self.set_project_group(pid, Some(&g.id))?;
+        }
+        Ok(g)
+    }
+
+    /// Renames a group, changes its root, or changes its context files.
+    /// `None` leaves a field unchanged.
+    pub fn update_group(
+        &self,
+        id: &str,
+        name: Option<&str>,
+        root: Option<Option<&Path>>,
+        context_files: Option<Vec<String>>,
+    ) -> Result<Group> {
+        let mut groups = self.list_groups()?;
+        let g = groups
+            .iter_mut()
+            .find(|g| g.id == id)
+            .ok_or_else(|| anyhow!("no such group: {id}"))?;
+        if let Some(name) = name {
+            let name = name.trim();
+            if name.is_empty() {
+                bail!("a group name is required");
+            }
+            g.name = name.to_string();
+        }
+        if let Some(root) = root {
+            g.root = root.map(Path::to_path_buf);
+        }
+        if let Some(cf) = context_files {
+            g.context_files = cf;
+        }
+        let g = g.clone();
+        match &self.backend {
+            Backend::File => write_json(&self.home.join("groups.json"), &groups)?,
+            Backend::Postgres(client) => {
+                client.lock().unwrap().execute(
+                    "UPDATE groups SET name = $2, root = $3, context_files = $4 WHERE id = $1",
+                    &[
+                        &g.id,
+                        &g.name,
+                        &g.root.as_ref().map(|r| r.to_string_lossy().into_owned()),
+                        &serde_json::to_string(&g.context_files)?,
+                    ],
+                )?;
+            }
+        }
+        Ok(g)
+    }
+
+    /// Forgets a group. Clears `group_id` on every member; the projects
+    /// themselves stay registered.
+    pub fn remove_group(&self, id: &str) -> Result<bool> {
+        for p in self.list()? {
+            if p.group_id.as_deref() == Some(id) {
+                self.set_project_group(&p.id, None)?;
+            }
+        }
+        match &self.backend {
+            Backend::File => {
+                let mut groups = self.list_groups()?;
+                let before = groups.len();
+                groups.retain(|g| g.id != id);
+                if groups.len() == before {
+                    return Ok(false);
+                }
+                write_json(&self.home.join("groups.json"), &groups)?;
+                Ok(true)
+            }
+            Backend::Postgres(client) => {
+                let n = client
+                    .lock()
+                    .unwrap()
+                    .execute("DELETE FROM groups WHERE id = $1", &[&id])?;
+                Ok(n > 0)
+            }
+        }
+    }
+
+    /// Moves a single existing project into `group_id`, or out of its group
+    /// when `None`. Rejects moving a project already in a different group.
+    pub fn set_project_group(&self, project_id: &str, group_id: Option<&str>) -> Result<Project> {
+        if let Some(gid) = group_id {
+            let all = self.list()?;
+            let p = all
+                .iter()
+                .find(|p| p.id == project_id)
+                .ok_or_else(|| anyhow!("no such project: {project_id}"))?;
+            if let Some(existing) = &p.group_id {
+                if existing != gid {
+                    bail!("{project_id} is already in group {existing}");
+                }
+            }
+            if self.get_group(gid)?.is_none() {
+                bail!("no such group: {gid}");
+            }
+        }
+        match &self.backend {
+            Backend::File => {
+                let mut all = self.list()?;
+                let p = all
+                    .iter_mut()
+                    .find(|p| p.id == project_id)
+                    .ok_or_else(|| anyhow!("no such project: {project_id}"))?;
+                p.group_id = group_id.map(String::from);
+                write_json(&self.home.join("projects.json"), &all)?;
+                Ok(all.into_iter().find(|p| p.id == project_id).unwrap())
+            }
+            Backend::Postgres(client) => {
+                client.lock().unwrap().execute(
+                    "UPDATE projects SET group_id = $2 WHERE id = $1",
+                    &[&project_id, &group_id],
+                )?;
+                self.get(project_id)?
+                    .ok_or_else(|| anyhow!("no such project: {project_id}"))
+            }
+        }
+    }
+
+    /// Like [`spent_since_day_before`](Self::spent_since_day_before), but
+    /// only over spend attributed to `project_ids`: for a group's combined
+    /// 24-hour spend.
+    pub fn spent_since_day_before_by(&self, project_ids: &[String], now: u64) -> Result<f64> {
+        if project_ids.is_empty() {
+            return Ok(0.0);
+        }
+        match &self.backend {
+            Backend::File => {
+                let text = match std::fs::read_to_string(self.home.join("spend.jsonl")) {
+                    Ok(t) => t,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0.0),
+                    Err(e) => return Err(e.into()),
+                };
+                Ok(text
+                    .lines()
+                    .filter_map(|l| serde_json::from_str::<Spend>(l).ok())
+                    .filter(|s| s.ts + DAY_MS > now && project_ids.contains(&s.project))
+                    .map(|s| s.usd)
+                    .sum())
+            }
+            Backend::Postgres(client) => {
+                let since = now.saturating_sub(DAY_MS) as i64;
+                let row = client.lock().unwrap().query_one(
+                    "SELECT COALESCE(SUM(usd), 0) FROM spend WHERE ts > $1 AND project = ANY($2)",
+                    &[&since, &project_ids],
+                )?;
+                Ok(row.get(0))
+            }
+        }
     }
 
     pub fn settings(&self) -> Result<Settings> {
-        let path = self.home.join("settings.json");
-        if !path.exists() {
-            return Ok(Settings::default());
+        match &self.backend {
+            Backend::File => {
+                let path = self.home.join("settings.json");
+                if !path.exists() {
+                    return Ok(Settings::default());
+                }
+                read_json(&path)
+            }
+            Backend::Postgres(client) => {
+                let row = client.lock().unwrap().query_opt(
+                    "SELECT max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings \
+                     FROM settings WHERE id = 1",
+                    &[],
+                )?;
+                Ok(match row {
+                    Some(r) => Settings {
+                        max_parallel: r.get::<_, i32>(0) as u32,
+                        daily_budget_usd: r.get(1),
+                        auth: AuthSettings {
+                            mode: match r.get::<_, String>(2).as_str() {
+                                "password" => AuthMode::Password,
+                                "proxy" => AuthMode::Proxy,
+                                _ => AuthMode::Off,
+                            },
+                            require_totp: r.get(3),
+                            session_hours: r.get::<_, i64>(4) as u64,
+                            proxy: serde_json::from_str(&r.get::<_, String>(5)).unwrap_or_default(),
+                        },
+                    },
+                    None => Settings::default(),
+                })
+            }
         }
-        read_json(&path)
     }
 
     pub fn save_settings(&self, s: &Settings) -> Result<()> {
@@ -179,11 +611,36 @@ impl Registry {
         if s.daily_budget_usd.is_nan() || s.daily_budget_usd < 0.0 {
             bail!("dailyBudgetUsd cannot be negative");
         }
-        write_json(&self.home.join("settings.json"), s)
+        match &self.backend {
+            Backend::File => write_json(&self.home.join("settings.json"), s),
+            Backend::Postgres(client) => {
+                let mode = match s.auth.mode {
+                    AuthMode::Off => "off",
+                    AuthMode::Password => "password",
+                    AuthMode::Proxy => "proxy",
+                };
+                let proxy = serde_json::to_string(&s.auth.proxy)?;
+                client.lock().unwrap().execute(
+                    "INSERT INTO settings (id, max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings) \
+                     VALUES (1, $1, $2, $3, $4, $5, $6) \
+                     ON CONFLICT (id) DO UPDATE SET max_parallel = $1, daily_budget_usd = $2, \
+                     auth_mode = $3, require_totp = $4, session_hours = $5, proxy_settings = $6",
+                    &[
+                        &(s.max_parallel as i32),
+                        &s.daily_budget_usd,
+                        &mode,
+                        &s.auth.require_totp,
+                        &(s.auth.session_hours as i64),
+                        &proxy,
+                    ],
+                )?;
+                Ok(())
+            }
+        }
     }
 
     /// Paused from the board: the worker starts nothing new. Kept across
-    /// restarts.
+    /// restarts. Always local: a worker-process flag, not registry state.
     pub fn paused(&self) -> bool {
         self.home.join("paused").exists()
     }
@@ -199,40 +656,95 @@ impl Registry {
         Ok(())
     }
 
+    /// Review-only mode: the worker runs only cards that already have a
+    /// branch (sent back from Review, or retried), plans nothing from
+    /// Backlog and fires no standing goals.
+    pub fn review_only(&self) -> bool {
+        self.home.join("review-only").exists()
+    }
+
+    pub fn set_review_only(&self, on: bool) -> Result<()> {
+        let path = self.home.join("review-only");
+        if on {
+            std::fs::create_dir_all(&self.home)?;
+            std::fs::write(&path, "")?;
+        } else if path.exists() {
+            std::fs::remove_file(&path)?;
+        }
+        Ok(())
+    }
+
     /// Records what an agent call cost.
     pub fn spend(&self, project: &str, what: &str, usd: f64) -> Result<()> {
-        use std::io::Write;
         if usd <= 0.0 {
             return Ok(());
         }
-        std::fs::create_dir_all(&self.home)?;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.home.join("spend.jsonl"))?;
-        let s = Spend {
-            ts: crate::runlog::now_ms() as u64,
-            project: project.into(),
-            what: what.into(),
-            usd,
-        };
-        writeln!(f, "{}", serde_json::to_string(&s)?)?;
-        Ok(())
+        let ts = crate::runlog::now_ms() as u64;
+        match &self.backend {
+            Backend::File => {
+                use std::io::Write;
+                std::fs::create_dir_all(&self.home)?;
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(self.home.join("spend.jsonl"))?;
+                let s = Spend {
+                    ts,
+                    project: project.into(),
+                    what: what.into(),
+                    usd,
+                };
+                writeln!(f, "{}", serde_json::to_string(&s)?)?;
+                Ok(())
+            }
+            Backend::Postgres(client) => {
+                client.lock().unwrap().execute(
+                    "INSERT INTO spend (ts, project, what, usd) VALUES ($1, $2, $3, $4)",
+                    &[&(ts as i64), &project, &what, &usd],
+                )?;
+                Ok(())
+            }
+        }
     }
 
     /// What agents cost in the 24 hours before `now` (epoch ms).
     pub fn spent_since_day_before(&self, now: u64) -> Result<f64> {
-        let text = match std::fs::read_to_string(self.home.join("spend.jsonl")) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0.0),
-            Err(e) => return Err(e.into()),
-        };
-        Ok(text
-            .lines()
-            .filter_map(|l| serde_json::from_str::<Spend>(l).ok())
-            .filter(|s| s.ts + DAY_MS > now)
-            .map(|s| s.usd)
-            .sum())
+        match &self.backend {
+            Backend::File => {
+                let text = match std::fs::read_to_string(self.home.join("spend.jsonl")) {
+                    Ok(t) => t,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0.0),
+                    Err(e) => return Err(e.into()),
+                };
+                Ok(text
+                    .lines()
+                    .filter_map(|l| serde_json::from_str::<Spend>(l).ok())
+                    .filter(|s| s.ts + DAY_MS > now)
+                    .map(|s| s.usd)
+                    .sum())
+            }
+            Backend::Postgres(client) => {
+                let since = now.saturating_sub(DAY_MS) as i64;
+                let row = client.lock().unwrap().query_one(
+                    "SELECT COALESCE(SUM(usd), 0) FROM spend WHERE ts > $1",
+                    &[&since],
+                )?;
+                Ok(row.get(0))
+            }
+        }
+    }
+
+    /// Test-only: clears every row so a run starts from a clean slate in a
+    /// test database that persists data between `cargo test` invocations.
+    #[cfg(test)]
+    fn clear_postgres_for_test(&self) -> Result<()> {
+        if let Backend::Postgres(client) = &self.backend {
+            client
+                .lock()
+                .unwrap()
+                .batch_execute("TRUNCATE groups, projects, settings, spend CASCADE")?;
+        }
+        Ok(())
     }
 }
 
@@ -275,6 +787,19 @@ mod tests {
     }
 
     #[test]
+    fn review_only_turns_on_and_off() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Registry::new(home.path().to_path_buf());
+        assert!(!reg.review_only());
+        reg.set_review_only(true).unwrap();
+        assert!(reg.review_only());
+        reg.set_review_only(true).unwrap();
+        reg.set_review_only(false).unwrap();
+        assert!(!reg.review_only());
+        reg.set_review_only(false).unwrap();
+    }
+
+    #[test]
     fn settings_default_and_validate() {
         let home = tempfile::tempdir().unwrap();
         let reg = Registry::new(home.path().to_path_buf());
@@ -295,9 +820,221 @@ mod tests {
     }
 
     #[test]
+    fn proxy_auth_settings_round_trip() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Registry::new(home.path().to_path_buf());
+        let proxy = ProxySettings {
+            header: "Tailscale-User-Login".into(),
+            trusted_proxies: vec!["100.64.0.0/10".into(), "127.0.0.1".into()],
+            cloudflare_team_domain: Some("myteam.cloudflareaccess.com".into()),
+            cloudflare_audience: Some("my-aud".into()),
+        };
+        reg.save_settings(&Settings {
+            auth: AuthSettings {
+                mode: AuthMode::Proxy,
+                proxy: proxy.clone(),
+                ..AuthSettings::default()
+            },
+            ..Settings::default()
+        })
+        .unwrap();
+        let loaded = reg.settings().unwrap();
+        assert_eq!(loaded.auth.mode, AuthMode::Proxy);
+        assert_eq!(loaded.auth.proxy, proxy);
+    }
+
+    #[test]
     fn sums_the_last_day_of_spend() {
         let home = tempfile::tempdir().unwrap();
         let reg = Registry::new(home.path().to_path_buf());
+        reg.spend("a", "run", 1.5).unwrap();
+        reg.spend("b", "chat", 0.25).unwrap();
+        reg.spend("b", "chat", 0.0).unwrap();
+        let now = crate::runlog::now_ms() as u64;
+        assert!((reg.spent_since_day_before(now).unwrap() - 1.75).abs() < 1e-9);
+        assert_eq!(
+            reg.spent_since_day_before(now + DAY_MS + 1000).unwrap(),
+            0.0
+        );
+    }
+
+    #[test]
+    fn add_group_registers_and_rejects_bad_ids() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Registry::new(home.path().to_path_buf());
+        let repo_a = crate::git::tests::temp_repo();
+        let repo_b = crate::git::tests::temp_repo();
+        let a = reg.add(repo_a.path(), Some("a")).unwrap();
+        let b = reg.add(repo_b.path(), Some("b")).unwrap();
+
+        let g = reg
+            .add_group("My Product", None, &[a.id.clone(), b.id.clone()])
+            .unwrap();
+        assert_eq!(g.id, "my-product");
+        assert_eq!(g.context_files, Vec::<String>::new());
+        let members: Vec<Project> = reg
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.group_id.as_deref() == Some(g.id.as_str()))
+            .collect();
+        assert_eq!(members.len(), 2);
+
+        assert!(
+            reg.add_group("Other", None, &["nope".into()]).is_err(),
+            "unknown project id"
+        );
+        assert!(
+            reg.add_group("Other", None, std::slice::from_ref(&a.id))
+                .is_err(),
+            "already in a group"
+        );
+    }
+
+    #[test]
+    fn remove_group_clears_membership_but_keeps_the_projects() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Registry::new(home.path().to_path_buf());
+        let repo = crate::git::tests::temp_repo();
+        let p = reg.add(repo.path(), Some("a")).unwrap();
+        let g = reg
+            .add_group("Product", None, std::slice::from_ref(&p.id))
+            .unwrap();
+
+        assert!(reg.remove_group(&g.id).unwrap());
+        assert!(!reg.remove_group(&g.id).unwrap());
+        assert!(reg.get_group(&g.id).unwrap().is_none());
+        let still = reg.get(&p.id).unwrap().unwrap();
+        assert_eq!(
+            still,
+            Project {
+                group_id: None,
+                ..p.clone()
+            }
+        );
+    }
+
+    #[test]
+    fn set_project_group_moves_a_project_in_and_out() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Registry::new(home.path().to_path_buf());
+        let repo = crate::git::tests::temp_repo();
+        let p = reg.add(repo.path(), Some("a")).unwrap();
+        let g = reg.add_group("Product", None, &[]).unwrap();
+
+        let updated = reg.set_project_group(&p.id, Some(&g.id)).unwrap();
+        assert_eq!(updated.group_id, Some(g.id.clone()));
+        let updated = reg.set_project_group(&p.id, None).unwrap();
+        assert_eq!(updated.group_id, None);
+    }
+
+    #[test]
+    fn ungrouped_projects_are_unaffected() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Registry::new(home.path().to_path_buf());
+        let repo = crate::git::tests::temp_repo();
+        let p = reg.add(repo.path(), Some("a")).unwrap();
+        assert_eq!(p.group_id, None);
+        assert_eq!(reg.list().unwrap(), vec![p.clone()]);
+        assert!(reg.remove(&p.id).unwrap());
+    }
+
+    /// Mirrors the three tests above against a real Postgres database, so
+    /// the Postgres backend is checked for the same behavior as the file
+    /// one. Needs a reachable database: run with
+    /// `DATABASE_URL=postgres://... cargo test -- --ignored`. Skips (rather
+    /// than panicking) when `DATABASE_URL` is unset, so plain `cargo test
+    /// --ignored` runs still pass without a database around.
+    fn postgres_registry() -> Option<(tempfile::TempDir, Registry)> {
+        let url = std::env::var("DATABASE_URL").ok()?;
+        let home = tempfile::tempdir().unwrap();
+        let reg = Registry::try_connect(home.path().to_path_buf(), Some(&url)).unwrap();
+        reg.clear_postgres_for_test().unwrap();
+        Some((home, reg))
+    }
+
+    #[test]
+    #[ignore]
+    fn adds_lists_and_removes_projects_postgres() {
+        let Some((_home, reg)) = postgres_registry() else {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        };
+        let repo = crate::git::tests::temp_repo();
+        assert!(reg.list().unwrap().is_empty());
+        let p = reg.add(repo.path(), Some("My App")).unwrap();
+        assert_eq!(p.id, "my-app");
+        assert_eq!(p.path, crate::git::repo_root(repo.path()).unwrap());
+        assert!(reg.add(repo.path(), None).is_err(), "same repo twice");
+        assert_eq!(reg.get("my-app").unwrap(), Some(p));
+        assert!(reg.remove("my-app").unwrap());
+        assert!(!reg.remove("my-app").unwrap());
+    }
+
+    #[test]
+    #[ignore]
+    fn settings_default_and_validate_postgres() {
+        let Some((_home, reg)) = postgres_registry() else {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        };
+        assert_eq!(reg.settings().unwrap().max_parallel, 2);
+        let s = |n| Settings {
+            max_parallel: n,
+            ..Settings::default()
+        };
+        reg.save_settings(&s(4)).unwrap();
+        assert_eq!(reg.settings().unwrap().max_parallel, 4);
+        assert!(reg.save_settings(&s(0)).is_err());
+        assert!(reg
+            .save_settings(&Settings {
+                daily_budget_usd: -1.0,
+                ..s(2)
+            })
+            .is_err());
+    }
+
+    #[test]
+    #[ignore]
+    fn groups_round_trip_postgres() {
+        let Some((_home, reg)) = postgres_registry() else {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        };
+        let repo_a = crate::git::tests::temp_repo();
+        let repo_b = crate::git::tests::temp_repo();
+        let a = reg.add(repo_a.path(), Some("a")).unwrap();
+        let b = reg.add(repo_b.path(), Some("b")).unwrap();
+
+        let g = reg
+            .add_group("My Product", None, &[a.id.clone(), b.id.clone()])
+            .unwrap();
+        assert_eq!(g.id, "my-product");
+        let members: Vec<Project> = reg
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.group_id.as_deref() == Some(g.id.as_str()))
+            .collect();
+        assert_eq!(members.len(), 2);
+
+        let updated = reg
+            .update_group(&g.id, Some("Renamed"), None, None)
+            .unwrap();
+        assert_eq!(updated.name, "Renamed");
+
+        assert!(reg.remove_group(&g.id).unwrap());
+        let still = reg.get(&a.id).unwrap().unwrap();
+        assert_eq!(still.group_id, None);
+    }
+
+    #[test]
+    #[ignore]
+    fn sums_the_last_day_of_spend_postgres() {
+        let Some((_home, reg)) = postgres_registry() else {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        };
         reg.spend("a", "run", 1.5).unwrap();
         reg.spend("b", "chat", 0.25).unwrap();
         reg.spend("b", "chat", 0.0).unwrap();

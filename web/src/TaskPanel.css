@@ -19,6 +19,8 @@
 .facts div { background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-input); padding: 9px var(--sp-12); }
 .facts dt { font-size: var(--text-2xs); color: var(--muted); }
 .facts dd { margin: 0; font: var(--weight-medium) var(--text-xl) var(--mono); }
+.touches-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--sp-4); }
+.touches-list li { padding: 7px var(--sp-10); border-radius: var(--radius-sm); background: var(--surface-2); border: 1px solid var(--border); color: var(--muted); }
 .run-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--sp-4); }
 .run-list a { display: flex; justify-content: space-between; align-items: center; gap: var(--sp-12); padding: 7px var(--sp-10); border-radius: var(--radius-sm); background: var(--surface-2); border: 1px solid var(--border); color: var(--muted); }
 .run-list a:hover { color: var(--text); border-color: var(--border-strong); }

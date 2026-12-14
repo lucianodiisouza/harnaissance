@@ -1,6 +1,7 @@
 //! Autopilot and limits against a fake agent: planned cards queue and merge
 //! on their own, a usage limit pauses the worker and requeues the card, and
 //! the cost cap and the daily budget stop spending.
+#![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -8,6 +9,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use harn::board::{Board, Column, Task};
 use harn::serve::App;
 use serde_json::{json, Value};
 use tiny_http::Method;
@@ -25,6 +27,8 @@ case "$*" in
     emit false 'PLAN: {\"title\": \"Make done.txt say fixed\", \"body\": \"Write done.txt.\", \"subtasks\": [{\"title\": \"Check done.txt again\"}]}' ;;
   *"You are the reviewer"*)
     emit false 'VERDICT: {\"verdict\": \"approve\"}' ;;
+  *"Add more tests for the eval suite"*)
+    emit false 'On it. ACTIONS: [{\"do\": \"create\", \"title\": \"Add more tests for the eval suite\"}]' ;;
   *)
     [ -f "$D/broken" ] || echo fixed > done.txt; emit false ok ;;
 esac
@@ -110,6 +114,45 @@ fn drive(app: &Arc<App>, url: &str, done: impl Fn(&Value) -> bool) -> Value {
 
 fn idle(app: &Arc<App>) {
     drive(app, "/api/status", |s| s["running"] == 0);
+}
+
+/// Pushes a chat session's `updatedAt` back in time, so a schedule check
+/// sees it as overdue without waiting for real minutes to pass.
+fn rewind(repo: &Path, id: &str, by_ms: u64) {
+    let path = repo.join(".harn/chat").join(format!("{id}.json"));
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let t = v["updatedAt"].as_u64().unwrap();
+    v["updatedAt"] = json!(t.saturating_sub(by_ms));
+    std::fs::write(&path, v.to_string()).unwrap();
+}
+
+fn scheduled_runs(app: &App, sid: &str) -> Value {
+    call(
+        app,
+        Method::Get,
+        &format!("/api/projects/p/sessions/{sid}"),
+        json!(null),
+    )
+}
+
+/// Runs the worker until the goal session shows `n` automatic runs and has
+/// finished answering.
+fn wait_scheduled_runs(app: &Arc<App>, sid: &str, n: usize) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let v = scheduled_runs(app, sid);
+        let count = v["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["text"] == "Running the standing goal.")
+            .count();
+        if count >= n && v["session"]["busy"] == false {
+            return v;
+        }
+        assert!(Instant::now() < deadline, "timed out: {v}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn new_card(app: &App, column: &str) -> String {
@@ -250,7 +293,10 @@ fn usage_limit_pauses_the_worker_and_requeues_the_card() {
 
     let t = call(&e.app, Method::Get, &url, json!(null));
     assert_eq!(t["column"], "ready", "{t}");
-    assert!(t["branch"].is_null(), "a fresh start next time: {t}");
+    let branch = t["branch"]
+        .as_str()
+        .expect("the branch is kept so the next run resumes it")
+        .to_string();
     let s = call(&e.app, Method::Get, "/api/status", json!(null));
     assert_eq!(s["hold"]["kind"], "usage_limit", "{s}");
     assert_eq!(s["hold"]["until"], reset * 1000 + 60_000);
@@ -275,6 +321,81 @@ fn usage_limit_pauses_the_worker_and_requeues_the_card() {
     call(&e.app, Method::Post, "/api/status/resume", json!(null));
     let t = drive(&e.app, &url, |t| t["column"] == "review");
     assert_eq!(t["attempts"], 2);
+    assert_eq!(t["branch"], branch, "resumed on the same branch");
+}
+
+/// Mirrors `restart_resumes_an_autopilot_card_on_its_own_branch`: a rejected
+/// limit should leave the worktree in place rather than clearing it, so the
+/// next run picks the interrupted work back up instead of starting fresh.
+#[test]
+fn usage_limit_resumes_on_its_existing_worktree_after_the_pause() {
+    let e = setup("");
+    let reset = 4_102_444_800u64; // 2100-01-01, seconds
+    std::fs::write(e.root.join("limit"), reset.to_string()).unwrap();
+    let id = new_card(&e.app, "ready");
+    let url = format!("/api/tasks/{id}");
+    assert_eq!(e.app.tick().unwrap(), 1);
+    idle(&e.app);
+
+    let t = call(&e.app, Method::Get, &url, json!(null));
+    assert_eq!(t["column"], "ready", "{t}");
+    let worktree = PathBuf::from(t["worktree"].as_str().expect("worktree kept"));
+    assert!(worktree.exists(), "the worktree stays on disk");
+    // Marks the worktree so a fresh one created for the resumed run would
+    // not carry this file.
+    std::fs::write(worktree.join("sentinel.txt"), "partial\n").unwrap();
+
+    call(&e.app, Method::Post, "/api/status/resume", json!(null));
+    let t = drive(&e.app, &url, |t| t["column"] == "review");
+    assert_eq!(t["worktree"].as_str(), Some(worktree.to_str().unwrap()));
+    assert!(
+        worktree.join("sentinel.txt").exists(),
+        "the resumed run reused the same worktree"
+    );
+}
+
+/// A change request already pending when the limit hits must survive the
+/// pause: not dropped, and not duplicated once the card runs again.
+#[test]
+fn usage_limit_with_pending_feedback_keeps_the_feedback_once() {
+    let e = setup("");
+    std::fs::write(e.root.join("broken"), "").unwrap();
+    let id = new_card(&e.app, "ready");
+    let url = format!("/api/tasks/{id}");
+    let t = drive(&e.app, &url, |t| t["column"] == "failed");
+    let branch = t["branch"]
+        .as_str()
+        .expect("a failed card keeps its branch")
+        .to_string();
+
+    call(
+        &e.app,
+        Method::Post,
+        &format!("{url}/chat"),
+        json!({ "text": "please also handle the edge case" }),
+    );
+    let t = call(&e.app, Method::Get, &url, json!(null));
+    assert_eq!(t["column"], "ready", "{t}");
+    assert_eq!(t["feedback"], "please also handle the edge case");
+
+    std::fs::remove_file(e.root.join("broken")).unwrap();
+    let reset = 4_102_444_800u64; // 2100-01-01, seconds
+    std::fs::write(e.root.join("limit"), reset.to_string()).unwrap();
+    assert_eq!(e.app.tick().unwrap(), 1);
+    idle(&e.app);
+
+    let t = call(&e.app, Method::Get, &url, json!(null));
+    assert_eq!(t["column"], "ready", "{t}");
+    assert_eq!(t["branch"], branch, "still the same branch");
+    assert_eq!(
+        t["feedback"], "please also handle the edge case",
+        "kept, not dropped and not duplicated: {t}"
+    );
+
+    call(&e.app, Method::Post, "/api/status/resume", json!(null));
+    let t = drive(&e.app, &url, |t| t["column"] == "review");
+    assert_eq!(t["branch"], branch);
+    assert!(t["feedback"].is_null(), "consumed by the run: {t}");
 }
 
 #[test]
@@ -382,4 +503,240 @@ fn the_session_limit_while_planning_is_a_wait_not_an_error() {
     call(&e.app, Method::Post, "/api/status/resume", json!(null));
     let t = drive(&e.app, &url, |t| t["column"] != "backlog");
     assert_eq!(t["title"], "Make done.txt say fixed");
+}
+
+#[test]
+fn a_standing_goal_fires_on_schedule_and_refills_the_backlog() {
+    const GOAL: &str = "Add more tests for the eval suite";
+    let e = setup(&format!(
+        "[autopilot]\nqueue = true\ngoal = \"{GOAL}\"\ngoal_every_minutes = 1"
+    ));
+
+    // The first tick creates the goal session, but the interval has not
+    // elapsed yet, so it does not fire.
+    e.app.tick().unwrap();
+    let sessions = call(&e.app, Method::Get, "/api/projects/p/sessions", json!(null));
+    let sessions = sessions.as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    let sid = sessions[0]["id"].as_str().unwrap().to_string();
+    assert_eq!(sessions[0]["busy"], false);
+    e.app.tick().unwrap();
+    assert_eq!(
+        call(&e.app, Method::Get, "/api/projects/p/sessions", json!(null))
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "still just the one goal session"
+    );
+
+    // Wind the clock back: the goal is overdue, so the next tick fires it.
+    rewind(&e.repo, &sid, 2 * 60_000);
+    e.app.tick().unwrap();
+    let detail = wait_scheduled_runs(&e.app, &sid, 1);
+    assert!(
+        detail["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["text"] == "On it."),
+        "{detail}"
+    );
+    let tasks = call(&e.app, Method::Get, "/api/tasks?project=p", json!(null));
+    assert_eq!(tasks.as_array().unwrap().len(), 1, "{tasks}");
+    assert_eq!(tasks[0]["title"], GOAL, "{tasks}");
+    assert_eq!(tasks[0]["column"], "backlog");
+
+    // Ticking right away does not fire it a second time.
+    e.app.tick().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    e.app.tick().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        scheduled_runs(&e.app, &sid)["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["text"] == "Running the standing goal.")
+            .count(),
+        1,
+        "not due again yet"
+    );
+
+    // After another interval, it fires once more.
+    rewind(&e.repo, &sid, 2 * 60_000);
+    e.app.tick().unwrap();
+    wait_scheduled_runs(&e.app, &sid, 2);
+    let tasks = call(&e.app, Method::Get, "/api/tasks?project=p", json!(null));
+    assert_eq!(tasks.as_array().unwrap().len(), 2, "{tasks}");
+}
+
+/// A card approved for autopilot merge whose branch now conflicts with the
+/// base: instead of rotting in Review, it is sent back to Ready with
+/// feedback asking the agent to rebase, and the attempt is counted.
+#[test]
+fn a_merge_conflict_requeues_the_card_for_a_rebase() {
+    let e = setup("[review]\nenabled = true\n[autopilot]\nland = \"merge\"");
+    std::fs::write(e.repo.join("done.txt"), "orig\n").unwrap();
+    git(&e.repo, "git add -A && git commit -qm orig");
+
+    git(&e.repo, "git checkout -qb harn/conflict");
+    std::fs::write(e.repo.join("done.txt"), "branch\n").unwrap();
+    git(&e.repo, "git add -A && git commit -qm branch");
+    git(&e.repo, "git checkout -q main");
+    std::fs::write(e.repo.join("done.txt"), "main\n").unwrap();
+    git(&e.repo, "git add -A && git commit -qm main-change");
+
+    let board = Board::open(&e.repo);
+    let mut t = Task::new("p", "conflicting card", "", Column::Review, 1.0);
+    t.branch = Some("harn/conflict".into());
+    // In the past: due for an automatic retry on the very first tick.
+    t.land_retry_at = Some(1);
+    board.save(&mut t).unwrap();
+    let url = format!("/api/tasks/{}", t.id);
+
+    // Requeued for a rebase, then (since nothing but harn drives it) picked
+    // up again right away: a fresh run, this time against the real conflict,
+    // so it lands after all.
+    let out = drive(&e.app, &url, |v| v["column"] == "done");
+    assert_ne!(
+        out["branch"], "harn/conflict",
+        "the old, still-conflicting branch was abandoned"
+    );
+
+    let chat = call(&e.app, Method::Get, &format!("{url}/chat"), json!(null));
+    let texts: Vec<&str> = chat
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["text"].as_str().unwrap())
+        .collect();
+    assert!(
+        texts.iter().any(|t| t.contains("Conflicts with main")
+            && t.contains("sent back to rebase (attempt 1/5)")),
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.starts_with("Autopilot merged it")),
+        "{texts:?}"
+    );
+    assert_eq!(git(&e.repo, "cat done.txt"), "fixed");
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// A transient merge failure (here: the branch is gone) is not the card's
+/// fault either: it is retried with backoff, left in Review, instead of
+/// being sent back to the agent like a real conflict.
+#[test]
+fn a_transient_land_failure_retries_with_backoff() {
+    let e = setup("[review]\nenabled = true\n[autopilot]\nland = \"merge\"");
+    let board = Board::open(&e.repo);
+    let mut t = Task::new("p", "branch disappeared", "", Column::Review, 1.0);
+    // No branch at all: `try_land` bails with a plain message, not a
+    // `LandError::Conflict`, so this is the transient path.
+    t.land_retry_at = Some(1);
+    board.save(&mut t).unwrap();
+    let url = format!("/api/tasks/{}", t.id);
+
+    let out = drive(&e.app, &url, |v| v["landAttempts"] == 1);
+    assert_eq!(out["column"], "review", "stays put, no person needed yet");
+    let retry_at = out["landRetryAt"].as_u64().expect("a retry is scheduled");
+    assert!(retry_at > now_ms(), "the retry is in the future");
+
+    let chat = call(&e.app, Method::Get, &format!("{url}/chat"), json!(null));
+    let texts: Vec<&str> = chat
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["text"].as_str().unwrap())
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Could not merge it") && t.contains("attempt 1/5")),
+        "{texts:?}"
+    );
+}
+
+/// After enough failed transient retries, autopilot stops trying and leaves
+/// the card for a person instead of retrying forever.
+#[test]
+fn autopilot_gives_up_after_too_many_land_retries() {
+    let e = setup("[review]\nenabled = true\n[autopilot]\nland = \"merge\"");
+    let board = Board::open(&e.repo);
+    let mut t = Task::new("p", "branch disappeared", "", Column::Review, 1.0);
+    t.land_attempts = 5; // already at the cap
+    t.land_retry_at = Some(1);
+    board.save(&mut t).unwrap();
+    let url = format!("/api/tasks/{}", t.id);
+
+    let out = drive(&e.app, &url, |v| v["landAttempts"] == 6);
+    assert_eq!(out["column"], "review", "left for a person");
+    assert!(out["landRetryAt"].is_null(), "stops retrying on its own");
+
+    let chat = call(&e.app, Method::Get, &format!("{url}/chat"), json!(null));
+    let texts: Vec<&str> = chat
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["text"].as_str().unwrap())
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("could not merge it after 5 attempts")
+                && t.contains("waits in Review")),
+        "{texts:?}"
+    );
+}
+
+/// Same cap, for the rebase-requeue path: after enough conflicting rebases,
+/// autopilot stops sending the card back and leaves it in Review instead.
+#[test]
+fn autopilot_gives_up_after_too_many_rebase_requeues() {
+    let e = setup("[review]\nenabled = true\n[autopilot]\nland = \"merge\"");
+    std::fs::write(e.repo.join("done.txt"), "orig\n").unwrap();
+    git(&e.repo, "git add -A && git commit -qm orig");
+    git(&e.repo, "git checkout -qb harn/conflict");
+    std::fs::write(e.repo.join("done.txt"), "branch\n").unwrap();
+    git(&e.repo, "git add -A && git commit -qm branch");
+    git(&e.repo, "git checkout -q main");
+    std::fs::write(e.repo.join("done.txt"), "main\n").unwrap();
+    git(&e.repo, "git add -A && git commit -qm main-change");
+
+    let board = Board::open(&e.repo);
+    let mut t = Task::new("p", "conflicting card", "", Column::Review, 1.0);
+    t.branch = Some("harn/conflict".into());
+    t.land_attempts = 5; // already at the cap
+    t.land_retry_at = Some(1);
+    board.save(&mut t).unwrap();
+    let url = format!("/api/tasks/{}", t.id);
+
+    let out = drive(&e.app, &url, |v| v["landAttempts"] == 6);
+    assert_eq!(
+        out["column"], "review",
+        "left in review for a person, not requeued again"
+    );
+    assert!(out["feedback"].is_null(), "no new feedback was sent");
+
+    let chat = call(&e.app, Method::Get, &format!("{url}/chat"), json!(null));
+    let texts: Vec<&str> = chat
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["text"].as_str().unwrap())
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Still conflicts with main")
+                && t.contains("after 5 automatic rebases")),
+        "{texts:?}"
+    );
 }

@@ -33,6 +33,10 @@ pub struct PlannedTask {
     /// whose output the main task needs. Only honored on `Plan::task`.
     #[serde(default)]
     pub depends_on_cards: Vec<u64>,
+    /// Repo-relative file or folder paths this task is expected to change.
+    /// Kept short and specific: named files over whole directories.
+    #[serde(default)]
+    pub touches: Vec<String>,
 }
 
 /// An existing card on the board, shown to the planner so it can propose a
@@ -129,10 +133,14 @@ pub fn system_prompt(
          - When this card's own work needs the output of one of the other cards listed \
          above, set \"depends_on_cards\" to that card's number and explain it in the \
          spec's Context with \"Depends on #N because …\". Leave it empty otherwise.\n\
+         - Set \"touches\" on the main task and on every subtask: a short, specific list \
+         of the repo-relative files or folders it will change. Prefer naming files over \
+         whole directories. Two cards on the board with overlapping \"touches\" never run \
+         at the same time, so keep it accurate and keep it short.\n\
          End your answer with one line: {PLAN_MARKER} followed by JSON \
          {{\"title\": \"...\", \"body\": \"...\", \"agent\": null, \"depends_on_cards\": [], \
-         \"subtasks\": [{{\"title\": \"...\", \"body\": \"...\", \"agent\": null, \
-         \"depends_on\": [0]}}]}}.\n\n\
+         \"touches\": [], \"subtasks\": [{{\"title\": \"...\", \"body\": \"...\", \"agent\": null, \
+         \"depends_on\": [0], \"touches\": []}}]}}.\n\n\
          {spec}\n\n\
          Repository context:\n{ctx}",
         spec = crate::board::SPEC_FORMAT,

@@ -127,6 +127,8 @@ fn setup_login_and_logout() {
         Auth {
             cookie: Some(&cookie),
             csrf: None,
+            bearer: None,
+            ..Auth::default()
         },
     );
     assert_eq!(code, 200);
@@ -140,6 +142,8 @@ fn setup_login_and_logout() {
         Auth {
             cookie: Some(&cookie),
             csrf: None,
+            bearer: None,
+            ..Auth::default()
         },
     );
     assert_eq!(code, 403);
@@ -153,6 +157,8 @@ fn setup_login_and_logout() {
         Auth {
             cookie: Some(&cookie),
             csrf: Some("garbage"),
+            bearer: None,
+            ..Auth::default()
         },
     );
     assert_eq!(code, 403);
@@ -166,6 +172,8 @@ fn setup_login_and_logout() {
         Auth {
             cookie: Some(&cookie),
             csrf: Some(&csrf),
+            bearer: None,
+            ..Auth::default()
         },
     );
     assert_eq!(code, 200);
@@ -178,6 +186,8 @@ fn setup_login_and_logout() {
         Auth {
             cookie: Some(&cookie),
             csrf: Some(&csrf),
+            bearer: None,
+            ..Auth::default()
         },
     );
     assert_eq!(code, 200);
@@ -189,6 +199,8 @@ fn setup_login_and_logout() {
         Auth {
             cookie: Some(&cookie),
             csrf: None,
+            bearer: None,
+            ..Auth::default()
         },
     );
     assert_eq!(code, 401, "the old cookie no longer works");
@@ -256,6 +268,138 @@ fn repeated_failures_are_rate_limited_then_reset_by_a_success() {
     }
 }
 
+#[test]
+fn an_api_token_authenticates_like_a_session_until_it_is_revoked() {
+    let d = tempfile::tempdir().unwrap();
+    let app = App::new(d.path().join("home"));
+    set_password_mode(&app);
+    let token = auth::create_setup_token(app.reg.home()).unwrap();
+    call(
+        &app,
+        Method::Post,
+        "/api/auth/setup",
+        json!({ "token": token, "username": "admin", "password": "hunter22" }),
+        Auth::default(),
+    );
+    let (_, v, extra) = app.handle_authed(
+        &Method::Post,
+        "/api/auth/login",
+        &json!({ "username": "admin", "password": "hunter22" }).to_string(),
+        Auth::default(),
+    );
+    let csrf = v["csrf"].as_str().unwrap().to_string();
+    let cookie = cookie_header(&extra.iter().find(|(k, _)| k == "Set-Cookie").unwrap().1);
+    let session = Auth {
+        cookie: Some(&cookie),
+        csrf: Some(&csrf),
+        bearer: None,
+        ..Auth::default()
+    };
+
+    // Creating a token needs a session, same as any other mutating route.
+    let (code, _) = call(
+        &app,
+        Method::Post,
+        "/api/auth/tokens",
+        json!({ "name": "ci" }),
+        Auth::default(),
+    );
+    assert_eq!(code, 401);
+
+    let (code, v) = call(
+        &app,
+        Method::Post,
+        "/api/auth/tokens",
+        json!({ "name": "ci" }),
+        session.clone(),
+    );
+    assert_eq!(code, 200);
+    let id = v["id"].as_str().unwrap().to_string();
+    let raw = v["token"].as_str().unwrap().to_string();
+    assert!(raw.starts_with("harn_"));
+
+    // The listing never shows the raw token or its hash.
+    let (code, v) = call(
+        &app,
+        Method::Get,
+        "/api/auth/tokens",
+        Value::Null,
+        session.clone(),
+    );
+    assert_eq!(code, 200);
+    assert_eq!(v[0]["id"], json!(id));
+    assert!(v[0].get("token").is_none());
+    assert!(v[0].get("hash").is_none());
+
+    // The bearer token alone, with no cookie, authenticates a GET...
+    let (code, _) = call(
+        &app,
+        Method::Get,
+        "/api/projects",
+        Value::Null,
+        Auth {
+            cookie: None,
+            csrf: None,
+            bearer: Some(&raw),
+            ..Auth::default()
+        },
+    );
+    assert_eq!(code, 200);
+
+    // ...and a mutating route, with no CSRF token needed.
+    let (code, _) = call(
+        &app,
+        Method::Post,
+        "/api/worker/pause",
+        Value::Null,
+        Auth {
+            cookie: None,
+            csrf: None,
+            bearer: Some(&raw),
+            ..Auth::default()
+        },
+    );
+    assert_eq!(code, 200);
+
+    // An unknown bearer token is unauthorized.
+    let (code, _) = call(
+        &app,
+        Method::Get,
+        "/api/projects",
+        Value::Null,
+        Auth {
+            cookie: None,
+            csrf: None,
+            bearer: Some("harn_nope"),
+            ..Auth::default()
+        },
+    );
+    assert_eq!(code, 401);
+
+    // Revoking it needs a session too, and then the token no longer works.
+    let (code, _) = call(
+        &app,
+        Method::Delete,
+        &format!("/api/auth/tokens/{id}"),
+        Value::Null,
+        session,
+    );
+    assert_eq!(code, 200);
+    let (code, _) = call(
+        &app,
+        Method::Get,
+        "/api/projects",
+        Value::Null,
+        Auth {
+            cookie: None,
+            csrf: None,
+            bearer: Some(&raw),
+            ..Auth::default()
+        },
+    );
+    assert_eq!(code, 401, "the revoked token no longer authenticates");
+}
+
 fn current_code(secret: &str) -> String {
     totp_rs::Builder::new()
         .with_secret(totp_rs::Secret::try_from_base32(secret).unwrap())
@@ -298,6 +442,7 @@ fn totp_enroll_confirm_and_login_second_factor() {
     let authed = Auth {
         cookie: Some(&cookie),
         csrf: Some(&csrf),
+        ..Auth::default()
     };
 
     // Enroll: a fresh secret and otpauth:// URI, not yet active.
@@ -306,7 +451,7 @@ fn totp_enroll_confirm_and_login_second_factor() {
         Method::Post,
         "/api/auth/totp/enroll",
         Value::Null,
-        authed,
+        authed.clone(),
     );
     assert_eq!(code, 200);
     let secret = v["secret"].as_str().unwrap().to_string();
@@ -318,7 +463,7 @@ fn totp_enroll_confirm_and_login_second_factor() {
         Method::Post,
         "/api/auth/totp/confirm",
         json!({ "code": "000000" }),
-        authed,
+        authed.clone(),
     );
     assert_eq!(code, 401);
 
@@ -328,7 +473,7 @@ fn totp_enroll_confirm_and_login_second_factor() {
         Method::Post,
         "/api/auth/totp/confirm",
         json!({ "code": current_code(&secret) }),
-        authed,
+        authed.clone(),
     );
     assert_eq!(code, 200);
     let recovery_codes: Vec<String> = v["recoveryCodes"]
@@ -339,7 +484,7 @@ fn totp_enroll_confirm_and_login_second_factor() {
         .collect();
     assert_eq!(recovery_codes.len(), 8);
 
-    let (code, _, _) = app.handle_authed(&Method::Post, "/api/auth/logout", "{}", authed);
+    let (code, _, _) = app.handle_authed(&Method::Post, "/api/auth/logout", "{}", authed.clone());
     assert_eq!(code, 200);
 
     // Username+password alone now returns a pending TOTP step, no session.

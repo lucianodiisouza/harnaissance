@@ -86,6 +86,10 @@ pub struct Profile {
     /// Extra environment variables for this profile's `claude` call;
     /// merged onto `[agent.env]`, overriding same-named keys.
     pub env: Option<BTreeMap<String, String>>,
+    /// Glob-like patterns (`*` within a segment, `**` for any number of
+    /// segments, e.g. `web/**`) matched against a card's mentioned files to
+    /// auto-pick this profile. Empty means never matched by file.
+    pub paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -146,6 +150,11 @@ pub struct Autopilot {
     /// After a merge, push the branch to the remote (`auto`), only when
     /// someone presses Push (`manual`), or never show it (`off`).
     pub push: Push,
+    /// A standing goal the chat pursues on its own, refilling the backlog.
+    /// Empty means no goal.
+    pub goal: String,
+    /// How often the goal fires, in minutes. 0 means off.
+    pub goal_every_minutes: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -302,7 +311,10 @@ impl Default for AgentConfig {
 
 impl Config {
     pub fn parse(text: &str) -> Result<Self> {
-        let config: Self = toml::from_str(text).context("invalid harn.toml")?;
+        let mut config: Self = toml::from_str(text).context("invalid harn.toml")?;
+        if config.agent.kind == AgentKind::Codex && config.agent.command == "claude" {
+            config.agent.command = "codex".into();
+        }
         anyhow::ensure!(config.max_attempts >= 1, "max_attempts must be at least 1");
         anyhow::ensure!(
             config.max_cost_usd >= 0.0,
@@ -423,6 +435,12 @@ pub struct Knobs {
     /// The card prefix (`[board] prefix`); empty for `#12`.
     #[serde(default)]
     pub prefix: String,
+    /// A standing goal the chat pursues on its own; empty for none.
+    #[serde(default)]
+    pub goal: String,
+    /// How often the goal fires, in minutes. 0 means off.
+    #[serde(default)]
+    pub goal_every_minutes: u64,
 }
 
 impl Config {
@@ -437,6 +455,8 @@ impl Config {
             timeout_minutes: self.agent.timeout_minutes,
             idle_minutes: self.agent.idle_minutes,
             prefix: self.board.prefix.clone(),
+            goal: self.autopilot.goal.clone(),
+            goal_every_minutes: self.autopilot.goal_every_minutes,
         }
     }
 }
@@ -544,6 +564,20 @@ pub fn set_knobs(text: &str, k: &Knobs) -> Result<String> {
         "prefix",
         value(k.prefix.trim()),
         k.prefix.trim().is_empty(),
+    );
+    put(
+        &mut doc,
+        Some("autopilot"),
+        "goal",
+        value(k.goal.trim()),
+        k.goal.trim().is_empty(),
+    );
+    put(
+        &mut doc,
+        Some("autopilot"),
+        "goal_every_minutes",
+        value(k.goal_every_minutes as i64),
+        k.goal_every_minutes == 0,
     );
     let out = doc.to_string();
     Config::parse(&out)?;
@@ -938,6 +972,7 @@ mod tests {
         assert!(c.for_agent("nope").is_err());
         let names: Vec<String> = c.profile_names().into_iter().map(|p| p.0).collect();
         assert_eq!(names, vec!["web", "planner", "reviewer"]);
+        assert_eq!(c.agents["web"].paths, Vec::<String>::new());
     }
 
     #[test]
