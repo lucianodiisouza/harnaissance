@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { api, useAgents, usePoll, type Column, type Priority, type Project, type RunDetail, type ServerStatus, type Task } from "./api";
+import { api, useAgents, usePoll, type Column, type Group, type Priority, type Project, type ProjectOverview, type RunDetail, type ServerStatus, type Task } from "./api";
 import { ordinal, tokens, usd } from "./format";
 import { go } from "./App";
 import { NewTask } from "./Dialogs";
@@ -53,18 +53,26 @@ function useStored<T extends string>(key: string, initial: T, valid: readonly T[
 
 export function Board({
   project,
+  group,
   projects,
   openTask,
   onAddProject,
   onChange,
 }: {
   project: string;
+  /** Set on a group's combined board: shows only the group's projects. */
+  group?: Group;
   projects: Project[];
   openTask?: string;
   onAddProject: () => void;
   onChange: () => void;
 }) {
-  const { data, error, reload } = usePoll<Task[]>(`/api/tasks?project=${encodeURIComponent(project)}`, 1500);
+  const { data: raw, error, reload } = usePoll<Task[]>(`/api/tasks?project=${encodeURIComponent(project)}`, 1500);
+  const [fProject, setFProject] = useState<string>("any");
+  const data =
+    raw && group
+      ? raw.filter((t) => group.projects.some((p) => p.id === t.project) && (fProject === "any" || t.project === fProject))
+      : raw;
   const { data: status } = usePoll<ServerStatus>("/api/status", 3000);
   const finishMode = !!status?.finishMode;
   const [creating, setCreating] = useState(false);
@@ -83,7 +91,7 @@ export function Board({
   const all = project === "all";
   const names = Object.fromEntries(projects.map((p) => [p.id, p.name]));
   const prefixes: Record<string, string> = Object.fromEntries(projects.map((p) => [p.id, p.prefix ?? ""]));
-  const base = all ? "#/" : `#/p/${encodeURIComponent(project)}/board`;
+  const base = group ? `#/g/${encodeURIComponent(group.id)}` : all ? "#/" : `#/p/${encodeURIComponent(project)}/board`;
 
   const refresh = () => {
     reload();
@@ -118,7 +126,7 @@ export function Board({
     ...new Set([...(agents?.agents.filter((a) => a.implements).map((a) => a.name) ?? []), ...data.flatMap((t) => (t.agent ? [t.agent] : []))]),
   ].sort();
 
-  const filtered = query.trim() !== "" || fPriority !== "any" || fAgent !== "any" || fEpic !== "any";
+  const filtered = fProject !== "any" || query.trim() !== "" || fPriority !== "any" || fAgent !== "any" || fEpic !== "any";
   const visible = data.filter(
     (t) =>
       matches(t, query, prefixes[t.project] ?? "") &&
@@ -241,10 +249,12 @@ export function Board({
     setFPriority("any");
     setFAgent("any");
     setFEpic("any");
+    setFProject("any");
   };
 
   return (
     <>
+      {group && <GroupSpend group={group} />}
       <div className="board-bar">
         <Tabs
           variant="line"
@@ -318,6 +328,15 @@ export function Board({
                   { value: "none", label: "No epic" },
                   ...epics.map((e) => ({ value: e.id, label: `${cardRef(e, prefixes[e.project])} ${e.title}` })),
                 ]}
+              />
+            )}
+            {group && (
+              <Picker
+                label="Project"
+                value={fProject}
+                onChange={setFProject}
+                active={fProject !== "any"}
+                options={[{ value: "any", label: "All" }, ...group.projects.map((p) => ({ value: p.id, label: p.name }))]}
               />
             )}
             <Picker label="Sort" value={sort} onChange={setSort} active={sort !== "board"} options={SORTS} />
@@ -430,6 +449,28 @@ export function Board({
       )}
       {toast && <Toast>{toast}</Toast>}
     </>
+  );
+}
+
+/** A group's spend over 24 hours: the total, then each member's own. */
+function GroupSpend({ group }: { group: Group }) {
+  return (
+    <div className="board-bar group-spend">
+      <span className="muted small">Spent, 24h</span>
+      <strong>{usd(group.spend24h)}</strong>
+      {group.projects.map((p) => (
+        <MemberSpend key={p.id} id={p.id} name={p.name} />
+      ))}
+    </div>
+  );
+}
+
+function MemberSpend({ id, name }: { id: string; name: string }) {
+  const ov = usePoll<ProjectOverview>(`/api/projects/${encodeURIComponent(id)}/overview`, 15000);
+  return (
+    <Tag tone="neutral" sans>
+      {name} {ov.data ? usd(ov.data.spend24h) : "…"}
+    </Tag>
   );
 }
 

@@ -298,6 +298,20 @@ Two roles are built in:
 
 From Review you can also send the card back with a comment; the agent continues on the same branch. On the command line: `harn run --agent web "task"`.
 
+## Products with several repos
+
+A product that spans several repositories (an API, a web app, a shared library) is a **group**: a name, the projects in it, and optionally a `root` folder above them. A project is in at most one group. Create one, or move a project in or out, from a project's menu in the sidebar; groups are listed by `GET /api/groups`, each with its member projects and its spend over 24 hours. Removing a group only clears the membership: the projects and their cards stay.
+
+- **Shared context files.** The group's context files (`AGENTS.md`, `CLAUDE.md` and the like, looked for under its `root` and editable per group) are given to the agents of every member project, so the rules of the product are written once.
+- **Cross-repo `depends_on`.** A card can depend on a card of another project in the same group, by number. It waits in Ready until that card is Done, as it does for a card of its own board; if the other card fails, it says so.
+- **The combined board.** Open a group's "Combined board" in the sidebar (`#/g/<groupId>`): the cards of every member project in one board, each with a chip naming its project. A Project filter narrows it to one member. The bar above shows the group's total spend over 24 hours and each member's own. Each project's own board (`#/p/<projectId>`) works as before.
+
+Out of scope, on purpose:
+
+- No atomic commits across repos: each card has its own branch in its own repository, and lands on its own.
+- No group-wide merge or pull request: merge each card from its project.
+- A card cannot move to another project; create it again where it belongs.
+
 ## Security
 
 `harn serve` can run agents with this machine's Claude login, git push keys and any configured API keys, so anyone who can send it a request controls them. With authentication off (the default, `[auth] mode = "off"` in settings), it relies on two guards:
