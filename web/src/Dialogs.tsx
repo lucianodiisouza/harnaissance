@@ -425,6 +425,17 @@ function ServerControls() {
         <Button size="sm" disabled={busy} onClick={act(info.paused ? "/api/worker/run" : "/api/worker/pause")}>
           {info.paused ? "Run worker" : "Pause worker"}
         </Button>
+        <Hint
+          text={
+            info.reviewOnly
+              ? "Back to normal: every Ready card runs, Backlog is planned, standing goals fire."
+              : "Only cards sent back from Review (or retried) run. New Ready cards wait; no planning, no standing goals."
+          }
+        >
+          <Button size="sm" disabled={busy} onClick={act(info.reviewOnly ? "/api/worker/all" : "/api/worker/review-only")}>
+            {info.reviewOnly ? "Run all cards" : "Review only"}
+          </Button>
+        </Hint>
         {info.source && (
           <>
             <Button size="sm" disabled={busy || working} onClick={act("/api/server/check")}>

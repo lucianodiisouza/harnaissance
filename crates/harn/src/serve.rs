@@ -15,12 +15,14 @@ use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::agent;
 use crate::assistant::{self, Action, Sessions};
-use crate::board::{self, Board, ChatEntry, Column, Kind, Task};
+use crate::board::{self, Board, ChatEntry, Column, Kind, Source, Task};
 use crate::config::{self, Config};
+use crate::errlog;
 use crate::git;
+use crate::inbox;
 use crate::land;
 use crate::planner;
-use crate::projects::{Project, Registry, Settings};
+use crate::projects::{AuthMode, Project, Registry, Settings};
 use crate::remote;
 use crate::run::{self, Status};
 use crate::runs;
@@ -66,6 +68,78 @@ pub struct App {
     power: Mutex<crate::power::Hold>,
     /// Whether this server was started with `--insecure-no-auth`.
     insecure: std::sync::OnceLock<bool>,
+    /// GitHub's state of each card's PR, cached for a short TTL.
+    inbox: inbox::Cache,
+    /// Logged-in sessions, by opaque session id. In memory only: restarting
+    /// `harn serve` logs everyone out.
+    sessions: Mutex<HashMap<String, Session>>,
+    /// Consecutive failed logins, by lowercased username, for backoff.
+    login_attempts: Mutex<HashMap<String, LoginAttempts>>,
+    /// Cloudflare Access's JWKS for `AuthMode::Proxy`, cached by team
+    /// domain for [`CF_JWKS_TTL`] so every request does not refetch it.
+    cf_jwks: Mutex<Option<CfJwks>>,
+}
+
+/// A cached Cloudflare Access JWKS, keyed by the team domain it came from.
+struct CfJwks {
+    team_domain: String,
+    json: String,
+    fetched_at: std::time::Instant,
+}
+
+/// How long a fetched Cloudflare Access JWKS is trusted before refetching.
+const CF_JWKS_TTL: Duration = Duration::from_secs(3600);
+
+/// A logged-in session: who, its CSRF value (double-submit), and when it
+/// expires (epoch ms).
+#[derive(Debug, Clone)]
+struct Session {
+    csrf: String,
+    expires_at: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct LoginAttempts {
+    failures: u32,
+    /// Epoch ms of the last failure, for the backoff window.
+    at: u64,
+}
+
+/// The seconds a login must wait after `failures` consecutive bad attempts,
+/// 0 meaning it is not currently blocked.
+const LOGIN_BACKOFF_THRESHOLD: u32 = 5;
+
+fn login_backoff_secs(failures: u32) -> u64 {
+    if failures < LOGIN_BACKOFF_THRESHOLD {
+        return 0;
+    }
+    1u64 << (failures - LOGIN_BACKOFF_THRESHOLD).min(6)
+}
+
+/// The request's `Cookie`, `X-CSRF-Token` and `Authorization` headers, plus
+/// what `AuthMode::Proxy` needs, as seen by `respond()`.
+#[derive(Debug, Default, Clone)]
+pub struct Auth<'a> {
+    pub cookie: Option<&'a str>,
+    pub csrf: Option<&'a str>,
+    /// The token after `Bearer `, not the whole header.
+    pub bearer: Option<&'a str>,
+    /// Every request header, lowercased by name. `AuthMode::Proxy`'s
+    /// identity header name is configurable (per project settings), and
+    /// Cloudflare Access's `Cf-Access-Jwt-Assertion` is only read in that
+    /// mode, so both are looked up here rather than pulled out eagerly.
+    pub headers: HashMap<String, String>,
+    /// The connecting peer's address, for `AuthMode::Proxy`'s trusted-proxy
+    /// check. `None` for a caller that does not go through a real socket
+    /// (tests, `App::handle`).
+    pub peer: Option<std::net::IpAddr>,
+}
+
+impl Auth<'_> {
+    /// A request header's value, by name, case-insensitively.
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(&name.to_lowercase()).map(String::as_str)
+    }
 }
 
 /// A project's push to its remote: running now, or how the last one ended.
@@ -118,7 +192,35 @@ fn not_found() -> Fail {
     Fail(404, "not found".into())
 }
 
+/// A marker so [`merge_task`] can tell "the task is gone" (404) apart from
+/// every other failure of [`App::try_land`] (409), which only it sees as a
+/// plain [`anyhow::Error`].
+#[derive(Debug)]
+struct NotFoundErr;
+
+impl std::fmt::Display for NotFoundErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "not found")
+    }
+}
+
+impl std::error::Error for NotFoundErr {}
+
+fn not_found_err() -> anyhow::Error {
+    NotFoundErr.into()
+}
+
 type Reply = std::result::Result<Value, Fail>;
+
+/// Automatic land attempts (rebase requeues and backoff retries) before
+/// autopilot leaves an approved card in Review for a person.
+const MAX_LAND_ATTEMPTS: u32 = 5;
+
+/// How long autopilot waits before retrying a transient land failure:
+/// doubling from 1 minute, capped at 32.
+fn land_backoff_ms(attempts: u32) -> u64 {
+    60_000 * (1u64 << attempts.saturating_sub(1).min(5))
+}
 
 impl App {
     pub fn new(home: PathBuf) -> Arc<Self> {
@@ -138,6 +240,10 @@ impl App {
             pushes: Mutex::new(HashMap::new()),
             power: Mutex::new(crate::power::Hold::default()),
             insecure: std::sync::OnceLock::new(),
+            inbox: inbox::Cache::default(),
+            sessions: Mutex::new(HashMap::new()),
+            login_attempts: Mutex::new(HashMap::new()),
+            cf_jwks: Mutex::new(None),
         });
         let _ = app.this.set(Arc::downgrade(&app));
         app
@@ -273,9 +379,17 @@ impl App {
 
     pub fn tick(self: &Arc<Self>) -> Result<usize> {
         self.restart_when_idle();
+        if let Err(e) = self.file_errors() {
+            eprintln!("harn serve: filing error cards: {e:#}");
+        }
         if self.hold()?.is_some() {
             return Ok(0);
         }
+        let review_only = self.reg.review_only();
+        if !review_only {
+            self.check_goals()?;
+        }
+        self.check_land_retries()?;
         let max = self.reg.settings()?.max_parallel as usize;
         let free = max.saturating_sub(self.running.lock().unwrap().len());
         if free == 0 {
@@ -289,10 +403,12 @@ impl App {
             let mut backlog = Vec::new();
             let mut planning = false;
             let mut done = HashSet::new();
+            let mut running_touches = Vec::new();
             for p in self.reg.list()? {
-                let auto_plan = Config::load(&p.path)
-                    .map(|c| c.autopilot.plan)
-                    .unwrap_or(false);
+                let auto_plan = !review_only
+                    && Config::load(&p.path)
+                        .map(|c| c.autopilot.plan)
+                        .unwrap_or(false);
                 let tasks = Board::open(&p.path).list()?;
                 let epics: HashSet<&str> = tasks
                     .iter()
@@ -304,14 +420,19 @@ impl App {
                     if t.column == Column::Done {
                         done.insert(t.id.clone());
                     }
+                    if t.column == Column::Running {
+                        running_touches.push(t.touches.clone());
+                    }
                     if t.column == Column::Ready && !t.is_epic() {
-                        ready.push((p.clone(), t));
+                        if !review_only || is_rework(&t) {
+                            ready.push((p.clone(), t));
+                        }
                     } else if auto_plan && unplanned(&t, &epics) {
                         backlog.push((p.clone(), t));
                     }
                 }
             }
-            for (p, mut t) in pick_ready(ready, &done, free) {
+            for (p, mut t) in pick_ready(ready, &done, free, &mut running_touches) {
                 t.column = Column::Running;
                 t.error = None;
                 Board::open(&p.path).save(&mut t)?;
@@ -356,6 +477,48 @@ impl App {
         self.power.lock().unwrap().update(running);
     }
 
+    /// For each project with a standing goal due to fire, posts a message to
+    /// its goal session and answers it in the background, same as a person's
+    /// chat message, so the goal's `Action::Create`s refill the backlog.
+    fn check_goals(self: &Arc<Self>) -> Result<()> {
+        let now = crate::runlog::now_ms() as u64;
+        for p in self.reg.list()? {
+            let Ok(cfg) = Config::load(&p.path) else {
+                continue;
+            };
+            let goal_text = cfg.autopilot.goal.trim().to_string();
+            if goal_text.is_empty() || cfg.autopilot.goal_every_minutes == 0 {
+                continue;
+            }
+            let sessions = Sessions::open(&p.path);
+            let fired = {
+                let _g = self.lock.lock().unwrap();
+                let mut s = sessions.goal(&p.id)?;
+                let due = !s.busy
+                    && now.saturating_sub(s.updated_at)
+                        >= cfg.autopilot.goal_every_minutes * 60_000;
+                if due {
+                    s.busy = true;
+                    sessions.save(&mut s)?;
+                    sessions.post(
+                        &s.id,
+                        &ChatEntry::new("harn", "message", "Running the standing goal.")
+                            .with_meta(json!({ "scheduled": true })),
+                    )?;
+                    Some(s)
+                } else {
+                    None
+                }
+            };
+            if let Some(s) = fired {
+                let app = Arc::clone(self);
+                let (p2, id, text) = (p.clone(), s.id.clone(), goal_text);
+                std::thread::spawn(move || app.answer(&p2, &id, &text));
+            }
+        }
+        Ok(())
+    }
+
     /// A restart waits for every agent, planner and chat reply to finish, so
     /// none is cut off and nothing is left running behind the new process.
     fn restart_when_idle(&self) {
@@ -370,7 +533,7 @@ impl App {
             return;
         }
         self.set_update("restarting", "Restarting");
-        eprintln!("harn serve: restarting");
+        errlog::info("restarting");
         if let Err(e) = update::restart() {
             self.fail_update(&e);
         }
@@ -384,6 +547,7 @@ impl App {
     }
 
     fn fail_update(&self, e: &anyhow::Error) {
+        errlog::error_of("update", e);
         let text = format!("{e:#}");
         let mut lines = text.lines();
         let mut u = self.update.lock().unwrap();
@@ -400,9 +564,126 @@ impl App {
             "version": version.as_ref().map(|v| &v.0),
             "dirty": version.as_ref().is_some_and(|v| v.1),
             "paused": self.reg.paused(),
+            "reviewOnly": self.reg.review_only(),
             "update": *self.update.lock().unwrap(),
             "insecureNoAuth": *self.insecure.get().unwrap_or(&false),
         }))
+    }
+
+    /// The error groups, the server's last lines, and where cards go.
+    fn errors(&self) -> Reply {
+        let Some(log) = errlog::get() else {
+            return Ok(
+                json!({ "groups": [], "lines": [], "settings": errlog::CardSettings::default(), "project": null }),
+            );
+        };
+        let groups: Vec<Value> = log
+            .groups()
+            .into_iter()
+            .map(|g| {
+                let card = g.card.as_deref().and_then(|id| self.find(id).ok().flatten());
+                let mut v = json!(g);
+                v["cardState"] = match card {
+                    Some((p, _, t)) => json!({ "project": p.id, "number": t.number, "column": t.column, "title": t.title }),
+                    None => Value::Null,
+                };
+                v
+            })
+            .collect();
+        let settings = log.card_settings();
+        Ok(json!({
+            "groups": groups,
+            "lines": log.lines(),
+            "settings": settings,
+            "project": self.error_project(&settings).map(|p| p.id),
+        }))
+    }
+
+    /// The project harn's own errors are filed in.
+    fn error_project(&self, s: &errlog::CardSettings) -> Option<Project> {
+        let list = self.reg.list().ok()?;
+        if let Some(id) = &s.project {
+            return list.into_iter().find(|p| &p.id == id);
+        }
+        let repo = update::Source::of_this_binary()?.repo;
+        let repo = repo.canonicalize().unwrap_or(repo);
+        list.into_iter()
+            .find(|p| p.path.canonicalize().ok().as_deref() == Some(repo.as_path()))
+    }
+
+    /// Files a card for every error group that needs one.
+    fn file_errors(&self) -> Result<()> {
+        let Some(log) = errlog::get() else {
+            return Ok(());
+        };
+        if log.card_settings().column == "off" {
+            return Ok(());
+        }
+        for g in log.groups() {
+            if g.muted {
+                continue;
+            }
+            if errlog::needs_card(&g, self.card_open(g.card.as_deref())) {
+                if let Err(e) = self.file_error(&g.id, false) {
+                    eprintln!("harn serve: filing a card for error {}: {}", g.id, e.1);
+                    // No project to file in: try again on the next error.
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn card_open(&self, id: Option<&str>) -> bool {
+        id.and_then(|id| self.find(id).ok().flatten())
+            .is_some_and(|(_, _, t)| t.column != Column::Done)
+    }
+
+    /// Files a card for one error group. `forced` files one even when its
+    /// card is still open, muted, or cards are off (the Logs page's button).
+    fn file_error(&self, id: &str, forced: bool) -> std::result::Result<(), Fail> {
+        let log = errlog::get().ok_or_else(not_found)?;
+        let g = log
+            .groups()
+            .into_iter()
+            .find(|g| g.id == id)
+            .ok_or_else(not_found)?;
+        let settings = log.card_settings();
+        let p = self
+            .error_project(&settings)
+            .ok_or_else(|| conflict("no project to file harn's errors in: register harn's own checkout as a project, or pick one on the Logs page"))?;
+        let open = self.card_open(g.card.as_deref());
+        if !forced && !errlog::needs_card(&g, open) {
+            return Ok(());
+        }
+        if forced && open {
+            return Err(conflict("this error already has an open card"));
+        }
+        let column = if settings.column == "ready" {
+            "ready"
+        } else {
+            "backlog"
+        };
+        let (title, body) = errlog::card_text(&g, g.card.is_some());
+        let t = self.create_task(
+            &json!({
+                "project": p.id,
+                "title": title,
+                "body": body,
+                "column": column,
+                "priority": 1,
+                "source": { "kind": "errlog", "externalId": g.id, "url": format!("#/logs/{}", g.id) },
+            })
+            .to_string(),
+        )?;
+        let card = t["id"].as_str().unwrap_or_default().to_string();
+        let now = crate::runlog::now_ms() as u64;
+        log.update(id, |g| {
+            g.card = Some(card.clone());
+            g.filed_at = Some(now);
+        })?;
+        errlog::info(format!("filed error {id} as card {card}"));
+        Ok(())
     }
 
     fn check_update(&self) -> Reply {
@@ -566,12 +847,9 @@ impl App {
                     t.tokens += usage;
                     t.cost_usd += cost;
                     t.attempts += attempts;
-                    if feedback.is_some() {
-                        // A change request keeps its branch and is asked again.
-                        t.feedback = feedback;
-                    } else {
-                        let _ = clear_branch(p, t);
-                    }
+                    // The card keeps its branch and worktree so the next run
+                    // resumes the interrupted work instead of starting over.
+                    t.feedback = feedback;
                     if let Some(notes) = t.pending.take() {
                         resend(&board, t, notes);
                     }
@@ -631,6 +909,8 @@ impl App {
                     if s.status == Status::Passed {
                         t.column = Column::Review;
                         t.error = None;
+                        t.land_attempts = 0;
+                        t.land_retry_at = None;
                     } else {
                         t.column = Column::Failed;
                         t.error = Some(s.error.unwrap_or_else(|| {
@@ -661,28 +941,7 @@ impl App {
             );
         }
         if approved && !resent && autopilot.land == config::Land::Merge {
-            match self.merge_task(&task.id) {
-                Ok(_) => {
-                    let _ = board.post(
-                        &task.id,
-                        &ChatEntry::new(
-                            "harn",
-                            "status",
-                            "Autopilot merged it: checks passed and the reviewer approved.",
-                        ),
-                    );
-                }
-                Err(Fail(_, msg)) => {
-                    let _ = board.post(
-                        &task.id,
-                        &ChatEntry::new(
-                            "harn",
-                            "error",
-                            format!("Autopilot could not merge it, so it waits in Review: {msg}"),
-                        ),
-                    );
-                }
-            }
+            self.land_or_requeue(p, &task.id);
         }
         self.running.lock().unwrap().remove(&task.id);
     }
@@ -749,6 +1008,17 @@ impl App {
                 said.join("\n")
             )
         };
+        let all_cards = board.list().unwrap_or_default();
+        let other_cards: Vec<planner::OtherCard> = all_cards
+            .iter()
+            .filter(|t| t.id != task.id && t.column != Column::Done && t.number > 0)
+            .map(|t| planner::OtherCard {
+                number: t.number,
+                title: t.title.clone(),
+                column: assistant::col_name(t.column).to_string(),
+                goal: board::goal_line(&t.body).unwrap_or_default(),
+            })
+            .collect();
         let outcome = Config::load(&p.path).and_then(|cfg| {
             let profiles: Vec<(String, String)> = cfg
                 .agents
@@ -756,9 +1026,14 @@ impl App {
                 .map(|(n, pr)| (n.clone(), pr.description.clone()))
                 .collect();
             let pcfg = cfg.for_agent("planner")?;
-            planner::plan(&p.path, &request, &pcfg, &profiles, &mut |line| {
-                self.note_line(&task.id, line)
-            })
+            planner::plan(
+                &p.path,
+                &request,
+                &pcfg,
+                &profiles,
+                &other_cards,
+                &mut |line| self.note_line(&task.id, line),
+            )
             .map(|o| (o, cfg))
         });
         self.live.lock().unwrap().remove(&task.id);
@@ -776,11 +1051,38 @@ impl App {
                 t.title = o.plan.task.title.trim().into();
                 t.body = o.plan.task.body.trim().into();
                 t.agent = valid(&o.plan.task.agent).or(t.agent.take());
+                t.touches = o.plan.task.touches.clone();
                 t.tokens += o.agent.usage.total();
                 t.cost_usd += o.agent.total_cost_usd;
                 t.runs
                     .extend(o.log.file_name().map(|n| n.to_string_lossy().into_owned()));
                 t.error = None;
+                t.depends_on = o
+                    .plan
+                    .task
+                    .depends_on_cards
+                    .iter()
+                    .filter_map(|n| {
+                        all_cards
+                            .iter()
+                            .find(|c| c.number == *n && c.project == t.project)
+                    })
+                    .filter(|c| {
+                        !c.is_epic()
+                            && board::depends_on_cycle(
+                                &all_cards,
+                                &t.id,
+                                std::slice::from_ref(&c.id),
+                            )
+                            .is_none()
+                    })
+                    .map(|c| c.id.clone())
+                    .fold(Vec::new(), |mut ids, id| {
+                        if !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                        ids
+                    });
                 let queue = cfg.autopilot.queue;
                 let col = if queue {
                     Column::Ready
@@ -804,6 +1106,7 @@ impl App {
                     st.parent = Some(t.id.clone());
                     st.priority = t.priority;
                     st.depends_on = depends_on[i].clone();
+                    st.touches = sub.touches.clone();
                     if board.save(&mut st).is_ok() {
                         let _ = board.post(
                             &st.id,
@@ -1075,14 +1378,45 @@ impl App {
 
     // ---- HTTP ---------------------------------------------------------------
 
+    /// Handles a request with no auth headers: the right call when the
+    /// caller already knows `[auth] mode` is `off`, or does not care about
+    /// `Set-Cookie`/`X-CSRF-Token`.
     pub fn handle(&self, method: &Method, url: &str, body: &str) -> (u16, Value) {
-        match self.route(method, url, body) {
-            Ok(v) => (200, v),
-            Err(Fail(code, msg)) => (code, json!({ "error": msg })),
+        let (code, v, _) = self.handle_authed(method, url, body, Auth::default());
+        (code, v)
+    }
+
+    /// Handles a request, checking `auth` against `[auth] mode` and
+    /// returning any extra headers the response must carry (`Set-Cookie`).
+    pub fn handle_authed(
+        &self,
+        method: &Method,
+        url: &str,
+        body: &str,
+        auth: Auth,
+    ) -> (u16, Value, Vec<(String, String)>) {
+        let mut headers = Vec::new();
+        match self.route(method, url, body, &auth, &mut headers) {
+            Ok(v) => (200, v, headers),
+            Err(Fail(code, msg)) => {
+                if code >= 500 && code != 502 {
+                    let (m, d) = errlog::split(&msg);
+                    let path = url.split('?').next().unwrap_or(url);
+                    errlog::error("http", m, &format!("{method} {path} → {code}\n{d}"));
+                }
+                (code, json!({ "error": msg }), headers)
+            }
         }
     }
 
-    fn route(&self, method: &Method, url: &str, body: &str) -> Reply {
+    fn route(
+        &self,
+        method: &Method,
+        url: &str,
+        body: &str,
+        auth: &Auth,
+        extra: &mut Vec<(String, String)>,
+    ) -> Reply {
         let (path, query) = url.split_once('?').unwrap_or((url, ""));
         let seg: Vec<String> = path
             .trim_matches('/')
@@ -1091,12 +1425,88 @@ impl App {
             .collect();
         let seg: Vec<&str> = seg.iter().map(String::as_str).collect();
         use Method::*;
+
+        let settings = self.reg.settings()?;
+        let open_route = matches!(
+            seg.as_slice(),
+            ["api", "auth", "setup"] | ["api", "auth", "login"]
+        );
+        if settings.auth.mode == AuthMode::Password && !open_route {
+            // A valid bearer token is a full stand-in for a session: no
+            // cookie, and (being non-cookie auth) no CSRF check either.
+            let bearer_ok = auth.bearer.is_some_and(|t| {
+                matches!(crate::auth::verify_token(self.reg.home(), t), Ok(Some(_)))
+            });
+            if !bearer_ok {
+                let session = auth
+                    .cookie
+                    .and_then(|c| cookie_value(c, "harn_session"))
+                    .and_then(|id| self.valid_session(&id))
+                    .ok_or_else(|| Fail(401, "login required".into()))?;
+                if matches!(method, Post | Put | Patch | Delete) {
+                    let given = auth.csrf.unwrap_or("");
+                    if given.is_empty() || given != session.csrf {
+                        return Err(Fail(403, "missing or invalid X-CSRF-Token".into()));
+                    }
+                }
+            }
+        }
+        if settings.auth.mode == AuthMode::Proxy
+            && !open_route
+            && self.proxy_identity(auth, &settings.auth.proxy).is_none()
+        {
+            return Err(Fail(401, "login required".into()));
+        }
+
         match (method, seg.as_slice()) {
+            (Post, ["api", "auth", "setup"]) => self.auth_setup(body),
+            (Post, ["api", "auth", "login"]) => self.auth_login(body, &settings, extra),
+            (Post, ["api", "auth", "logout"]) => self.auth_logout(auth, extra),
+            (Get, ["api", "auth", "tokens"]) => self.list_tokens(),
+            (Post, ["api", "auth", "tokens"]) => self.create_token(body),
+            (Delete, ["api", "auth", "tokens", id]) => self.revoke_token(id),
             (Get, ["api", "projects"]) => self.projects(),
             (Post, ["api", "projects"]) => self.add_project(body),
             (Post, ["api", "projects", "inspect"]) => self.inspect_project(body),
+            (Patch, ["api", "projects", id]) => self.patch_project(id, body),
             (Delete, ["api", "projects", id]) => {
                 if self.reg.remove(id)? {
+                    Ok(json!({ "ok": true }))
+                } else {
+                    Err(not_found())
+                }
+            }
+            (Get, ["api", "groups"]) => self.groups(),
+            (Get, ["api", "sidebar"]) => Ok(json!(crate::sidebar::load(self.reg.home()))),
+            (Put, ["api", "sidebar"]) => {
+                let prefs: crate::sidebar::Prefs = parse(body)?;
+                let projects: Vec<String> = self.reg.list()?.into_iter().map(|p| p.id).collect();
+                let groups: Vec<String> =
+                    self.reg.list_groups()?.into_iter().map(|g| g.id).collect();
+                Ok(json!(crate::sidebar::save(
+                    self.reg.home(),
+                    prefs,
+                    &projects,
+                    &groups
+                )?))
+            }
+            (Get, ["api", "projects", id, "overview"]) => {
+                let p = self.project(id)?;
+                let now = crate::runlog::now_ms() as u64;
+                let spend = self
+                    .reg
+                    .spent_since_day_before_by(std::slice::from_ref(&p.id), now)?;
+                let knobs = Config::load(&p.path).ok().map(|c| c.knobs());
+                let group = match &p.group_id {
+                    Some(g) => self.reg.get_group(g)?,
+                    None => None,
+                };
+                Ok(json!({ "spend24h": spend, "knobs": knobs, "group": group }))
+            }
+            (Post, ["api", "groups"]) => self.add_group(body),
+            (Patch, ["api", "groups", id]) => self.patch_group(id, body),
+            (Delete, ["api", "groups", id]) => {
+                if self.reg.remove_group(id)? {
                     Ok(json!({ "ok": true }))
                 } else {
                     Err(not_found())
@@ -1177,15 +1587,74 @@ impl App {
                     "spent24h": self.reg.spent_since_day_before(now)?,
                     "dailyBudgetUsd": settings.daily_budget_usd,
                     "running": self.running.lock().unwrap().len(),
+                    "reviewOnly": self.reg.review_only(),
                     "maxParallel": settings.max_parallel,
                 }))
             }
             (Get, ["api", "server"]) => self.server_info(),
+            (Get, ["api", "errors"]) => self.errors(),
+            (Post, ["api", "errors"]) => {
+                #[derive(Deserialize)]
+                struct B {
+                    message: String,
+                    #[serde(default)]
+                    detail: String,
+                    #[serde(default)]
+                    source: Option<String>,
+                }
+                let b: B = parse(body)?;
+                if b.message.trim().is_empty() {
+                    return Err(bad("message is required"));
+                }
+                let src = b.source.unwrap_or_else(|| "web".into());
+                if !src.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || src.len() > 20 {
+                    return Err(bad("bad source"));
+                }
+                errlog::error(&src, b.message.trim(), &b.detail);
+                Ok(json!({ "ok": true }))
+            }
+            (Delete, ["api", "errors"]) => {
+                errlog::get().ok_or_else(not_found)?.remove(None)?;
+                self.errors()
+            }
+            (Put, ["api", "errors", "settings"]) => {
+                let log = errlog::get().ok_or_else(not_found)?;
+                let s: errlog::CardSettings = parse(body)?;
+                log.save_card_settings(&s)
+                    .map_err(|e| bad(format!("{e:#}")))?;
+                self.errors()
+            }
+            (Post, ["api", "errors", id, "file"]) => {
+                self.file_error(id, true)?;
+                self.errors()
+            }
+            (Post, ["api", "errors", id, "mute"]) | (Post, ["api", "errors", id, "unmute"]) => {
+                let muted = seg[3] == "mute";
+                let log = errlog::get().ok_or_else(not_found)?;
+                if !log.update(id, |g| g.muted = muted)? {
+                    return Err(not_found());
+                }
+                self.errors()
+            }
+            (Delete, ["api", "errors", id]) => {
+                if !errlog::get().ok_or_else(not_found)?.remove(Some(id))? {
+                    return Err(not_found());
+                }
+                self.errors()
+            }
             (Post, ["api", "server", "check"]) => self.check_update(),
             (Post, ["api", "server", "update"]) => self.start_update(true),
             (Post, ["api", "server", "restart"]) => self.start_update(false),
             (Post, ["api", "worker", "pause"]) => {
                 self.reg.set_paused(true)?;
+                self.server_info()
+            }
+            (Post, ["api", "worker", "review-only"]) => {
+                self.reg.set_review_only(true)?;
+                self.server_info()
+            }
+            (Post, ["api", "worker", "all"]) => {
+                self.reg.set_review_only(false)?;
                 self.server_info()
             }
             (Post, ["api", "worker", "run"]) => {
@@ -1205,6 +1674,8 @@ impl App {
                     .map_err(|e| bad(format!("{e:#}")))?;
                 Ok(json!(s))
             }
+            (Get, ["api", "inbox"]) => self.inbox(),
+            (Post, ["api", "inbox", id, "merge"]) => self.merge_pr(id),
             (Get, ["api", "tasks"]) => self.tasks(query_param(query, "project").as_deref()),
             (Post, ["api", "tasks"]) => self.create_task(body),
             (Get, ["api", "tasks", id]) => Ok(json!(self.task(id)?.2)),
@@ -1278,6 +1749,198 @@ impl App {
         }
     }
 
+    fn valid_session(&self, id: &str) -> Option<Session> {
+        let now = crate::runlog::now_ms() as u64;
+        let mut sessions = self.sessions.lock().unwrap();
+        match sessions.get(id) {
+            Some(s) if s.expires_at > now => Some(s.clone()),
+            Some(_) => {
+                sessions.remove(id);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// `AuthMode::Proxy`'s login: the identity header, but only from a
+    /// trusted proxy IP, and (when a Cloudflare team domain is configured)
+    /// only once `Cf-Access-Jwt-Assertion` verifies. `None` means
+    /// unauthenticated, regardless of why.
+    fn proxy_identity(&self, auth: &Auth, cfg: &crate::projects::ProxySettings) -> Option<String> {
+        let trusted = auth
+            .peer
+            .is_some_and(|ip| trusted_proxy(ip, &cfg.trusted_proxies));
+        if !trusted {
+            return None;
+        }
+        if let (Some(domain), Some(aud)) = (&cfg.cloudflare_team_domain, &cfg.cloudflare_audience) {
+            // The header's claims are not trusted by themselves: Cloudflare's
+            // own docs warn the JWT is the real credential, even from a
+            // trusted proxy IP with a plausible-looking header.
+            let jwt = auth.header("Cf-Access-Jwt-Assertion")?;
+            let jwks = self.cloudflare_jwks(domain).ok()?;
+            return crate::cfaccess::verify(jwt, &jwks, aud).ok();
+        }
+        auth.header(&cfg.header)
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(String::from)
+    }
+
+    /// Cloudflare Access's JWKS for `team_domain`, from the cache if fresh,
+    /// fetched and cached otherwise.
+    fn cloudflare_jwks(&self, team_domain: &str) -> Result<String> {
+        {
+            let cache = self.cf_jwks.lock().unwrap();
+            if let Some(c) = cache.as_ref() {
+                if c.team_domain == team_domain && c.fetched_at.elapsed() < CF_JWKS_TTL {
+                    return Ok(c.json.clone());
+                }
+            }
+        }
+        let json = crate::cfaccess::fetch_jwks(team_domain)?;
+        *self.cf_jwks.lock().unwrap() = Some(CfJwks {
+            team_domain: team_domain.to_string(),
+            json: json.clone(),
+            fetched_at: std::time::Instant::now(),
+        });
+        Ok(json)
+    }
+
+    fn auth_setup(&self, body: &str) -> Reply {
+        let settings = self.reg.settings()?;
+        if settings.auth.mode == AuthMode::Off {
+            return Err(not_found());
+        }
+        #[derive(Deserialize)]
+        struct B {
+            token: String,
+            username: String,
+            password: String,
+        }
+        let b: B = parse(body)?;
+        if crate::auth::load_admin(self.reg.home())?.is_some() {
+            return Err(conflict("an admin account already exists"));
+        }
+        if !crate::auth::consume_setup_token(self.reg.home(), &b.token).unwrap_or(false) {
+            return Err(Fail(401, "invalid, used, or missing setup token".into()));
+        }
+        let username = b.username.trim();
+        if username.is_empty() || b.password.len() < 8 {
+            return Err(bad("a username and an 8+ character password are required"));
+        }
+        let password_hash = crate::auth::hash_password(&b.password)?;
+        crate::auth::save_admin(
+            self.reg.home(),
+            &crate::auth::Admin {
+                username: username.to_string(),
+                password_hash,
+            },
+        )?;
+        Ok(json!({ "ok": true }))
+    }
+
+    fn auth_login(
+        &self,
+        body: &str,
+        settings: &Settings,
+        extra: &mut Vec<(String, String)>,
+    ) -> Reply {
+        #[derive(Deserialize)]
+        struct B {
+            username: String,
+            password: String,
+        }
+        let b: B = parse(body)?;
+        let key = b.username.trim().to_lowercase();
+        let now = crate::runlog::now_ms() as u64;
+        {
+            let attempts = self.login_attempts.lock().unwrap();
+            if let Some(a) = attempts.get(&key) {
+                let wait = login_backoff_secs(a.failures);
+                let elapsed = now.saturating_sub(a.at) / 1000;
+                if wait > 0 && elapsed < wait {
+                    return Err(Fail(
+                        429,
+                        format!("too many attempts; retry in {}s", wait - elapsed),
+                    ));
+                }
+            }
+        }
+        let admin = crate::auth::load_admin(self.reg.home())?;
+        let ok = admin.as_ref().is_some_and(|a| {
+            a.username.eq_ignore_ascii_case(b.username.trim())
+                && crate::auth::verify_password(&a.password_hash, &b.password)
+        });
+        if !ok {
+            let mut attempts = self.login_attempts.lock().unwrap();
+            let a = attempts.entry(key).or_default();
+            a.failures += 1;
+            a.at = now;
+            return Err(Fail(401, "invalid username or password".into()));
+        }
+        self.login_attempts.lock().unwrap().remove(&key);
+        let session_id = crate::auth::random_token();
+        let csrf = crate::auth::random_token();
+        let max_age = settings.auth.session_hours * 3600;
+        let username = admin.unwrap().username;
+        self.sessions.lock().unwrap().insert(
+            session_id.clone(),
+            Session {
+                csrf: csrf.clone(),
+                expires_at: now + max_age * 1000,
+            },
+        );
+        extra.push((
+            "Set-Cookie".into(),
+            format!(
+                "harn_session={session_id}; HttpOnly; Secure; SameSite=Strict; Max-Age={max_age}"
+            ),
+        ));
+        Ok(json!({ "ok": true, "csrf": csrf, "username": username }))
+    }
+
+    fn auth_logout(&self, auth: &Auth, extra: &mut Vec<(String, String)>) -> Reply {
+        if let Some(id) = auth.cookie.and_then(|c| cookie_value(c, "harn_session")) {
+            self.sessions.lock().unwrap().remove(&id);
+        }
+        extra.push((
+            "Set-Cookie".into(),
+            "harn_session=; HttpOnly; Secure; SameSite=Strict; Max-Age=0".into(),
+        ));
+        Ok(json!({ "ok": true }))
+    }
+
+    fn list_tokens(&self) -> Reply {
+        let tokens = crate::auth::load_tokens(self.reg.home())?;
+        Ok(json!(tokens
+            .into_iter()
+            .map(|t| json!({ "id": t.id, "name": t.name, "createdAt": t.created_at }))
+            .collect::<Vec<_>>()))
+    }
+
+    fn create_token(&self, body: &str) -> Reply {
+        #[derive(Deserialize)]
+        struct B {
+            name: String,
+        }
+        let b: B = parse(body)?;
+        let name = b.name.trim();
+        if name.is_empty() {
+            return Err(bad("a name is required"));
+        }
+        let (meta, raw) = crate::auth::create_token(self.reg.home(), name)?;
+        Ok(json!({ "id": meta.id, "name": meta.name, "token": raw }))
+    }
+
+    fn revoke_token(&self, id: &str) -> Reply {
+        if crate::auth::revoke_token(self.reg.home(), id)? {
+            Ok(json!({ "ok": true }))
+        } else {
+            Err(not_found())
+        }
+    }
+
     fn project(&self, id: &str) -> std::result::Result<Project, Fail> {
         self.reg.get(id)?.ok_or_else(not_found)
     }
@@ -1295,7 +1958,7 @@ impl App {
                 .map(|c| c.board.prefix)
                 .unwrap_or_default();
             out.push(json!({
-                "id": p.id, "name": p.name, "path": p.path, "prefix": prefix,
+                "id": p.id, "name": p.name, "path": p.path, "prefix": prefix, "groupId": p.group_id,
                 "counts": {
                     "backlog": count(Column::Backlog), "ready": count(Column::Ready),
                     "running": count(Column::Running), "review": count(Column::Review),
@@ -1304,6 +1967,104 @@ impl App {
             }));
         }
         Ok(json!(out))
+    }
+
+    /// Every group, with its member projects and their combined spend over
+    /// the last 24 hours.
+    fn groups(&self) -> Reply {
+        let now = crate::runlog::now_ms() as u64;
+        let all_projects = self.reg.list()?;
+        let mut out = Vec::new();
+        for g in self.reg.list_groups()? {
+            let members: Vec<&Project> = all_projects
+                .iter()
+                .filter(|p| p.group_id.as_deref() == Some(g.id.as_str()))
+                .collect();
+            let ids: Vec<String> = members.iter().map(|p| p.id.clone()).collect();
+            let spend = self.reg.spent_since_day_before_by(&ids, now)?;
+            out.push(json!({
+                "id": g.id,
+                "name": g.name,
+                "root": g.root,
+                "contextFiles": g.context_files,
+                "projects": members,
+                "spend24h": spend,
+            }));
+        }
+        Ok(json!(out))
+    }
+
+    fn add_group(&self, body: &str) -> Reply {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct B {
+            name: String,
+            root: Option<String>,
+            #[serde(default)]
+            project_ids: Vec<String>,
+        }
+        let b: B = parse(body)?;
+        let root = b
+            .root
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(expand_home);
+        let g = self
+            .reg
+            .add_group(&b.name, root.as_deref(), &b.project_ids)
+            .map_err(|e| bad(format!("{e:#}")))?;
+        Ok(json!(g))
+    }
+
+    fn patch_group(&self, id: &str, body: &str) -> Reply {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct B {
+            name: Option<String>,
+            /// Empty string clears it.
+            root: Option<String>,
+            context_files: Option<Vec<String>>,
+        }
+        let b: B = parse(body)?;
+        let root = b.root.map(|r| {
+            let r = r.trim();
+            if r.is_empty() {
+                None
+            } else {
+                Some(expand_home(r))
+            }
+        });
+        let g = self
+            .reg
+            .update_group(
+                id,
+                b.name.as_deref(),
+                root.as_ref().map(|o| o.as_deref()),
+                b.context_files,
+            )
+            .map_err(|e| bad(format!("{e:#}")))?;
+        Ok(json!(g))
+    }
+
+    fn patch_project(&self, id: &str, body: &str) -> Reply {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct B {
+            /// Empty string clears it.
+            group_id: Option<String>,
+        }
+        let b: B = parse(body)?;
+        let p = self.project(id)?;
+        let Some(gid) = b.group_id else {
+            return Ok(json!(p));
+        };
+        let gid = Some(gid).filter(|g| !g.is_empty());
+        let updated = self
+            .reg
+            .set_project_group(&p.id, gid.as_deref())
+            .map_err(|e| bad(format!("{e:#}")))?;
+        Ok(json!(updated))
     }
 
     fn add_project(&self, body: &str) -> Reply {
@@ -1405,6 +2166,44 @@ impl App {
         Ok(json!(out.into_iter().map(|(_, v)| v).collect::<Vec<_>>()))
     }
 
+    /// Every card across every project with an open PR of harn's, waiting on
+    /// GitHub (checks, review, merge), newest-ordered-card first.
+    fn inbox(&self) -> Reply {
+        let mut out = Vec::new();
+        for p in self.reg.list()? {
+            let tasks = Board::open(&p.path).list()?;
+            for t in tasks {
+                let Some(url) = t.pr_url.clone() else {
+                    continue;
+                };
+                if t.column == Column::Done {
+                    continue;
+                }
+                let status = self.inbox.get(&url, || inbox::fetch(&url)).ok();
+                let mut v = json!(t);
+                // `project` already names the project id; add its name too.
+                v["projectName"] = json!(p.name);
+                v["pr"] = json!(status);
+                out.push((t.order, v));
+            }
+        }
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Ok(json!(out.into_iter().map(|(_, v)| v).collect::<Vec<_>>()))
+    }
+
+    /// Squash-merges a card's PR on GitHub, then marks the card done.
+    fn merge_pr(&self, id: &str) -> Reply {
+        let _g = self.lock.lock().unwrap();
+        let (_p, board, mut t) = self.task(id)?;
+        let url = t
+            .pr_url
+            .clone()
+            .ok_or_else(|| conflict("this card has no PR"))?;
+        inbox::merge(&url).map_err(|e| conflict(format!("{e:#}")))?;
+        inbox::mark_merged(&board, &mut t)?;
+        Ok(json!(t))
+    }
+
     fn create_task(&self, body: &str) -> Reply {
         #[derive(Deserialize)]
         struct B {
@@ -1418,6 +2217,8 @@ impl App {
             #[serde(default)]
             kind: Kind,
             parent: Option<String>,
+            #[serde(default)]
+            source: Source,
         }
         let b: B = parse(body)?;
         if b.title.trim().is_empty() {
@@ -1435,7 +2236,13 @@ impl App {
         let board = Board::open(&p.path);
         let mut t = Task::new(&p.id, &b.title, &b.body, column, board.next_order(column)?);
         t.agent = b.agent.filter(|a| !a.is_empty());
+        if t.agent.is_none() {
+            if let Ok(cfg) = Config::load(&p.path) {
+                t.agent = crate::router::pick(&cfg, &p.path, &t.prompt());
+            }
+        }
         t.kind = b.kind;
+        t.source = b.source;
         t.priority = check_priority(b.priority)?.unwrap_or(t.priority);
         if let Some(parent) = b.parent.filter(|x| !x.is_empty()) {
             check_parent(&board, &t.id, &parent)?;
@@ -1464,6 +2271,8 @@ impl App {
             depends_on: Option<Vec<String>>,
         }
         let b: B = parse(body)?;
+        let text_changed = b.title.is_some() || b.body.is_some();
+        let agent_given = b.agent.is_some();
         let _g = self.lock.lock().unwrap();
         let (p, board, mut t) = self.task(id)?;
         if let Some(pr) = check_priority(b.priority)? {
@@ -1517,6 +2326,11 @@ impl App {
         }
         if let Some(a) = b.agent {
             t.agent = Some(a).filter(|a| !a.is_empty());
+        }
+        if text_changed && !agent_given && t.agent.is_none() {
+            if let Ok(cfg) = Config::load(&p.path) {
+                t.agent = crate::router::pick(&cfg, &p.path, &t.prompt());
+            }
         }
         if let Some(col) = b.column.filter(|c| *c != t.column) {
             if !col.is_manual() {
@@ -1633,15 +2447,28 @@ impl App {
     }
 
     fn merge_task(&self, id: &str) -> Reply {
+        self.try_land(id).map_err(|e| {
+            if e.downcast_ref::<NotFoundErr>().is_some() {
+                not_found()
+            } else {
+                conflict(format!("{e:#}"))
+            }
+        })
+    }
+
+    /// The merge itself, as a plain `anyhow::Result` so a caller (autopilot)
+    /// can tell a [`land::LandError::Conflict`] apart from anything else and
+    /// react differently; [`merge_task`] just reports it as a 409.
+    fn try_land(&self, id: &str) -> Result<Value> {
         let _g = self.lock.lock().unwrap();
-        let (p, board, mut t) = self.task(id)?;
-        if t.column != Column::Review {
-            return Err(conflict("only tasks in review can be merged"));
-        }
-        let branch = t.branch.clone().ok_or_else(|| conflict("no branch"))?;
-        let cfg = Config::load(&p.path).map_err(|e| conflict(format!("{e:#}")))?;
-        let landed =
-            land::land(&p.path, &branch, &cfg.checks).map_err(|e| conflict(format!("{e:#}")))?;
+        let (p, board, mut t) = self.find(id)?.ok_or_else(not_found_err)?;
+        anyhow::ensure!(
+            t.column == Column::Review,
+            "only tasks in review can be merged"
+        );
+        let branch = t.branch.clone().ok_or_else(|| anyhow!("no branch"))?;
+        let cfg = Config::load(&p.path)?;
+        let landed = land::land(&p.path, &branch, &cfg.checks)?;
         let head = landed.head.clone();
         if let Some(wt) = t.worktree.take() {
             let _ = git::git(
@@ -1667,6 +2494,146 @@ impl App {
             let _ = self.start_push(&p);
         }
         Ok(json!({ "task": t, "head": head, "checkout": landed.checkout_note() }))
+    }
+
+    /// Autopilot's attempt to land an approved card: merges it, and on
+    /// failure classifies why. A real conflict is handed back to the agent
+    /// as feedback, rebase-and-requeue, same as a person's change request.
+    /// Anything else is treated as transient and retried with backoff, both
+    /// capped at [`MAX_LAND_ATTEMPTS`] before it is left for a person.
+    fn land_or_requeue(&self, p: &Project, id: &str) {
+        let board = Board::open(&p.path);
+        match self.try_land(id) {
+            Ok(_) => {
+                let _ = board.post(
+                    id,
+                    &ChatEntry::new(
+                        "harn",
+                        "status",
+                        "Autopilot merged it: checks passed and the reviewer approved.",
+                    ),
+                );
+            }
+            Err(e) => match e.downcast_ref::<land::LandError>() {
+                Some(land::LandError::Conflict { base, files }) => {
+                    self.requeue_conflict(&board, id, base, files)
+                }
+                None => self.retry_or_park(&board, id, &format!("{e:#}")),
+            },
+        }
+    }
+
+    fn requeue_conflict(&self, board: &Board, id: &str, base: &str, files: &[String]) {
+        let _g = self.lock.lock().unwrap();
+        let Ok(Some(mut t)) = board.get(id) else {
+            return;
+        };
+        t.land_attempts += 1;
+        if t.land_attempts > MAX_LAND_ATTEMPTS {
+            let attempts = t.land_attempts - 1;
+            let _ = board.save(&mut t);
+            let _ = board.post(
+                id,
+                &ChatEntry::new(
+                    "harn",
+                    "error",
+                    format!(
+                        "Still conflicts with {base} in {}; after {attempts} automatic \
+                         rebases, this needs a person.",
+                        files.join(", "),
+                    ),
+                ),
+            );
+            return;
+        }
+        t.feedback = Some(format!(
+            "Landing this on {base} conflicts in {}. Rebase onto {base}, resolve the \
+             conflicts, and make sure the checks still pass.",
+            files.join(", ")
+        ));
+        t.column = Column::Ready;
+        if let Ok(order) = board.front_order(t.priority, &t.id) {
+            t.order = order;
+        }
+        let attempts = t.land_attempts;
+        if board.save(&mut t).is_ok() {
+            let _ = board.post(
+                id,
+                &ChatEntry::new(
+                    "harn",
+                    "status",
+                    format!(
+                        "Conflicts with {base} in {}; sent back to rebase (attempt {attempts}/{MAX_LAND_ATTEMPTS}).",
+                        files.join(", ")
+                    ),
+                ),
+            );
+        }
+    }
+
+    fn retry_or_park(&self, board: &Board, id: &str, msg: &str) {
+        let _g = self.lock.lock().unwrap();
+        let Ok(Some(mut t)) = board.get(id) else {
+            return;
+        };
+        t.land_attempts += 1;
+        if t.land_attempts > MAX_LAND_ATTEMPTS {
+            t.land_retry_at = None;
+            let attempts = t.land_attempts - 1;
+            let _ = board.save(&mut t);
+            let _ = board.post(
+                id,
+                &ChatEntry::new(
+                    "harn",
+                    "error",
+                    format!(
+                        "Autopilot could not merge it after {attempts} attempt{}, so it \
+                         waits in Review: {msg}",
+                        if attempts == 1 { "" } else { "s" }
+                    ),
+                ),
+            );
+            return;
+        }
+        let until = crate::runlog::now_ms() as u64 + land_backoff_ms(t.land_attempts);
+        t.land_retry_at = Some(until);
+        let attempts = t.land_attempts;
+        if board.save(&mut t).is_ok() {
+            let _ = board.post(
+                id,
+                &ChatEntry::new(
+                    "harn",
+                    "error",
+                    format!(
+                        "Could not merge it ({msg}); autopilot retries \
+                         (attempt {attempts}/{MAX_LAND_ATTEMPTS})."
+                    ),
+                )
+                .with_meta(json!({ "resumeAt": until })),
+            );
+        }
+    }
+
+    /// Review cards whose backoff has elapsed: tries landing them again.
+    fn check_land_retries(self: &Arc<Self>) -> Result<()> {
+        let now = crate::runlog::now_ms() as u64;
+        for p in self.reg.list()? {
+            let Ok(cfg) = Config::load(&p.path) else {
+                continue;
+            };
+            if cfg.autopilot.land != config::Land::Merge {
+                continue;
+            }
+            for t in Board::open(&p.path).list()? {
+                if t.column == Column::Review && t.land_retry_at.is_some_and(|at| at <= now) {
+                    let _ = self.update(&p, &t.id, |t| t.land_retry_at = None);
+                    let app = Arc::clone(self);
+                    let (p2, id) = (p.clone(), t.id.clone());
+                    std::thread::spawn(move || app.land_or_requeue(&p2, &id));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn start_plan(&self, id: &str) -> Reply {
@@ -2083,15 +3050,15 @@ fn origin_allowed(origin: &str, bound: &SocketAddr) -> bool {
     host_allowed(host_port, bound)
 }
 
-/// Refuses a non-loopback bind unless `insecure_no_auth` opts out: harn has
-/// no authentication yet, so binding beyond loopback is remote code
-/// execution for anyone who can reach this host.
+/// Refuses a non-loopback bind unless `insecure_no_auth` opts out (the caller
+/// also passes true when a login is on): with no authentication, binding
+/// beyond loopback is remote code execution for anyone who can reach this host.
 fn check_bindable(addr: &SocketAddr, insecure_no_auth: bool) -> Result<()> {
     if addr.ip().is_loopback() || insecure_no_auth {
         return Ok(());
     }
     Err(anyhow!(
-        "refusing to bind {addr}: harn serve has no authentication yet, so a non-loopback \
+        "refusing to bind {addr}: harn serve has authentication off, so a non-loopback \
          bind exposes it (and the Claude login, git push keys and API keys it uses) to \
          anyone who can reach this host. Bind to 127.0.0.1 behind an authenticated proxy \
          (Tailscale, Cloudflare Access, or Caddy with auth), or pass --insecure-no-auth to \
@@ -2099,13 +3066,70 @@ fn check_bindable(addr: &SocketAddr, insecure_no_auth: bool) -> Result<()> {
     ))
 }
 
-fn respond(app: &App, bound: &SocketAddr, web: Option<&Path>, mut req: Request) {
-    let host = req
-        .headers()
+fn req_header<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
+    req.headers()
         .iter()
-        .find(|h| h.field.equiv("Host"))
-        .map(|h| h.value.as_str().to_string());
-    if !host.is_some_and(|h| host_allowed(&h, bound)) {
+        .find(|h| h.field.equiv(name))
+        .map(|h| h.value.as_str())
+}
+
+/// The value of one cookie (e.g. `name`) out of a `Cookie` header's
+/// `a=1; b=2` list.
+fn cookie_value(cookie_header: &str, name: &str) -> Option<String> {
+    cookie_header.split(';').find_map(|kv| {
+        let (k, v) = kv.trim().split_once('=')?;
+        (k == name).then(|| v.trim().to_string())
+    })
+}
+
+/// Whether `ip` is in any of `trusted`'s entries, each a single IP
+/// (`127.0.0.1`) or a CIDR (`100.64.0.0/10`); used by `AuthMode::Proxy` to
+/// decide whether to trust the identity header a request carries.
+fn trusted_proxy(ip: std::net::IpAddr, trusted: &[String]) -> bool {
+    trusted.iter().any(|entry| ip_in_cidr(ip, entry))
+}
+
+fn ip_in_cidr(ip: std::net::IpAddr, entry: &str) -> bool {
+    use std::net::IpAddr;
+    let (base, bits) = match entry.split_once('/') {
+        Some((b, p)) => (b, p.parse::<u32>().ok()),
+        None => (entry, None),
+    };
+    let Ok(base) = base.trim().parse::<IpAddr>() else {
+        return false;
+    };
+    match (ip, base) {
+        (IpAddr::V4(ip), IpAddr::V4(base)) => {
+            let bits = bits.unwrap_or(32).min(32);
+            let mask = if bits == 0 {
+                0
+            } else {
+                u32::MAX << (32 - bits)
+            };
+            (u32::from(ip) & mask) == (u32::from(base) & mask)
+        }
+        (IpAddr::V6(ip), IpAddr::V6(base)) => {
+            let bits = bits.unwrap_or(128).min(128);
+            let mask = if bits == 0 {
+                0u128
+            } else {
+                u128::MAX << (128 - bits)
+            };
+            (u128::from(ip) & mask) == (u128::from(base) & mask)
+        }
+        _ => false,
+    }
+}
+
+fn respond(app: &App, bound: &SocketAddr, web: Option<&Path>, mut req: Request) {
+    // With a login on, its session and CSRF token (or the trusted proxy) are
+    // the guard, and the Host may be a public name.
+    let guard = app
+        .reg
+        .settings()
+        .map(|s| s.auth.mode == AuthMode::Off)
+        .unwrap_or(true);
+    if guard && !req_header(&req, "Host").is_some_and(|h| host_allowed(h, bound)) {
         let _ =
             req.respond(Response::from_string("forbidden: bad Host header").with_status_code(403));
         return;
@@ -2113,30 +3137,41 @@ fn respond(app: &App, bound: &SocketAddr, web: Option<&Path>, mut req: Request) 
     if matches!(
         req.method(),
         Method::Post | Method::Put | Method::Patch | Method::Delete
-    ) {
-        if let Some(origin) = req
-            .headers()
-            .iter()
-            .find(|h| h.field.equiv("Origin"))
-            .map(|h| h.value.as_str().to_string())
-        {
-            if !origin_allowed(&origin, bound) {
-                let _ = req.respond(
-                    Response::from_string("forbidden: bad Origin header").with_status_code(403),
-                );
-                return;
-            }
-        }
+    ) && guard
+        && req_header(&req, "Origin").is_some_and(|o| !origin_allowed(o, bound))
+    {
+        let _ = req
+            .respond(Response::from_string("forbidden: bad Origin header").with_status_code(403));
+        return;
     }
     let url = req.url().to_string();
     if url.starts_with("/api/") {
         let mut body = String::new();
         let _ = req.as_reader().read_to_string(&mut body);
-        let (code, value) = app.handle(req.method(), &url, &body);
-        let res = Response::from_string(value.to_string())
+        let auth = Auth {
+            cookie: req_header(&req, "Cookie"),
+            csrf: req_header(&req, "X-CSRF-Token"),
+            bearer: req_header(&req, "Authorization").and_then(|h| h.strip_prefix("Bearer ")),
+            headers: req
+                .headers()
+                .iter()
+                .map(|h| {
+                    (
+                        h.field.as_str().as_str().to_lowercase(),
+                        h.value.as_str().to_string(),
+                    )
+                })
+                .collect(),
+            peer: req.remote_addr().map(|a| a.ip()),
+        };
+        let (code, value, extra) = app.handle_authed(req.method(), &url, &body, auth);
+        let mut res = Response::from_string(value.to_string())
             .with_status_code(code)
             .with_header(header("Content-Type", "application/json"))
             .with_header(header("Cache-Control", "no-store"));
+        for (k, v) in &extra {
+            res = res.with_header(header(k, v));
+        }
         let _ = req.respond(res);
         return;
     }
@@ -2309,10 +3344,18 @@ fn resend(board: &Board, t: &mut Task, notes: String) {
 /// across projects: one card per project per round, in each project's queue
 /// order, so a project with many Ready cards does not fill every free slot
 /// before another project's card gets a turn.
+///
+/// A card whose `touches` overlaps (see [`board::touches_overlap`]) any
+/// currently Running task's, or any card already picked earlier in this same
+/// call, is skipped and stays at the front of its queue position for the
+/// next call; it does not consume a free slot, and later non-overlapping
+/// Ready cards still get picked. `running_touches` accumulates every picked
+/// card's `touches` as it goes, so a second overlapping card is held too.
 fn pick_ready<P: PartialEq>(
     ready: Vec<(P, Task)>,
     done: &HashSet<String>,
     free: usize,
+    running_touches: &mut Vec<Vec<String>>,
 ) -> Vec<(P, Task)> {
     let eligible: Vec<(P, Task)> = ready
         .into_iter()
@@ -2336,15 +3379,29 @@ fn pick_ready<P: PartialEq>(
             if picked.len() == free {
                 return picked;
             }
-            if let Some(item) = it.next() {
+            for item in it.by_ref() {
+                let held = running_touches
+                    .iter()
+                    .any(|busy| board::touches_overlap(&item.1.touches, busy));
+                if held {
+                    continue;
+                }
+                running_touches.push(item.1.touches.clone());
                 picked.push(item);
                 any = true;
+                break;
             }
         }
         if !any {
             return picked;
         }
     }
+}
+
+/// Work on a card that already ran: sent back from Review with changes, or
+/// retried after a failure. Review-only mode runs only these.
+fn is_rework(t: &Task) -> bool {
+    t.branch.is_some()
 }
 
 fn unplanned(t: &Task, epics: &HashSet<&str>) -> bool {
@@ -2357,16 +3414,17 @@ fn unplanned(t: &Task, epics: &HashSet<&str>) -> bool {
 }
 
 /// Runs the server until the process is stopped. Refuses to bind beyond
-/// loopback unless `insecure_no_auth` is set, since there is no
-/// authentication yet (see `check_bindable`).
+/// loopback while authentication is off, unless `insecure_no_auth` is set
+/// (see `check_bindable`).
 pub fn serve(
     addr: &str,
     home: PathBuf,
     web: Option<PathBuf>,
     insecure_no_auth: bool,
 ) -> Result<()> {
+    let auth_off = Registry::new(home.clone()).settings()?.auth.mode == AuthMode::Off;
     if let Ok(parsed) = addr.parse::<SocketAddr>() {
-        check_bindable(&parsed, insecure_no_auth)?;
+        check_bindable(&parsed, insecure_no_auth || !auth_off)?;
     }
     // Listen first: a second server on a taken port must not "recover" the
     // work the first one is doing.
@@ -2375,16 +3433,27 @@ pub fn serve(
         .server_addr()
         .to_ip()
         .ok_or_else(|| anyhow!("{addr} is not a TCP address"))?;
+    errlog::init(&home);
+    errlog::hook_panics();
     let app = App::new(home);
+    let exposed = insecure_no_auth && auth_off && !bound.ip().is_loopback();
     let _ = app.insecure.set(insecure_no_auth);
     if let Some(w) = &web {
         let _ = app.web.set(w.clone());
     }
     app.recover()?;
-    eprintln!("harn serve: http://{addr}");
-    if insecure_no_auth && !bound.ip().is_loopback() {
+    errlog::info(format!("http://{addr}"));
+    if exposed {
         eprintln!(
             "harn serve: ** INSECURE: no authentication, listening on {bound} (not loopback) **"
+        );
+    }
+    if app.reg.settings()?.auth.mode == AuthMode::Password
+        && crate::auth::load_admin(app.reg.home())?.is_none()
+    {
+        let token = crate::auth::create_setup_token(app.reg.home())?;
+        eprintln!(
+            "harn serve: no admin account yet; POST /api/auth/setup with this one-time token: {token}"
         );
     }
     {
@@ -2393,13 +3462,13 @@ pub fn serve(
             let mut tick = 0u64;
             loop {
                 // Every minute, not just once at startup: output scrolls.
-                if insecure_no_auth && !bound.ip().is_loopback() && tick.is_multiple_of(60) {
+                if exposed && tick.is_multiple_of(60) {
                     eprintln!(
                         "harn serve: ** INSECURE: no authentication, reachable at {bound} **"
                     );
                 }
                 if let Err(e) = app.tick() {
-                    eprintln!("harn serve: worker: {e:#}");
+                    errlog::error_of("worker", &e);
                 }
                 app.power_tick();
                 tick += 1;
@@ -2475,6 +3544,22 @@ mod tests {
     }
 
     #[test]
+    fn trusted_proxy_matches_single_ips_and_cidrs() {
+        let ip = |s: &str| s.parse().unwrap();
+        assert!(trusted_proxy(ip("127.0.0.1"), &["127.0.0.1".into()]));
+        assert!(!trusted_proxy(ip("127.0.0.2"), &["127.0.0.1".into()]));
+        assert!(trusted_proxy(ip("100.64.1.2"), &["100.64.0.0/10".into()]));
+        assert!(!trusted_proxy(ip("100.128.0.1"), &["100.64.0.0/10".into()]));
+        assert!(trusted_proxy(ip("::1"), &["::1/128".into()]));
+        assert!(trusted_proxy(
+            ip("10.0.0.5"),
+            &["192.168.0.0/16".into(), "10.0.0.0/8".into()]
+        ));
+        assert!(!trusted_proxy(ip("10.0.0.5"), &[]));
+        assert!(!trusted_proxy(ip("10.0.0.5"), &["not-an-ip".into()]));
+    }
+
+    #[test]
     fn decodes_percent_escapes_and_query() {
         assert_eq!(percent_decode("a%20b"), "a b");
         assert_eq!(percent_decode("100%"), "100%");
@@ -2493,7 +3578,7 @@ mod tests {
         let free_task = Task::new("p", "free", "", Column::Ready, 3.0);
         let ready = vec![((), blocked.clone()), ((), free_task.clone())];
         let done = HashSet::new();
-        let picked = pick_ready(ready, &done, 2);
+        let picked = pick_ready(ready, &done, 2, &mut Vec::new());
         assert_eq!(picked.len(), 1);
         assert_eq!(picked[0].1.id, free_task.id);
     }
@@ -2504,7 +3589,7 @@ mod tests {
         let b = Task::new("p", "b", "", Column::Ready, 2.0);
         let ready = vec![((), a.clone()), ((), b.clone())];
         let done = HashSet::new();
-        let picked = pick_ready(ready, &done, 2);
+        let picked = pick_ready(ready, &done, 2, &mut Vec::new());
         assert_eq!(picked.len(), 2);
     }
 
@@ -2515,7 +3600,7 @@ mod tests {
         t.depends_on = vec![dep.id.clone()];
         let mut done = HashSet::new();
         done.insert(dep.id.clone());
-        let picked = pick_ready(vec![((), t.clone())], &done, 1);
+        let picked = pick_ready(vec![((), t.clone())], &done, 1, &mut Vec::new());
         assert_eq!(picked.len(), 1);
     }
 
@@ -2528,9 +3613,67 @@ mod tests {
                 ready.push((proj, Task::new("p", proj, "", Column::Ready, i as f64)));
             }
         }
-        let picked = pick_ready(ready, &done, 2);
+        let picked = pick_ready(ready, &done, 2, &mut Vec::new());
         assert_eq!(picked.len(), 2);
         assert_ne!(picked[0].0, picked[1].0);
+    }
+
+    #[test]
+    fn pick_ready_holds_a_card_whose_touches_overlap_a_running_task_by_file() {
+        let mut t = Task::new("p", "t", "", Column::Ready, 1.0);
+        t.touches = vec!["src/x.rs".into()];
+        let mut running = vec![vec!["src/x.rs".to_string()]];
+        let picked = pick_ready(vec![((), t.clone())], &HashSet::new(), 1, &mut running);
+        assert!(picked.is_empty(), "the running task touches the same file");
+    }
+
+    #[test]
+    fn pick_ready_holds_a_card_whose_touches_overlap_a_running_task_by_folder() {
+        let mut t = Task::new("p", "t", "", Column::Ready, 1.0);
+        t.touches = vec!["web/src/Board.tsx".into()];
+        let mut running = vec![vec!["web/src".to_string()]];
+        let picked = pick_ready(vec![((), t.clone())], &HashSet::new(), 1, &mut running);
+        assert!(picked.is_empty(), "web/src contains web/src/Board.tsx");
+    }
+
+    #[test]
+    fn pick_ready_runs_a_non_overlapping_card_in_the_same_tick() {
+        let mut blocked = Task::new("p", "blocked", "", Column::Ready, 1.0);
+        blocked.touches = vec!["src/x.rs".into()];
+        let mut free_task = Task::new("p", "free", "", Column::Ready, 2.0);
+        free_task.touches = vec!["src/y.rs".into()];
+        let mut running = vec![vec!["src/x.rs".to_string()]];
+        let picked = pick_ready(
+            vec![((), blocked.clone()), ((), free_task.clone())],
+            &HashSet::new(),
+            2,
+            &mut running,
+        );
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].1.id, free_task.id);
+    }
+
+    #[test]
+    fn pick_ready_runs_an_empty_touches_card_even_while_others_run() {
+        let t = Task::new("p", "t", "", Column::Ready, 1.0);
+        let mut running = vec![vec!["src/x.rs".to_string()]];
+        let picked = pick_ready(vec![((), t.clone())], &HashSet::new(), 1, &mut running);
+        assert_eq!(picked.len(), 1);
+    }
+
+    #[test]
+    fn pick_ready_holds_a_card_once_then_runs_it_the_next_tick_once_freed() {
+        let mut t = Task::new("p", "t", "", Column::Ready, 1.0);
+        t.touches = vec!["src/x.rs".into()];
+        let mut running = vec![vec!["src/x.rs".to_string()]];
+        let picked = pick_ready(vec![((), t.clone())], &HashSet::new(), 1, &mut running);
+        assert!(picked.is_empty(), "held while src/x.rs is running");
+
+        // The blocking task's column changed away from Running: the next
+        // tick's running_touches no longer includes it.
+        let mut running = Vec::new();
+        let picked = pick_ready(vec![((), t.clone())], &HashSet::new(), 1, &mut running);
+        assert_eq!(picked.len(), 1);
     }
 
     /// A server with one project (`p`) backed by a fresh board, under a
@@ -2543,6 +3686,7 @@ mod tests {
             id: "p".into(),
             name: "p".into(),
             path,
+            group_id: None,
         };
         std::fs::write(
             home.path().join("projects.json"),
@@ -2555,6 +3699,240 @@ mod tests {
 
     fn fail(reply: Reply) -> Fail {
         reply.expect_err("expected an error reply")
+    }
+
+    fn proxy_settings(cfg: crate::projects::ProxySettings) -> crate::projects::Settings {
+        crate::projects::Settings {
+            auth: crate::projects::AuthSettings {
+                mode: AuthMode::Proxy,
+                proxy: cfg,
+                ..crate::projects::AuthSettings::default()
+            },
+            ..crate::projects::Settings::default()
+        }
+    }
+
+    #[test]
+    fn a_header_from_an_untrusted_ip_is_unauthenticated() {
+        let (_home, app) = test_app();
+        app.reg
+            .save_settings(&proxy_settings(crate::projects::ProxySettings {
+                header: "X-Forwarded-User".into(),
+                trusted_proxies: vec!["127.0.0.1".into()],
+                ..Default::default()
+            }))
+            .unwrap();
+        let (code, _, _) = app.handle_authed(
+            &Method::Get,
+            "/api/projects",
+            "",
+            Auth {
+                headers: [("x-forwarded-user".to_string(), "alice".to_string())].into(),
+                peer: Some("10.0.0.9".parse().unwrap()),
+                ..Auth::default()
+            },
+        );
+        assert_eq!(code, 401, "10.0.0.9 is not a trusted proxy");
+    }
+
+    #[test]
+    fn a_header_from_a_trusted_ip_logs_the_user_in() {
+        let (_home, app) = test_app();
+        app.reg
+            .save_settings(&proxy_settings(crate::projects::ProxySettings {
+                header: "X-Forwarded-User".into(),
+                trusted_proxies: vec!["127.0.0.1".into()],
+                ..Default::default()
+            }))
+            .unwrap();
+        let (code, _, _) = app.handle_authed(
+            &Method::Get,
+            "/api/projects",
+            "",
+            Auth {
+                headers: [("x-forwarded-user".to_string(), "alice".to_string())].into(),
+                peer: Some("127.0.0.1".parse().unwrap()),
+                ..Auth::default()
+            },
+        );
+        assert_eq!(code, 200);
+    }
+
+    #[test]
+    fn a_missing_header_from_a_trusted_ip_is_still_unauthenticated() {
+        let (_home, app) = test_app();
+        app.reg
+            .save_settings(&proxy_settings(crate::projects::ProxySettings {
+                header: "X-Forwarded-User".into(),
+                trusted_proxies: vec!["127.0.0.1".into()],
+                ..Default::default()
+            }))
+            .unwrap();
+        let (code, _, _) = app.handle_authed(
+            &Method::Get,
+            "/api/projects",
+            "",
+            Auth {
+                peer: Some("127.0.0.1".parse().unwrap()),
+                ..Auth::default()
+            },
+        );
+        assert_eq!(code, 401, "no identity header at all");
+    }
+
+    #[test]
+    fn a_forged_cloudflare_jwt_is_rejected_even_from_a_trusted_ip() {
+        use crate::cfaccess::support::{keypair, sign};
+        let (_home, app) = test_app();
+        // The team's real JWKS, as if already fetched and cached.
+        let (_real_pem, real_jwks, real_kid) = keypair();
+        *app.cf_jwks.lock().unwrap() = Some(CfJwks {
+            team_domain: "myteam.cloudflareaccess.com".into(),
+            json: real_jwks,
+            fetched_at: std::time::Instant::now(),
+        });
+        app.reg
+            .save_settings(&proxy_settings(crate::projects::ProxySettings {
+                header: "Cf-Access-Authenticated-User-Email".into(),
+                trusted_proxies: vec!["127.0.0.1".into()],
+                cloudflare_team_domain: Some("myteam.cloudflareaccess.com".into()),
+                cloudflare_audience: Some("my-aud".into()),
+            }))
+            .unwrap();
+        // Forged: signed with a different key, reusing the real `kid`, with
+        // a plausible-looking identity header alongside it.
+        let (forged_pem, _unused_jwks, _) = keypair();
+        let forged = sign(
+            &forged_pem,
+            &real_kid,
+            &serde_json::json!({
+                "email": "mallory@example.com",
+                "aud": "my-aud",
+                "exp": 9_999_999_999u64,
+            }),
+        );
+        let (code, _, _) = app.handle_authed(
+            &Method::Get,
+            "/api/projects",
+            "",
+            Auth {
+                headers: [
+                    (
+                        "cf-access-authenticated-user-email".to_string(),
+                        "mallory@example.com".to_string(),
+                    ),
+                    ("cf-access-jwt-assertion".to_string(), forged),
+                ]
+                .into(),
+                peer: Some("127.0.0.1".parse().unwrap()),
+                ..Auth::default()
+            },
+        );
+        assert_eq!(code, 401, "the JWT was not signed by the team's real key");
+    }
+
+    #[test]
+    fn a_genuine_cloudflare_jwt_from_a_trusted_ip_logs_the_user_in() {
+        use crate::cfaccess::support::{keypair, sign};
+        let (_home, app) = test_app();
+        let (private_pem, jwks, kid) = keypair();
+        *app.cf_jwks.lock().unwrap() = Some(CfJwks {
+            team_domain: "myteam.cloudflareaccess.com".into(),
+            json: jwks,
+            fetched_at: std::time::Instant::now(),
+        });
+        app.reg
+            .save_settings(&proxy_settings(crate::projects::ProxySettings {
+                header: "Cf-Access-Authenticated-User-Email".into(),
+                trusted_proxies: vec!["127.0.0.1".into()],
+                cloudflare_team_domain: Some("myteam.cloudflareaccess.com".into()),
+                cloudflare_audience: Some("my-aud".into()),
+            }))
+            .unwrap();
+        let jwt = sign(
+            &private_pem,
+            &kid,
+            &serde_json::json!({
+                "email": "alice@example.com",
+                "aud": "my-aud",
+                "exp": 9_999_999_999u64,
+            }),
+        );
+        let (code, _, _) = app.handle_authed(
+            &Method::Get,
+            "/api/projects",
+            "",
+            Auth {
+                headers: [("cf-access-jwt-assertion".to_string(), jwt)].into(),
+                peer: Some("127.0.0.1".parse().unwrap()),
+                ..Auth::default()
+            },
+        );
+        assert_eq!(code, 200);
+    }
+
+    #[test]
+    fn merging_a_missing_task_is_a_404_not_a_409() {
+        let (_home, app) = test_app();
+        let Fail(code, _) = fail(app.merge_task("nope"));
+        assert_eq!(code, 404);
+    }
+
+    #[test]
+    fn groups_round_trip_members_and_spend() {
+        let (_home, app) = test_app();
+        let repo = crate::git::tests::temp_repo();
+        let p2 = app.reg.add(repo.path(), Some("other")).unwrap();
+        app.reg.spend(&p2.id, "run", 1.5).unwrap();
+
+        let (code, v) = app.handle(
+            &Method::Post,
+            "/api/groups",
+            &json!({ "name": "My Product", "projectIds": [p2.id] }).to_string(),
+        );
+        assert_eq!(code, 200, "{v}");
+        let gid = v["id"].as_str().unwrap().to_string();
+        assert_eq!(v["name"], "My Product");
+
+        let (code, v) = app.handle(&Method::Get, "/api/groups", "");
+        assert_eq!(code, 200);
+        let groups = v.as_array().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["projects"].as_array().unwrap().len(), 1);
+        assert!((groups[0]["spend24h"].as_f64().unwrap() - 1.5).abs() < 1e-9);
+
+        let (code, v) = app.handle(
+            &Method::Patch,
+            &format!("/api/groups/{gid}"),
+            &json!({ "name": "Renamed" }).to_string(),
+        );
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["name"], "Renamed");
+
+        // "p" (from test_app) can join the renamed group through the
+        // project-patch route, and leave it the same way.
+        let (code, v) = app.handle(
+            &Method::Patch,
+            "/api/projects/p",
+            &json!({ "groupId": gid }).to_string(),
+        );
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["groupId"], gid);
+        let (code, v) = app.handle(
+            &Method::Patch,
+            "/api/projects/p",
+            &json!({ "groupId": "" }).to_string(),
+        );
+        assert_eq!(code, 200, "{v}");
+        assert!(v["groupId"].is_null());
+
+        let (code, _) = app.handle(&Method::Delete, &format!("/api/groups/{gid}"), "");
+        assert_eq!(code, 200);
+        let (_, v) = app.handle(&Method::Get, "/api/groups", "");
+        assert!(v.as_array().unwrap().is_empty());
+        // The project stays registered, just without a group.
+        let still = app.reg.get(&p2.id).unwrap().unwrap();
+        assert_eq!(still.group_id, None);
     }
 
     #[test]

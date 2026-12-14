@@ -5,7 +5,7 @@ import { go } from "./App";
 import { NewTask } from "./Dialogs";
 import { TaskPanel } from "./TaskPanel";
 import { Team } from "./Team";
-import { cardHref, cardRef, epicOf, findCard, matches, PRIORITIES, progress, QUEUED, queueCmp } from "./cards";
+import { cardHref, cardRef, epicOf, findCard, matches, PRIORITIES, progress, QUEUED, queueCmp, touchesOverlap } from "./cards";
 import { Button, ChoicePill, Dot, EmptyState, Hint, Input, Picker, Pill, Priority as PriorityTag, Progress, Pulse, Tabs, Tag, Toast } from "./ui";
 import "./Board.css";
 export const COLUMNS: { id: Column; label: string; hint: string }[] = [
@@ -81,7 +81,7 @@ export function Board({
   const all = project === "all";
   const names = Object.fromEntries(projects.map((p) => [p.id, p.name]));
   const prefixes: Record<string, string> = Object.fromEntries(projects.map((p) => [p.id, p.prefix ?? ""]));
-  const base = all ? "#/" : `#/p/${encodeURIComponent(project)}`;
+  const base = all ? "#/" : `#/p/${encodeURIComponent(project)}/board`;
 
   const refresh = () => {
     reload();
@@ -191,7 +191,17 @@ export function Board({
           waitingOn={t.dependsOn
             .map((id) => byId.get(id))
             .filter((d): d is Task => !!d && d.column !== "done")
-            .map((d) => d.title)}
+            .map((d) => ({ ref: cardRef(d, prefixes[d.project] ?? ""), title: d.title, failed: d.column === "failed" }))}
+          sameFilesRef={
+            t.column === "ready"
+              ? (() => {
+                  const blocker = data.find(
+                    (x) => x.project === t.project && x.column === "running" && touchesOverlap(x.touches, t.touches),
+                  );
+                  return blocker ? cardRef(blocker, prefixes[blocker.project] ?? "") : null;
+                })()
+              : null
+          }
           draggable={canReorder && DRAGGABLE.includes(t.column) && t.kind !== "epic"}
           dragging={dragging?.id === t.id}
           onDragStart={() => setDragging(t)}
@@ -427,6 +437,7 @@ function Card({
   epic,
   epicProgress,
   waitingOn,
+  sameFilesRef,
   draggable,
   dragging,
   onDragStart,
@@ -439,7 +450,8 @@ function Card({
   project: string | null;
   epic: Task | null;
   epicProgress: { done: number; total: number } | null;
-  waitingOn: string[];
+  waitingOn: { ref: string; title: string; failed: boolean }[];
+  sameFilesRef: string | null;
   draggable: boolean;
   dragging: boolean;
   onDragStart: () => void;
@@ -483,6 +495,18 @@ function Card({
             </Tag>
           </Hint>
         )}
+        {t.source.kind !== "local" &&
+          (t.source.url ? (
+            <a href={t.source.url} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>
+              <Tag tone="neutral" sans>
+                {t.source.kind}
+              </Tag>
+            </a>
+          ) : (
+            <Tag tone="neutral" sans>
+              {t.source.kind}
+            </Tag>
+          ))}
       </div>
       <h3>{t.title}</h3>
       {epic && <div className="epic-line ellip">{epic.title}</div>}
@@ -494,8 +518,12 @@ function Card({
         </div>
       )}
       {waitingOn.length > 0 && (
-        <div className="status-line waiting">waiting on {waitingOn.join(", ")}</div>
+        <div className={`status-line ${waitingOn[0].failed ? "changes" : "waiting"}`}>
+          Waiting on {waitingOn[0].ref} {waitingOn[0].failed ? "failed" : waitingOn[0].title}
+          {waitingOn.length > 1 ? ` +${waitingOn.length - 1}` : ""}
+        </div>
       )}
+      {sameFilesRef && <div className="status-line waiting">Waiting for {sameFilesRef} (same files)</div>}
       {t.column === "ready" && t.queuePosition !== null && t.queuePosition > 2 && (
         <div className="status-line">{ordinal(t.queuePosition)} in queue</div>
       )}

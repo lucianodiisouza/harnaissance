@@ -1,5 +1,6 @@
 //! The board end to end against a fake agent: a Ready task is picked by the
 //! worker, lands in Review, and merging it brings the change to main.
+#![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -28,6 +29,13 @@ fn sh(dir: &Path, cmd: &str) -> String {
 }
 
 const RESULT: &str = r#"{"type":"result","is_error":false,"result":"ok","session_id":"s1","num_turns":2,"total_cost_usd":0.01,"usage":{"input_tokens":100,"output_tokens":50,"cache_creation_input_tokens":0,"cache_read_input_tokens":1000}}"#;
+
+/// `main`'s commit in a bare remote. An explicit `--git-dir` is required:
+/// with `safe.bareRepository = explicit` (as set on some machines/CI), git
+/// refuses to run inside a bare repo found only by directory discovery.
+fn bare_head(bare: &Path) -> String {
+    sh(bare, "git --git-dir=. rev-parse main")
+}
 
 fn call(app: &App, method: Method, url: &str, body: Value) -> Value {
     let (code, v) = app.handle(&method, url, &body.to_string());
@@ -320,6 +328,103 @@ fn planner_implementer_reviewer_and_change_request() {
     assert_eq!(r["task"]["feedback"], "one more thing");
 }
 
+/// A planner that names other cards by number in `depends_on_cards`.
+const PLAN_DEPS_AGENT: &str = r#"#!/bin/sh
+emit() { printf '{"type":"result","is_error":false,"result":"%s","session_id":"s1","num_turns":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5}}\n' "$1"; }
+case "$*" in
+  *"Plan this request"*)
+    emit 'PLAN: {\"title\": \"Planned main\", \"body\": \"spec\", \"depends_on_cards\": [1, 3, 2, 4, 9999]}' ;;
+esac
+"#;
+
+/// A valid card number (1) ends up as the real id on `dependsOn`; a self
+/// reference (3, the card's own number), an epic (2), a number that would
+/// create a cycle (4, which already depends on the card being planned), and
+/// an unknown number (9999) are all silently dropped.
+#[test]
+fn planner_resolves_cross_card_dependencies_by_number_and_drops_the_rest() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let agent = d.path().join("fake-agent");
+    std::fs::write(&agent, PLAN_DEPS_AGENT).unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = []\nfixes = []\n[agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "demo" }),
+    );
+
+    // #1: a plain card the planned card may legally depend on.
+    let dep = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "demo", "title": "dep card" }),
+    );
+    assert_eq!(dep["number"], 1);
+    let dep_id = dep["id"].as_str().unwrap().to_string();
+
+    // #2: an epic, which cannot be a dependency.
+    let epic = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "demo", "title": "epic card", "kind": "epic" }),
+    );
+    assert_eq!(epic["number"], 2);
+
+    // #3: the card the planner is about to rewrite (its own number).
+    let main = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "demo", "title": "main card" }),
+    );
+    assert_eq!(main["number"], 3);
+    let main_id = main["id"].as_str().unwrap().to_string();
+
+    // #4: already depends on the main card, so the main card depending on
+    // it back would be a cycle.
+    let board = harn::board::Board::open(&repo);
+    let mut downstream = harn::board::Task::new(
+        "demo",
+        "downstream card",
+        "",
+        harn::board::Column::Backlog,
+        100.0,
+    );
+    downstream.depends_on = vec![main_id.clone()];
+    board.save(&mut downstream).unwrap();
+    assert_eq!(downstream.number, 4);
+
+    let url = format!("/api/tasks/{main_id}");
+    call(&app, Method::Post, &format!("{url}/plan"), json!(null));
+    let planned = wait_until(&app, &url, |t| t["planning"] == false);
+    assert_eq!(planned["title"], "Planned main", "{planned}");
+    assert_eq!(
+        planned["dependsOn"].as_array().unwrap(),
+        &vec![Value::String(dep_id)],
+        "{planned}"
+    );
+}
+
 #[test]
 fn a_missing_check_program_fails_the_card_and_is_named_before_denials() {
     let d = tempfile::tempdir().unwrap();
@@ -465,10 +570,7 @@ fn auto_push_sends_the_merge_to_the_remote() {
     assert_eq!(state["mode"], "auto");
     assert!(state["run"]["error"].is_null(), "{state}");
     assert_eq!(state["state"]["ahead"], 0);
-    assert_eq!(
-        sh(&bare, "git --git-dir=. rev-parse main"),
-        sh(&repo, "git rev-parse HEAD")
-    );
+    assert_eq!(bare_head(&bare), sh(&repo, "git rev-parse HEAD"));
     assert!(sh(&repo, "git log -1 --format=%s").starts_with("harn:"));
 }
 
@@ -538,23 +640,20 @@ fn merging_with_local_changes_in_a_file_the_card_touches() {
 #[test]
 fn manual_push_waits_for_the_button() {
     let (_d, repo, bare, app) = pushing_repo("manual");
-    let before = sh(&bare, "git --git-dir=. rev-parse main");
+    let before = bare_head(&bare);
     run_and_merge(&app);
     let state = call(&app, Method::Get, "/api/projects/demo/push", json!(null));
     assert_eq!(state["mode"], "manual");
     assert_eq!(state["state"]["ahead"], 1);
     assert!(state["run"]["at"].is_null());
-    assert_eq!(sh(&bare, "git --git-dir=. rev-parse main"), before);
+    assert_eq!(bare_head(&bare), before);
 
     call(&app, Method::Post, "/api/projects/demo/push", json!(null));
     let state = wait_until(&app, "/api/projects/demo/push", |s| {
         s["run"]["at"].is_number()
     });
     assert_eq!(state["state"]["ahead"], 0, "{state}");
-    assert_eq!(
-        sh(&bare, "git --git-dir=. rev-parse main"),
-        sh(&repo, "git rev-parse HEAD")
-    );
+    assert_eq!(bare_head(&bare), sh(&repo, "git rev-parse HEAD"));
 }
 
 #[test]
@@ -579,10 +678,7 @@ fn a_refused_push_keeps_the_commits_and_says_why() {
     assert!(error.contains("could not push main to origin"), "{error}");
     assert!(error.contains("main is protected"), "{error}");
     assert_eq!(state["state"]["ahead"], 1);
-    assert_ne!(
-        sh(&bare, "git --git-dir=. rev-parse main"),
-        sh(&repo, "git rev-parse HEAD")
-    );
+    assert_ne!(bare_head(&bare), sh(&repo, "git rev-parse HEAD"));
 }
 
 /// A repo whose fake agent waits for `<dir>/go` before writing `word` to
@@ -682,6 +778,33 @@ fn a_card_sent_back_goes_first_in_its_priority() {
         [col(&a), col(&b)].iter().filter(|c| **c == "ready").count(),
         1
     );
+}
+
+#[test]
+fn review_only_runs_only_cards_sent_back_from_review() {
+    let (d, app) = gated_repo("fixed");
+    std::fs::write(d.path().join("go"), "").unwrap();
+    let reviewed = new_card(&app, "reviewed", "ready");
+    app.tick().unwrap();
+    wait_until(&app, &reviewed, |t| t["column"] == "review");
+
+    let info = call(&app, Method::Post, "/api/worker/review-only", json!(null));
+    assert_eq!(info["reviewOnly"], true);
+    let fresh = new_card(&app, "fresh", "ready");
+    chat(&app, &reviewed, "rename the file");
+    app.tick().unwrap();
+    let col = |url: &str| call(&app, Method::Get, url, json!(null))["column"].clone();
+    assert_eq!(col(&reviewed), "running");
+    assert_eq!(col(&fresh), "ready", "a new card waits in review-only mode");
+    wait_until(&app, &reviewed, |t| t["column"] == "review");
+    app.tick().unwrap();
+    assert_eq!(col(&fresh), "ready");
+
+    let info = call(&app, Method::Post, "/api/worker/all", json!(null));
+    assert_eq!(info["reviewOnly"], false);
+    app.tick().unwrap();
+    assert_eq!(col(&fresh), "running");
+    wait_until(&app, &fresh, |t| t["column"] == "review");
 }
 
 #[test]
@@ -926,4 +1049,63 @@ fn a_resumed_run_continues_on_the_kept_branch_instead_of_a_fresh_one() {
     // The branch still carries the commit made before the restart.
     let log = sh(&wt.path, "git log --oneline");
     assert!(log.contains("partial"), "{log}");
+}
+
+/// A task created without a `source` defaults to local; one created with a
+/// `source` keeps it verbatim, and a later PATCH cannot change it.
+#[test]
+fn a_task_carries_its_source_set_only_at_creation() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init --allow-empty",
+    );
+
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+
+    let local = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "demo", "title": "a local card" }),
+    );
+    assert_eq!(local["source"], json!({ "kind": "local" }));
+
+    let imported = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({
+            "project": "demo",
+            "title": "an imported card",
+            "source": { "kind": "linear", "externalId": "LIN-42", "url": "https://linear.app/x/LIN-42" },
+        }),
+    );
+    assert_eq!(
+        imported["source"],
+        json!({ "kind": "linear", "externalId": "LIN-42", "url": "https://linear.app/x/LIN-42" })
+    );
+
+    let url = format!("/api/tasks/{}", imported["id"].as_str().unwrap());
+    let patched = call(
+        &app,
+        Method::Patch,
+        &url,
+        json!({ "title": "renamed", "source": { "kind": "jira" } }),
+    );
+    assert_eq!(patched["title"], "renamed");
+    assert_eq!(
+        patched["source"],
+        json!({ "kind": "linear", "externalId": "LIN-42", "url": "https://linear.app/x/LIN-42" }),
+        "a PATCH body's source is ignored"
+    );
 }

@@ -29,6 +29,7 @@ import {
   LinkRow,
   Message,
   MessageHead,
+  Picker,
   Pill,
   Priority,
   Progress,
@@ -700,6 +701,10 @@ function Details({
   );
   const children = t.kind === "epic" ? descendants(tasks, t.id) : tasks.filter((x) => x.parent === t.id);
   const isEpic = t.kind === "epic";
+  const canEditDeps = t.column !== "running" && t.column !== "done";
+  const depCandidates = tasks.filter(
+    (x) => x.project === t.project && x.id !== t.id && x.kind !== "epic" && !t.dependsOn.includes(x.id),
+  );
   const link = (x: Task) => (
     <LinkRow key={x.id} href={cardHref(x)}>
       <Dot col={x.column} /> <span className="ref">{cardRef(x, prefix)}</span> {x.title}
@@ -751,6 +756,45 @@ function Details({
         <section className="epic-cards">
           <h3>Split into</h3>
           <div className="link-list">{children.map(link)}</div>
+        </section>
+      )}
+      {!isEpic && t.column !== "done" && (
+        <section className="depends-on">
+          <h3>Depends on</h3>
+          {t.dependsOn.length > 0 ? (
+            <div className="link-list">
+              {t.dependsOn.map((id) => {
+                const d = byId.get(id);
+                if (!d) return null;
+                return (
+                  <div key={id} className="depend-row">
+                    <LinkRow href={cardHref(d)}>
+                      <Dot col={d.column} /> <span className="ref">{cardRef(d, prefix)}</span> {d.title}
+                    </LinkRow>
+                    {canEditDeps && (
+                      <CloseButton
+                        onClick={() => act("PATCH", "", { dependsOn: t.dependsOn.filter((x) => x !== id) })}
+                      />
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <p className="muted small">None.</p>
+          )}
+          {canEditDeps && depCandidates.length > 0 && (
+            <Picker
+              label="Add dependency"
+              bare
+              searchable
+              searchPlaceholder="Number or title…"
+              placeholder="+ Add dependency"
+              value=""
+              onChange={(id) => act("PATCH", "", { dependsOn: [...t.dependsOn, id] })}
+              options={depCandidates.map((c) => ({ value: c.id, label: `${cardRef(c, prefix)} ${c.title}` }))}
+            />
+          )}
         </section>
       )}
       {editable && !editing ? (
@@ -858,6 +902,18 @@ function Details({
         <p className="muted small">
           branch <code>{t.branch}</code>
         </p>
+      )}
+      {t.touches.length > 0 && (
+        <section>
+          <h3>Touches</h3>
+          <ul className="touches-list">
+            {t.touches.map((p) => (
+              <li key={p}>
+                <code>{p}</code>
+              </li>
+            ))}
+          </ul>
+        </section>
       )}
 
       {t.runs.length > 0 && (

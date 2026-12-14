@@ -84,6 +84,8 @@ pub struct CaseReport {
     pub cost_usd: f64,
     pub duration_ms: u128,
     pub log: PathBuf,
+    /// The reviewer's last round number, when `[review]` was enabled.
+    pub review_rounds: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -133,6 +135,7 @@ pub fn run_suite(cwd: &Path, cases: &[&Case], cfg: &Config, keep: bool) -> Resul
             cost_usd: summary.cost_usd,
             duration_ms,
             log: summary.log.clone(),
+            review_rounds: summary.review.as_ref().map(|r| r.round),
         };
         log.event("case", &report)?;
         reports.push(report);
@@ -154,8 +157,8 @@ fn status_str(s: Status) -> &'static str {
 /// A table with one row per case plus a total row, for `harn eval`'s stdout.
 pub fn render(summary: &EvalSummary) -> String {
     let mut out = format!(
-        "{:<24} {:<12} {:>8} {:>10} {:>10}\n",
-        "case", "status", "attempts", "tokens", "cost"
+        "{:<24} {:<12} {:>8} {:>6} {:>10} {:>10}\n",
+        "case", "status", "attempts", "review", "tokens", "cost"
     );
     let mut passed = 0usize;
     let mut total_tokens = 0u64;
@@ -167,18 +170,20 @@ pub fn render(summary: &EvalSummary) -> String {
         total_tokens += r.usage.total();
         total_cost += r.cost_usd;
         out.push_str(&format!(
-            "{:<24} {:<12} {:>8} {:>10} {:>10.4}\n",
+            "{:<24} {:<12} {:>8} {:>6} {:>10} {:>10.4}\n",
             r.name,
             status_str(r.status),
             r.attempts,
+            r.review_rounds.map(|n| n.to_string()).unwrap_or_default(),
             r.usage.total(),
             r.cost_usd,
         ));
     }
     out.push_str(&format!(
-        "{:<24} {:<12} {:>8} {:>10} {:>10.4}\n",
+        "{:<24} {:<12} {:>8} {:>6} {:>10} {:>10.4}\n",
         "total",
         format!("{passed}/{}", summary.reports.len()),
+        "",
         "",
         total_tokens,
         total_cost,
@@ -190,6 +195,42 @@ pub fn render(summary: &EvalSummary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn report(name: &str, review_rounds: Option<u32>) -> CaseReport {
+        CaseReport {
+            name: name.to_string(),
+            base: "abc123".to_string(),
+            status: Status::Passed,
+            attempts: 1,
+            usage: Usage::default(),
+            cost_usd: 0.1,
+            duration_ms: 1000,
+            log: PathBuf::from("log.jsonl"),
+            review_rounds,
+        }
+    }
+
+    #[test]
+    fn render_shows_review_rounds_when_present_and_blank_otherwise() {
+        let summary = EvalSummary {
+            reports: vec![
+                report("with-review", Some(2)),
+                report("without-review", None),
+            ],
+            results_log: PathBuf::from("results.jsonl"),
+        };
+        let out = render(&summary);
+        let with_review_line = out.lines().find(|l| l.starts_with("with-review")).unwrap();
+        assert!(with_review_line.split_whitespace().any(|f| f == "2"));
+        let without_review_line = out
+            .lines()
+            .find(|l| l.starts_with("without-review"))
+            .unwrap();
+        assert_eq!(
+            without_review_line.split_whitespace().count(),
+            with_review_line.split_whitespace().count() - 1
+        );
+    }
 
     const VALID: &str = r#"
 [[case]]

@@ -1,0 +1,46 @@
+# VPS mode: `harn serve` plus a Postgres-backed registry. See README.md
+# ("VPS mode: Docker Compose") for build/run instructions, the env vars
+# below, and how to bind-mount the repositories harn needs to reach.
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: harn
+      POSTGRES_PASSWORD: harn
+      POSTGRES_DB: harn
+    volumes:
+      - harn-postgres:/var/lib/postgresql/data
+      - ./packaging/postgres/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U harn -d harn"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  harn:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://harn:harn@postgres:5432/harn
+      HARN_HOME: /data
+    ports:
+      - "7778:7778"
+    volumes:
+      - harn-data:/data
+      # Claude Code's own login/config, so the `claude` CLI harn starts is
+      # already authenticated. Log in once (see README.md) before starting
+      # this service, or `docker compose run --rm harn claude auth login`.
+      - ~/.claude:/root/.claude
+      # The git repositories harn serve manages: bind-mount the folder that
+      # holds them (or one mount per repository) so their path inside the
+      # container is stable, then add each one from the board's "Add
+      # project" dialog using that in-container path.
+      - ${HARN_PROJECTS_DIR:-./projects}:/projects
+
+volumes:
+  harn-postgres:
+  harn-data:

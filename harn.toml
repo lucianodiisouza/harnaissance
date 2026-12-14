@@ -29,7 +29,7 @@ allowed_tools = ["Bash(cargo *)", "Bash(git status *)", "Bash(git diff *)", "Bas
 # sends comments back to the implementer (one round).
 [review]
 enabled = true
-max_rounds = 1
+max_rounds = 2
 
 # Cards the planner wrote go straight to Ready; merging stays with a person.
 [autopilot]

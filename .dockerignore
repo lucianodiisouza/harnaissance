@@ -1,0 +1,5 @@
+target
+.harn
+.git
+web/node_modules
+web/dist

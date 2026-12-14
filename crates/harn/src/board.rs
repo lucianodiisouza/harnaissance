@@ -136,6 +136,21 @@ pub struct Task {
     /// Other cards on this board that must be Done before this one runs.
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// The GitHub PR harn opened for this card, once it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    /// Automatic land attempts (rebase requeues and retries) since this
+    /// card's last passing run; reset when a fresh run reaches Review.
+    #[serde(default)]
+    pub land_attempts: u32,
+    /// Epoch ms when autopilot may retry landing this card again, for a
+    /// transient failure waiting out a backoff. `None` when not waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub land_retry_at: Option<u64>,
+    /// Repo-relative file or folder paths this card is expected to change.
+    /// Two cards whose `touches` overlap never run at the same time.
+    #[serde(default)]
+    pub touches: Vec<String>,
 }
 
 impl Task {
@@ -169,6 +184,10 @@ impl Task {
             priority: DEFAULT_PRIORITY,
             kind: Kind::Task,
             depends_on: Vec::new(),
+            pr_url: None,
+            land_attempts: 0,
+            land_retry_at: None,
+            touches: Vec::new(),
         }
     }
 
@@ -259,6 +278,34 @@ pub fn depends_on_cycle<'a>(
             .filter_map(|cid| all.iter().find(|t| t.id == cid))
             .collect(),
     )
+}
+
+/// Whether any path in `a` equals, contains (as a parent directory), or is
+/// contained by any path in `b`. Separators are normalized to `/` first; a
+/// trailing slash makes no difference.
+pub fn touches_overlap(a: &[String], b: &[String]) -> bool {
+    fn norm(p: &str) -> String {
+        p.replace('\\', "/").trim_end_matches('/').to_string()
+    }
+    a.iter().any(|x| {
+        let x = norm(x);
+        b.iter().any(|y| {
+            let y = norm(y);
+            x == y
+                || y.strip_prefix(&x).is_some_and(|rest| rest.starts_with('/'))
+                || x.strip_prefix(&y).is_some_and(|rest| rest.starts_with('/'))
+        })
+    })
+}
+
+/// The first non-empty line of a spec body's `## Goal` section, if any.
+pub fn goal_line(body: &str) -> Option<String> {
+    let mut lines = body.lines();
+    lines.find(|l| l.trim() == "## Goal")?;
+    lines
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_string)
 }
 
 /// An epic's work: (done, total) over the cards below it that are not epics.
@@ -694,6 +741,13 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_first_goal_line() {
+        let body = "## Goal\nDo the thing.\n\n## Context\nSome context.";
+        assert_eq!(goal_line(body), Some("Do the thing.".to_string()));
+        assert_eq!(goal_line("## Context\nno goal section"), None);
+    }
+
+    #[test]
     fn only_backlog_and_ready_are_manual() {
         assert!(Column::Backlog.is_manual());
         assert!(Column::Ready.is_manual());
@@ -727,5 +781,26 @@ mod tests {
         let all3 = [a3.clone(), b3.clone(), c3.clone()];
         // A -> B, A -> C: a DAG, no cycle.
         assert!(depends_on_cycle(&all3, &a3.id, &[b3.id.clone(), c3.id.clone()]).is_none());
+    }
+
+    #[test]
+    fn touches_overlap_catches_file_and_folder_containment_but_not_unrelated_paths() {
+        assert!(touches_overlap(
+            &["web/src/Board.tsx".into()],
+            &["web/src/Board.tsx".into()]
+        ));
+        assert!(touches_overlap(
+            &["web/src".into()],
+            &["web/src/Board.tsx".into()]
+        ));
+        assert!(touches_overlap(
+            &["web/src/Board.tsx".into()],
+            &["web/src".into()]
+        ));
+        assert!(!touches_overlap(
+            &["web/src/Board.tsx".into()],
+            &["web/src/Chat.tsx".into()]
+        ));
+        assert!(!touches_overlap(&[], &["web/src".into()]));
     }
 }
