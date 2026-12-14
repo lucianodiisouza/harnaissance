@@ -104,6 +104,9 @@ struct PendingLogin {
     username: String,
     /// Epoch ms it was created, for `PENDING_LOGIN_TTL_MS`.
     at: u64,
+    /// Set when `require_totp` is on and no factor is active: the id is
+    /// only good for the TOTP enroll and confirm routes, not a code step.
+    enroll: bool,
 }
 
 const PENDING_LOGIN_TTL_MS: u64 = 5 * 60 * 1000;
@@ -221,6 +224,16 @@ fn not_found_err() -> anyhow::Error {
 }
 
 type Reply = std::result::Result<Value, Fail>;
+
+/// The `pending` login id in a JSON request body, if it carries one.
+fn pending_id_in(body: &str) -> Option<String> {
+    serde_json::from_str::<Value>(body)
+        .ok()?
+        .get("pending")?
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
 
 /// Automatic land attempts (rebase requeues and backoff retries) before
 /// autopilot leaves an approved card in Review for a person.
@@ -1439,7 +1452,10 @@ impl App {
         let open_route = matches!(
             seg.as_slice(),
             ["api", "auth", "setup"] | ["api", "auth", "login"] | ["api", "auth", "login", "totp"]
-        );
+        ) || (matches!(
+            seg.as_slice(),
+            ["api", "auth", "totp", "enroll"] | ["api", "auth", "totp", "confirm"]
+        ) && pending_id_in(body).is_some());
         if settings.auth.mode == AuthMode::Password && !open_route {
             // A valid bearer token is a full stand-in for a session: no
             // cookie, and (being non-cookie auth) no CSRF check either.
@@ -1474,8 +1490,8 @@ impl App {
                 self.auth_login_totp(body, &settings, extra)
             }
             (Post, ["api", "auth", "logout"]) => self.auth_logout(auth, extra),
-            (Post, ["api", "auth", "totp", "enroll"]) => self.totp_enroll(),
-            (Post, ["api", "auth", "totp", "confirm"]) => self.totp_confirm(body),
+            (Post, ["api", "auth", "totp", "enroll"]) => self.totp_enroll(body),
+            (Post, ["api", "auth", "totp", "confirm"]) => self.totp_confirm(body, &settings, extra),
             (Get, ["api", "auth", "tokens"]) => self.list_tokens(),
             (Post, ["api", "auth", "tokens"]) => self.create_token(body),
             (Delete, ["api", "auth", "tokens", id]) => self.revoke_token(id),
@@ -1933,24 +1949,25 @@ impl App {
         }
         let admin = admin.unwrap();
         let totp_active = admin.totp.as_ref().is_some_and(|t| t.confirmed);
-        if settings.auth.require_totp && !totp_active {
-            return Err(Fail(
-                403,
-                "TOTP is required on this account but not yet enrolled".into(),
-            ));
-        }
-        self.login_attempts.lock().unwrap().remove(&key);
-        if totp_active {
+        if totp_active || settings.auth.require_totp {
+            // No session yet. The failure count stays until the second
+            // factor succeeds, so wrong codes keep building the backoff.
             let pending_id = crate::auth::random_token();
             self.pending_logins.lock().unwrap().insert(
                 pending_id.clone(),
                 PendingLogin {
                     username: admin.username,
                     at: now,
+                    enroll: !totp_active,
                 },
             );
-            return Ok(json!({ "totpRequired": true, "pending": pending_id }));
+            return Ok(if totp_active {
+                json!({ "totpRequired": true, "pending": pending_id })
+            } else {
+                json!({ "totpEnrollRequired": true, "pending": pending_id })
+            });
         }
+        self.login_attempts.lock().unwrap().remove(&key);
         Ok(self.issue_session(admin.username, settings, now, extra))
     }
 
@@ -1976,7 +1993,7 @@ impl App {
             let mut pendings = self.pending_logins.lock().unwrap();
             pendings
                 .remove(&b.pending)
-                .filter(|p| now.saturating_sub(p.at) < PENDING_LOGIN_TTL_MS)
+                .filter(|p| now.saturating_sub(p.at) < PENDING_LOGIN_TTL_MS && !p.enroll)
         };
         let Some(pending) = pending else {
             return Err(Fail(401, "expired or unknown pending login".into()));
@@ -2005,10 +2022,32 @@ impl App {
         Ok(self.issue_session(admin.username, settings, now, extra))
     }
 
-    /// Issues a fresh, unconfirmed TOTP secret for the (one) admin account,
-    /// replacing any earlier unconfirmed or active enrollment.
-    fn totp_enroll(&self) -> Reply {
+    /// The username behind an enroll-only pending id in `body`, if there is
+    /// one and it is live. The id stays valid: it is spent by a successful
+    /// confirm.
+    fn enroll_pending(&self, body: &str) -> std::result::Result<Option<String>, Fail> {
+        let Some(id) = pending_id_in(body) else {
+            return Ok(None);
+        };
+        let now = crate::runlog::now_ms() as u64;
+        let pendings = self.pending_logins.lock().unwrap();
+        match pendings.get(&id) {
+            Some(p) if p.enroll && now.saturating_sub(p.at) < PENDING_LOGIN_TTL_MS => {
+                Ok(Some(p.username.clone()))
+            }
+            _ => Err(Fail(401, "expired or unknown pending login".into())),
+        }
+    }
+
+    /// Issues a fresh, unconfirmed TOTP secret for the (one) admin account.
+    /// It refuses while a confirmed factor exists, so a hijacked session or
+    /// API token cannot silently switch 2FA off.
+    fn totp_enroll(&self, body: &str) -> Reply {
+        self.enroll_pending(body)?;
         let admin = crate::auth::load_admin(self.reg.home())?.ok_or_else(not_found)?;
+        if admin.totp.as_ref().is_some_and(|t| t.confirmed) {
+            return Err(conflict("TOTP is already active"));
+        }
         let secret = crate::auth::generate_totp_secret();
         let uri = crate::auth::totp_uri(&admin.username, &secret);
         crate::auth::save_admin(
@@ -2026,19 +2065,38 @@ impl App {
     }
 
     /// Activates the pending TOTP enrollment once its secret and `code`
-    /// agree, returning the recovery codes exactly once.
-    fn totp_confirm(&self, body: &str) -> Reply {
+    /// agree, returning the recovery codes exactly once. With an enroll
+    /// pending id it also issues the session, ending the forced-enrollment
+    /// login.
+    fn totp_confirm(
+        &self,
+        body: &str,
+        settings: &Settings,
+        extra: &mut Vec<(String, String)>,
+    ) -> Reply {
         #[derive(Deserialize)]
         struct B {
             code: String,
         }
         let b: B = parse(body)?;
+        let pending_user = self.enroll_pending(body)?;
+        let now = crate::runlog::now_ms() as u64;
+        let key = pending_user.as_ref().map(|u| u.to_lowercase());
+        if let Some(key) = &key {
+            self.check_login_backoff(key, now)?;
+        }
         let mut admin = crate::auth::load_admin(self.reg.home())?.ok_or_else(not_found)?;
+        if admin.totp.as_ref().is_some_and(|f| f.confirmed) {
+            return Err(conflict("TOTP is already active"));
+        }
         let ok = admin
             .totp
             .as_ref()
             .is_some_and(|f| crate::auth::verify_totp(&f.secret, &b.code));
         if !ok {
+            if let Some(key) = key {
+                self.record_login_failure(key, now);
+            }
             return Err(Fail(401, "invalid code".into()));
         }
         let codes = crate::auth::generate_recovery_codes();
@@ -2046,7 +2104,17 @@ impl App {
         factor.confirmed = true;
         factor.recovery_codes = codes.iter().map(|c| crate::auth::sha256_hex(c)).collect();
         crate::auth::save_admin(self.reg.home(), &admin)?;
-        Ok(json!({ "ok": true, "recoveryCodes": codes }))
+        let mut out = json!({ "ok": true, "recoveryCodes": codes });
+        if let Some(key) = key {
+            if let Some(id) = pending_id_in(body) {
+                self.pending_logins.lock().unwrap().remove(&id);
+            }
+            self.login_attempts.lock().unwrap().remove(&key);
+            let session = self.issue_session(admin.username, settings, now, extra);
+            out["csrf"] = session["csrf"].clone();
+            out["username"] = session["username"].clone();
+        }
+        Ok(out)
     }
 
     fn auth_logout(&self, auth: &Auth, extra: &mut Vec<(String, String)>) -> Reply {
