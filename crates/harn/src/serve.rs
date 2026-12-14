@@ -81,9 +81,6 @@ pub struct App {
     sessions: Mutex<HashMap<String, Session>>,
     /// Consecutive failed logins, by lowercased username, for backoff.
     login_attempts: Mutex<HashMap<String, LoginAttempts>>,
-    /// Forces finish mode on or off regardless of usage; `None` leaves it to
-    /// the usual detection.
-    finish_override: Mutex<Option<bool>>,
     /// Cloudflare Access's JWKS for `AuthMode::Proxy`, cached by team
     /// domain for [`CF_JWKS_TTL`] so every request does not refetch it.
     cf_jwks: Mutex<Option<CfJwks>>,
@@ -256,7 +253,6 @@ impl App {
             inbox: inbox::Cache::default(),
             sessions: Mutex::new(HashMap::new()),
             login_attempts: Mutex::new(HashMap::new()),
-            finish_override: Mutex::new(None),
             cf_jwks: Mutex::new(None),
         });
         let _ = app.this.set(Arc::downgrade(&app));
@@ -410,13 +406,6 @@ impl App {
                     until: Some(p.until),
                 }));
             }
-        }
-        if *self.finish_override.lock().unwrap() == Some(true) {
-            return Ok(Some(Hold {
-                kind: "finish_mode",
-                reason: "Finish mode forced on: running cards finish, nothing new starts.".into(),
-                until: None,
-            }));
         }
         let settings = self.reg.settings()?;
         if settings.daily_budget_usd > 0.0 {
@@ -621,7 +610,7 @@ impl App {
     fn server_info(&self) -> Reply {
         let src = update::Source::of_this_binary();
         let version = src.as_ref().and_then(|s| update::version(&s.repo).ok());
-        let finish_mode = match *self.finish_override.lock().unwrap() {
+        let finish_override = match self.finish_override() {
             Some(true) => "on",
             Some(false) => "off",
             None => "auto",
@@ -633,7 +622,7 @@ impl App {
             "paused": self.reg.paused(),
             "reviewOnly": self.reg.review_only(),
             "update": *self.update.lock().unwrap(),
-            "finishMode": finish_mode,
+            "finishOverride": finish_override,
             "insecureNoAuth": *self.insecure.get().unwrap_or(&false),
         }))
     }
@@ -1737,7 +1726,7 @@ impl App {
                     on: Option<bool>,
                 }
                 let b: Body = parse(body)?;
-                *self.finish_override.lock().unwrap() = b.on;
+                self.set_finish_override(b.on);
                 self.server_info()
             }
             (Post, ["api", "status", "resume"]) => {

@@ -259,7 +259,7 @@ const WINDOWS: Record<string, string> = {
 function LimitBanner({ reviewCount }: { reviewCount: number }) {
   const { data } = usePoll<ServerStatus>("/api/status", 10000);
   const hold = data?.hold?.kind === "usage_limit" ? data.hold : null;
-  const finishMode = data?.hold?.kind === "finish_mode" ? data.hold : null;
+  const finishMode = data?.finishMode ?? null;
   const limit = data?.limit ?? null;
   const reached = !!hold || limit?.status === "rejected";
   const near = !reached && limit?.status === "allowed_warning";

@@ -66,7 +66,7 @@ export function Board({
 }) {
   const { data, error, reload } = usePoll<Task[]>(`/api/tasks?project=${encodeURIComponent(project)}`, 1500);
   const { data: status } = usePoll<ServerStatus>("/api/status", 3000);
-  const finishMode = status?.hold?.kind === "finish_mode";
+  const finishMode = !!status?.finishMode;
   const [creating, setCreating] = useState(false);
   const [dragging, setDragging] = useState<Task | null>(null);
   const [over, setOver] = useState<{ col: Column; before: string | null } | null>(null);
@@ -664,8 +664,8 @@ function WorkerStatus({ project }: { project: string }) {
         </Pill>
         </Hint>
       )}
-      {st?.hold?.kind === "finish_mode" && (
-        <Hint text={st.hold.reason}>
+      {st?.finishMode && (
+        <Hint text={st.finishMode.reason}>
         <Pill tone="info" outline compact className="hold-chip">
           Finish mode: no new cards
           <Button

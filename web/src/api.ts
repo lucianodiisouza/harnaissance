@@ -189,7 +189,7 @@ export type ServerInfo = {
     log: string[];
   };
   /** The manual override of finish mode: forced on/off, or left to the usual detection. */
-  finishMode: "auto" | "on" | "off";
+  finishOverride: "auto" | "on" | "off";
 };
 /** What the Claude CLI last said about the plan's usage limit (its rate_limit_event). */
 export type RateLimit = {
@@ -202,6 +202,8 @@ export type RateLimit = {
 
 export type ServerStatus = {
   hold: Hold | null;
+  /** Set while finish mode holds fresh cards back (automatic near the usage limit, or forced on). */
+  finishMode?: Hold | null;
   /** Only while near or at the limit, and before the window resets. */
   limit?: RateLimit | null;
   spent24h: number;

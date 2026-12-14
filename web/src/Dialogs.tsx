@@ -456,7 +456,7 @@ function ServerControls() {
       {step === "failed" && info.update.log.length > 0 && <ErrorBlock boxed>{info.update.log.join("\n")}</ErrorBlock>}
       <Choice
         label="Finish mode"
-        value={info.finishMode}
+        value={info.finishOverride}
         onChange={(v) => act("/api/worker/finish-mode", { on: v === "auto" ? null : v === "on" })()}
         options={[
           { value: "auto", label: "Auto", hint: "Kicks in on its own near the usage limit." },
