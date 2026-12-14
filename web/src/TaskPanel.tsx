@@ -903,6 +903,26 @@ function Details({
           branch <code>{t.branch}</code>
         </p>
       )}
+      {t.pr && (
+        <p className="muted small">
+          PR{" "}
+          <a href={t.prUrl ?? t.pr.url} target="_blank" rel="noreferrer">
+            {t.pr.title || t.pr.url}
+          </a>{" "}
+          <Pill tone={t.pr.state === "MERGED" ? "ok" : t.pr.state === "CLOSED" ? "bad" : "warn"} compact>
+            {t.pr.state.toLowerCase()}
+          </Pill>{" "}
+          <Pill tone={t.pr.checksOk ? "ok" : "bad"} compact>
+            {t.pr.checksOk ? "checks ok" : "checks failing"}
+          </Pill>
+        </p>
+      )}
+      {t.landedSha && (
+        <p className="muted small">
+          landed <code>{t.landedSha.slice(0, 8)}</code>
+          {t.landedAt ? ` · ${clock(t.landedAt)} · ${ago(t.landedAt)}` : ""}
+        </p>
+      )}
       {t.touches.length > 0 && (
         <section>
           <h3>Touches</h3>
