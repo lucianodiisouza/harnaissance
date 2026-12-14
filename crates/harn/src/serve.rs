@@ -2192,13 +2192,15 @@ impl App {
 
     /// Squash-merges a card's PR on GitHub, then marks the card done.
     fn merge_pr(&self, id: &str) -> Reply {
+        // The `gh` call is a network round trip: run it without the lock.
+        let url = {
+            let _g = self.lock.lock().unwrap();
+            let (_p, _board, t) = self.task(id)?;
+            t.pr_url.ok_or_else(|| conflict("this card has no PR"))?
+        };
+        inbox::merge(&url).map_err(|e| conflict(format!("{e:#}")))?;
         let _g = self.lock.lock().unwrap();
         let (_p, board, mut t) = self.task(id)?;
-        let url = t
-            .pr_url
-            .clone()
-            .ok_or_else(|| conflict("this card has no PR"))?;
-        inbox::merge(&url).map_err(|e| conflict(format!("{e:#}")))?;
         inbox::mark_merged(&board, &mut t)?;
         Ok(json!(t))
     }
