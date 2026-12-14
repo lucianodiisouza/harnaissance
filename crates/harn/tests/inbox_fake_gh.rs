@@ -51,6 +51,31 @@ else
 fi
 "#;
 
+/// Installs the fake `gh` once for every test in this binary (they run in
+/// parallel and share the process's PATH) and returns the merge log's path.
+fn fake_gh() -> std::path::PathBuf {
+    static DIR: std::sync::OnceLock<(tempfile::TempDir, std::path::PathBuf)> =
+        std::sync::OnceLock::new();
+    let (_, log) = DIR.get_or_init(|| {
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let gh = bin.join("gh");
+        std::fs::write(&gh, FAKE_GH).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let log = d.path().join("merged");
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        // SAFETY: runs once, inside `get_or_init`, before any test reads
+        // PATH or MERGE_LOG through `fake_gh`.
+        unsafe {
+            std::env::set_var("PATH", format!("{}:{old_path}", bin.display()));
+            std::env::set_var("MERGE_LOG", &log);
+        }
+        (d, log)
+    });
+    log.clone()
+}
+
 /// Sets `t`'s column and `pr_url` directly on the board, bypassing the
 /// manual-move rules in `PATCH /api/tasks/:id` (a card only ever gets a PR
 /// through the (separate) PR-opening flow, never a drag).
