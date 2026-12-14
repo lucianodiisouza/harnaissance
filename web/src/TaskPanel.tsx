@@ -692,7 +692,14 @@ function Details({
   const [editing, setEditing] = useState(!t.body.trim());
   useEffect(() => setEditing(!t.body.trim()), [t.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const byId = new Map(tasks.map((x) => [x.id, x]));
+  // Cards of the sibling projects in this card's group, which it may depend on.
+  const siblings = usePoll<(Task & { projectName: string; prefix: string })[]>(`/api/tasks/${t.id}/group`, 5000).data ?? [];
+  const sibling = new Map(siblings.map((x) => [x.id, x]));
+  const depRef = (x: Task) => {
+    const s = sibling.get(x.id);
+    return s ? `${s.projectName} ${cardRef(x, s.prefix)}` : cardRef(x, prefix);
+  };
+  const byId = new Map([...siblings, ...tasks].map((x) => [x.id, x]));
   const parent = t.parent ? byId.get(t.parent) : undefined;
   const epic = epicOf(t, byId);
   const below = new Set(descendants(tasks, t.id).map((x) => x.id));
@@ -702,8 +709,8 @@ function Details({
   const children = t.kind === "epic" ? descendants(tasks, t.id) : tasks.filter((x) => x.parent === t.id);
   const isEpic = t.kind === "epic";
   const canEditDeps = t.column !== "running" && t.column !== "done";
-  const depCandidates = tasks.filter(
-    (x) => x.project === t.project && x.id !== t.id && x.kind !== "epic" && !t.dependsOn.includes(x.id),
+  const depCandidates = [...tasks.filter((x) => x.project === t.project), ...siblings].filter(
+    (x) => x.id !== t.id && x.kind !== "epic" && !t.dependsOn.includes(x.id),
   );
   const link = (x: Task) => (
     <LinkRow key={x.id} href={cardHref(x)}>
@@ -769,7 +776,7 @@ function Details({
                 return (
                   <div key={id} className="depend-row">
                     <LinkRow href={cardHref(d)}>
-                      <Dot col={d.column} /> <span className="ref">{cardRef(d, prefix)}</span> {d.title}
+                      <Dot col={d.column} /> <span className="ref">{depRef(d)}</span> {d.title}
                     </LinkRow>
                     {canEditDeps && (
                       <CloseButton
@@ -792,7 +799,7 @@ function Details({
               placeholder="+ Add dependency"
               value=""
               onChange={(id) => act("PATCH", "", { dependsOn: [...t.dependsOn, id] })}
-              options={depCandidates.map((c) => ({ value: c.id, label: `${cardRef(c, prefix)} ${c.title}` }))}
+              options={depCandidates.map((c) => ({ value: c.id, label: `${depRef(c)} ${c.title}` }))}
             />
           )}
         </section>

@@ -320,6 +320,50 @@ impl App {
         Ok(())
     }
 
+    /// Every task of every project in `project_id`'s group, or just that
+    /// project's own board when it is in no group.
+    fn group_tasks(&self, project_id: &str) -> Result<Vec<Task>> {
+        let projects = self.reg.list()?;
+        let gid = projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .ok_or_else(|| anyhow!("no project {project_id}"))?
+            .group_id
+            .clone();
+        let mut out = Vec::new();
+        for p in projects {
+            if p.id == project_id || (gid.is_some() && p.group_id == gid) {
+                out.extend(Board::open(&p.path).list()?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Cards of the other projects in the task's group, each with its
+    /// project's name and card prefix, for the dependency picker.
+    fn group_cards(&self, id: &str) -> Reply {
+        let (p, _, _) = self.task(id)?;
+        let Some(gid) = p.group_id.clone() else {
+            return Ok(json!([]));
+        };
+        let mut out = Vec::new();
+        for q in self.reg.list()? {
+            if q.id == p.id || q.group_id.as_deref() != Some(gid.as_str()) {
+                continue;
+            }
+            let prefix = Config::load(&q.path)
+                .map(|c| c.board.prefix)
+                .unwrap_or_default();
+            for t in Board::open(&q.path).list()? {
+                let mut v = json!(t);
+                v["projectName"] = json!(q.name);
+                v["prefix"] = json!(prefix);
+                out.push(v);
+            }
+        }
+        Ok(json!(out))
+    }
+
     fn find(&self, id: &str) -> Result<Option<(Project, Board, Task)>> {
         for p in self.reg.list()? {
             let board = Board::open(&p.path);
@@ -1108,6 +1152,7 @@ impl App {
         let Ok(Some(mut t)) = board.get(&task.id) else {
             return;
         };
+        let all_cards = self.group_tasks(&t.project).unwrap_or(all_cards);
         t.planning = false;
         match outcome {
             Ok((o, cfg)) => {
@@ -1753,6 +1798,7 @@ impl App {
             (Post, ["api", "inbox", id, "merge"]) => self.merge_pr(id),
             (Get, ["api", "tasks"]) => self.tasks(query_param(query, "project").as_deref()),
             (Post, ["api", "tasks"]) => self.create_task(body),
+            (Get, ["api", "tasks", id, "group"]) => self.group_cards(id),
             (Get, ["api", "tasks", id]) => Ok(self.task_json(&self.task(id)?.2)),
             (Patch, ["api", "tasks", id]) => self.patch_task(id, body),
             (Delete, ["api", "tasks", id]) => self.delete_task(id),
@@ -2389,7 +2435,7 @@ impl App {
                     "a running or done card's dependencies cannot be edited",
                 ));
             }
-            check_depends_on(&board, &t.id, &deps)?;
+            check_depends_on(&self.group_tasks(&t.project)?, &t.id, &deps)?;
             t.depends_on = deps;
         }
         if let Some(kind) = b.kind.filter(|k| *k != t.kind) {
@@ -3412,22 +3458,22 @@ fn check_parent(board: &Board, id: &str, parent: &str) -> std::result::Result<()
     Ok(())
 }
 
-/// `deps` must be other cards on the same board, not `id` itself, not an
-/// epic, and must not create a cycle once set.
-fn check_depends_on(board: &Board, id: &str, deps: &[String]) -> std::result::Result<(), Fail> {
+/// `deps` must be other cards in `all` (the card's group), not `id`
+/// itself, not an epic, and must not create a cycle once set.
+fn check_depends_on(all: &[Task], id: &str, deps: &[String]) -> std::result::Result<(), Fail> {
     for d in deps {
         if d == id {
             return Err(bad("a card cannot depend on itself"));
         }
-        let dep = board
-            .get(d)?
-            .ok_or_else(|| bad("a dependency is not on this board"))?;
+        let dep = all
+            .iter()
+            .find(|t| t.id == *d)
+            .ok_or_else(|| bad("a dependency is not in this project or its group"))?;
         if dep.is_epic() {
             return Err(bad("a card cannot depend on an epic"));
         }
     }
-    let all = board.list()?;
-    if let Some(cycle) = board::depends_on_cycle(&all, id, deps) {
+    if let Some(cycle) = board::depends_on_cycle(all, id, deps) {
         let path = cycle
             .iter()
             .map(|t| format!("#{} {}", t.number, t.title))
@@ -4269,5 +4315,71 @@ mod tests {
         assert_eq!(pos(&a.id), json!(1));
         assert_eq!(pos(&b.id), json!(2));
         assert_eq!(pos(&c.id), json!(3));
+    }
+
+    /// Projects "a" and "b" in group "g", and "c" outside it.
+    fn grouped_app() -> (tempfile::TempDir, Arc<App>) {
+        let home = tempfile::tempdir().unwrap();
+        let mut projects = Vec::new();
+        for (id, group) in [("a", Some("g")), ("b", Some("g")), ("c", None)] {
+            let path = home.path().join(id);
+            std::fs::create_dir_all(&path).unwrap();
+            projects.push(Project {
+                id: id.into(),
+                name: id.into(),
+                path,
+                group_id: group.map(String::from),
+            });
+        }
+        std::fs::write(
+            home.path().join("projects.json"),
+            serde_json::to_vec(&projects).unwrap(),
+        )
+        .unwrap();
+        let app = App::new(home.path().to_path_buf());
+        (home, app)
+    }
+
+    fn card(app: &App, project: &str, title: &str, col: Column) -> Task {
+        let board = Board::open(&app.reg.get(project).unwrap().unwrap().path);
+        let mut t = Task::new(project, title, "", col, 1.0);
+        board.save(&mut t).unwrap();
+        t
+    }
+
+    #[test]
+    fn depends_on_crosses_projects_in_a_group_only() {
+        let (_home, app) = grouped_app();
+        let a = card(&app, "a", "app", Column::Ready);
+        let b = card(&app, "b", "relay", Column::Review);
+        let c = card(&app, "c", "outside", Column::Ready);
+
+        let out = app
+            .patch_task(&a.id, &json!({ "dependsOn": [b.id] }).to_string())
+            .unwrap();
+        assert_eq!(out["dependsOn"], json!([b.id]));
+        let err = fail(app.patch_task(&a.id, &json!({ "dependsOn": [c.id] }).to_string()));
+        assert_eq!(err.0, 400);
+
+        // Held until B's card is done, then picked.
+        let ready = |t: &Task| vec![((), t.clone())];
+        let a = app.task(&a.id).unwrap().2;
+        let picked = pick_ready(ready(&a), &HashSet::new(), 1, &mut Vec::new(), |_| false);
+        assert!(picked.is_empty());
+        let done: HashSet<String> = [b.id.clone()].into();
+        let picked = pick_ready(ready(&a), &done, 1, &mut Vec::new(), |_| false);
+        assert_eq!(picked.len(), 1);
+    }
+
+    #[test]
+    fn a_cross_project_cycle_is_rejected() {
+        let (_home, app) = grouped_app();
+        let a = card(&app, "a", "app", Column::Backlog);
+        let b = card(&app, "b", "relay", Column::Backlog);
+        app.patch_task(&a.id, &json!({ "dependsOn": [b.id] }).to_string())
+            .unwrap();
+        let err = fail(app.patch_task(&b.id, &json!({ "dependsOn": [a.id] }).to_string()));
+        assert_eq!(err.0, 400);
+        assert!(err.1.contains("cycle"), "{}", err.1);
     }
 }
