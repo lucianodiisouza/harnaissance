@@ -1411,3 +1411,110 @@ fn a_project_outside_any_group_sees_no_shared_context() {
         .unwrap();
     assert_eq!(start["shared_context_files"], json!([]));
 }
+
+const GROUP_PLAN_AGENT: &str = r#"#!/bin/sh
+emit() { printf '{"type":"result","is_error":false,"result":"%s","session_id":"s1","num_turns":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5}}\n' "$1"; }
+case "$*" in
+  *"Plan this request"*)
+    emit 'PLAN: {\"title\": \"Plan the feature\", \"body\": \"spec\", \"subtasks\": [{\"title\": \"Relay endpoint\", \"project\": \"relay\"}, {\"title\": \"App calls relay\", \"project\": \"app\", \"depends_on\": [0]}, {\"title\": \"Bogus project\", \"project\": \"nope\"}]}' ;;
+  *)
+    echo fixed > done.txt; emit ok ;;
+esac
+"#;
+
+/// A card in one repo of a group is planned into per-repo subtasks: each
+/// lands on its project's board, the app's waits for the relay's, and an
+/// unknown project falls back to the planning card's own.
+#[test]
+fn planner_splits_a_group_card_into_per_repo_cards_in_dependency_order() {
+    let d = tempfile::tempdir().unwrap();
+    let agent = d.path().join("fake-agent");
+    std::fs::write(&agent, GROUP_PLAN_AGENT).unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let app = App::new(d.path().join("home"));
+    let mut repos = Vec::new();
+    for name in ["app", "relay"] {
+        let repo = d.path().join(name);
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::write(
+            repo.join("harn.toml"),
+            format!(
+                "checks = [\"grep -q fixed done.txt\"]\nfixes = []\n[review]\nenabled = false\n\
+                 [agent]\ncommand = \"{}\"\n",
+                agent.display()
+            ),
+        )
+        .unwrap();
+        sh(
+            &repo,
+            "git init -q -b main && git config user.email t@e.com && git config user.name t \
+             && git config commit.gpgsign false && git add -A && git commit -qm init",
+        );
+        call(
+            &app,
+            Method::Post,
+            "/api/projects",
+            json!({ "path": repo, "name": name }),
+        );
+        repos.push(repo);
+    }
+    app.reg
+        .add_group("Team", None, &["app".to_string(), "relay".to_string()])
+        .unwrap();
+
+    let main = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "app", "title": "relay endpoint and app call" }),
+    );
+    let url = format!("/api/tasks/{}", main["id"].as_str().unwrap());
+    call(&app, Method::Post, &format!("{url}/plan"), json!(null));
+    wait_until(&app, &url, |t| t["planning"] == false);
+
+    let app_cards = Board::open(&repos[0]).list().unwrap();
+    let relay_cards = Board::open(&repos[1]).list().unwrap();
+    let find = |cards: &[Task], title: &str| cards.iter().find(|t| t.title == title).cloned();
+    let relay = find(&relay_cards, "Relay endpoint").expect("relay card on relay's board");
+    let calls = find(&app_cards, "App calls relay").expect("app card on app's board");
+    let bogus = find(&app_cards, "Bogus project").expect("unknown project falls back");
+    assert_eq!(relay.project, "relay");
+    assert_eq!(calls.project, "app");
+    assert_eq!(bogus.project, "app");
+    assert_eq!(calls.depends_on, vec![relay.id.clone()]);
+    assert!(find(&relay_cards, "App calls relay").is_none());
+
+    for id in [&relay.id, &calls.id] {
+        call(
+            &app,
+            Method::Patch,
+            &format!("/api/tasks/{id}"),
+            json!({ "column": "ready" }),
+        );
+    }
+    // Only the relay card can run first.
+    assert_eq!(app.tick().unwrap(), 1);
+    let relay_url = format!("/api/tasks/{}", relay.id);
+    wait_until(&app, &relay_url, |t| t["column"] == "review");
+    let calls_url = format!("/api/tasks/{}", calls.id);
+    assert_eq!(
+        call(&app, Method::Get, &calls_url, json!(null))["column"],
+        "ready"
+    );
+    call(
+        &app,
+        Method::Post,
+        &format!("{relay_url}/merge"),
+        json!(null),
+    );
+    assert_eq!(app.tick().unwrap(), 1);
+    wait_until(&app, &calls_url, |t| t["column"] == "review");
+    call(
+        &app,
+        Method::Post,
+        &format!("{calls_url}/merge"),
+        json!(null),
+    );
+    assert!(repos[0].join("done.txt").is_file());
+    assert!(repos[1].join("done.txt").is_file());
+}

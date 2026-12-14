@@ -1127,6 +1127,21 @@ impl App {
                 goal: board::goal_line(&t.body).unwrap_or_default(),
             })
             .collect();
+        // Other projects in this card's group: subtasks may be placed there.
+        let siblings: Vec<Project> = match &p.group_id {
+            Some(gid) => self
+                .reg
+                .list()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|q| q.id != p.id && q.group_id.as_ref() == Some(gid))
+                .collect(),
+            None => Vec::new(),
+        };
+        let sibling_names: Vec<(String, String)> = siblings
+            .iter()
+            .map(|q| (q.id.clone(), q.name.clone()))
+            .collect();
         let outcome = Config::load(&p.path).and_then(|cfg| {
             let profiles: Vec<(String, String)> = cfg
                 .agents
@@ -1140,6 +1155,7 @@ impl App {
                 &pcfg,
                 &profiles,
                 &other_cards,
+                &sibling_names,
                 &mut |line| self.note_line(&task.id, line),
             )
             .map(|o| (o, cfg))
@@ -1209,15 +1225,22 @@ impl App {
                 let depends_on = planner::resolve_depends_on(&o.plan.subtasks, &created_ids);
                 for (i, sub) in o.plan.subtasks.iter().enumerate() {
                     order += 0.001;
-                    let mut st = Task::new(&p.id, &sub.title, &sub.body, col, order);
+                    let target = sub
+                        .project
+                        .as_ref()
+                        .and_then(|id| siblings.iter().find(|q| &q.id == id))
+                        .unwrap_or(p);
+                    let sboard = Board::open(&target.path);
+                    let mut st = Task::new(&target.id, &sub.title, &sub.body, col, order);
                     st.id = created_ids[i].clone();
                     st.agent = valid(&sub.agent);
-                    st.parent = Some(t.id.clone());
+                    // A card's parent must be on its own board.
+                    st.parent = (target.id == p.id).then(|| t.id.clone());
                     st.priority = t.priority;
                     st.depends_on = depends_on[i].clone();
                     st.touches = sub.touches.clone();
-                    if board.save(&mut st).is_ok() {
-                        let _ = board.post(
+                    if sboard.save(&mut st).is_ok() {
+                        let _ = sboard.post(
                             &st.id,
                             &ChatEntry::new(
                                 "planner",

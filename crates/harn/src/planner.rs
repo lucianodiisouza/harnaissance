@@ -37,6 +37,10 @@ pub struct PlannedTask {
     /// Kept short and specific: named files over whole directories.
     #[serde(default)]
     pub touches: Vec<String>,
+    /// Id of the group project this subtask belongs to. Absent means the
+    /// planning card's own project. Only honored on `Plan::subtasks`.
+    #[serde(default)]
+    pub project: Option<String>,
 }
 
 /// An existing card on the board, shown to the planner so it can propose a
@@ -95,6 +99,7 @@ pub fn system_prompt(
     profiles: &[(String, String)],
     ctx: &str,
     other_cards: &[OtherCard],
+    siblings: &[(String, String)],
 ) -> String {
     let role = cfg.role.as_ref().map(|r| r.prompt.as_str()).unwrap_or("");
     let checks: String = cfg.checks.iter().map(|c| format!("- `{c}`\n")).collect();
@@ -114,6 +119,21 @@ pub fn system_prompt(
             .map(|c| format!("- #{} {} ({}) — {}\n", c.number, c.title, c.column, c.goal))
             .collect()
     };
+    let projects: String = if siblings.is_empty() {
+        String::new()
+    } else {
+        let list: String = siblings
+            .iter()
+            .map(|(id, name)| format!("- `{id}`: {name}\n"))
+            .collect();
+        format!(
+            "This card's project is in a group. Projects in the group:\n{list}\
+             - A subtask may set \"project\" to one of these ids to be created on that \
+             project's board (one card per repo); leave it null for this card's own \
+             project. \"depends_on\" still works across projects: use it when a subtask \
+             needs the code of an earlier subtask, even one in another repo.\n"
+        )
+    };
     format!(
         "You are running under harn (Harnaissance), an orchestrator for coding agents.\n\
          {role}\n\n\
@@ -121,6 +141,7 @@ pub fn system_prompt(
          the task names, and is done when these checks pass:\n{checks}\n\
          Agent profiles it can be given:\n{agents}\n\
          Other cards already on this board:\n{cards}\n\
+         {projects}\
          Write the task for it:\n\
          - title: one imperative line, under 70 characters.\n\
          - body: the spec, written as described below.\n\
@@ -140,7 +161,7 @@ pub fn system_prompt(
          End your answer with one line: {PLAN_MARKER} followed by JSON \
          {{\"title\": \"...\", \"body\": \"...\", \"agent\": null, \"depends_on_cards\": [], \
          \"touches\": [], \"subtasks\": [{{\"title\": \"...\", \"body\": \"...\", \"agent\": null, \
-         \"depends_on\": [0], \"touches\": []}}]}}.\n\n\
+         \"depends_on\": [0], \"touches\": [], \"project\": null}}]}}.\n\n\
          {spec}\n\n\
          Repository context:\n{ctx}",
         spec = crate::board::SPEC_FORMAT,
@@ -155,6 +176,7 @@ pub fn plan(
     cfg: &Config,
     profiles: &[(String, String)],
     other_cards: &[OtherCard],
+    siblings: &[(String, String)],
     on_feed: &mut dyn FnMut(&str),
 ) -> Result<Outcome> {
     let slug = format!(
@@ -175,7 +197,7 @@ pub fn plan(
             "agent": { "command": cfg.agent.command, "model": cfg.agent.model },
         }),
     )?;
-    let system = system_prompt(cfg, profiles, &ctx.text, other_cards);
+    let system = system_prompt(cfg, profiles, &ctx.text, other_cards, siblings);
     let prompt = format!("Plan this request:\n\n{request}");
     let req = agent::Request {
         prompt: &prompt,
@@ -264,7 +286,7 @@ mod tests {
     #[test]
     fn prompt_lists_profiles_and_checks() {
         let cfg = Config::default().for_agent("planner").unwrap();
-        let p = system_prompt(&cfg, &[("web".into(), "frontend".into())], "CTX", &[]);
+        let p = system_prompt(&cfg, &[("web".into(), "frontend".into())], "CTX", &[], &[]);
         assert!(p.contains("- `web`: frontend"));
         assert!(p.contains("- `cargo test`"));
         assert!(p.contains("planner"));
@@ -280,8 +302,33 @@ mod tests {
             column: "Done".into(),
             goal: "Let harn run unattended.".into(),
         };
-        let p = system_prompt(&cfg, &[], "CTX", &[card]);
+        let p = system_prompt(&cfg, &[], "CTX", &[card], &[]);
         assert!(p.contains("#11 Run harn as a service (Done) — Let harn run unattended."));
         assert!(p.contains("\"depends_on_cards\": []"));
+    }
+
+    #[test]
+    fn parses_subtasks_that_name_different_projects() {
+        let text = "PLAN: {\"title\": \"Relay\", \"subtasks\": [\
+                    {\"title\": \"Endpoint\", \"project\": \"relay\"}, \
+                    {\"title\": \"Call it\", \"project\": \"app\", \"depends_on\": [0]}, \
+                    {\"title\": \"Local\"}]}";
+        let p: Plan = parse_marked(text, PLAN_MARKER).unwrap();
+        assert_eq!(p.subtasks[0].project.as_deref(), Some("relay"));
+        assert_eq!(p.subtasks[1].project.as_deref(), Some("app"));
+        assert_eq!(p.subtasks[1].depends_on, vec![0]);
+        assert_eq!(p.subtasks[2].project, None);
+        assert_eq!(p.task.project, None);
+    }
+
+    #[test]
+    fn prompt_lists_the_groups_sibling_projects() {
+        let cfg = Config::default().for_agent("planner").unwrap();
+        let sib = vec![("relay".to_string(), "Relay service".to_string())];
+        let p = system_prompt(&cfg, &[], "CTX", &[], &sib);
+        assert!(p.contains("- `relay`: Relay service"));
+        assert!(p.contains("\"project\""));
+        let alone = system_prompt(&cfg, &[], "CTX", &[], &[]);
+        assert!(!alone.contains("in a group"));
     }
 }
