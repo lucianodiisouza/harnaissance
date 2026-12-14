@@ -1,5 +1,6 @@
 //! The board end to end against a fake agent: a Ready task is picked by the
 //! worker, lands in Review, and merging it brings the change to main.
+#![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -134,6 +135,8 @@ fn ready_task_runs_lands_in_review_and_merges() {
     );
     let done = call(&app, Method::Get, &url, json!(null));
     assert_eq!(done["column"], "done");
+    assert_eq!(done["landedSha"], sh(&repo, "git rev-parse HEAD"), "{done}");
+    assert!(done["landedAt"].as_u64().unwrap() > 0, "{done}");
     assert!(
         sh(&repo, "git branch --list 'harn/*'").is_empty(),
         "branch removed"
@@ -780,6 +783,33 @@ fn a_card_sent_back_goes_first_in_its_priority() {
 }
 
 #[test]
+fn review_only_runs_only_cards_sent_back_from_review() {
+    let (d, app) = gated_repo("fixed");
+    std::fs::write(d.path().join("go"), "").unwrap();
+    let reviewed = new_card(&app, "reviewed", "ready");
+    app.tick().unwrap();
+    wait_until(&app, &reviewed, |t| t["column"] == "review");
+
+    let info = call(&app, Method::Post, "/api/worker/review-only", json!(null));
+    assert_eq!(info["reviewOnly"], true);
+    let fresh = new_card(&app, "fresh", "ready");
+    chat(&app, &reviewed, "rename the file");
+    app.tick().unwrap();
+    let col = |url: &str| call(&app, Method::Get, url, json!(null))["column"].clone();
+    assert_eq!(col(&reviewed), "running");
+    assert_eq!(col(&fresh), "ready", "a new card waits in review-only mode");
+    wait_until(&app, &reviewed, |t| t["column"] == "review");
+    app.tick().unwrap();
+    assert_eq!(col(&fresh), "ready");
+
+    let info = call(&app, Method::Post, "/api/worker/all", json!(null));
+    assert_eq!(info["reviewOnly"], false);
+    app.tick().unwrap();
+    assert_eq!(col(&fresh), "running");
+    wait_until(&app, &fresh, |t| t["column"] == "review");
+}
+
+#[test]
 fn a_comment_while_running_sends_the_card_back_when_the_run_ends() {
     let (d, app) = gated_repo("fixed");
     let card = new_card(&app, "the card", "ready");
@@ -1080,4 +1110,165 @@ fn a_task_carries_its_source_set_only_at_creation() {
         json!({ "kind": "linear", "externalId": "LIN-42", "url": "https://linear.app/x/LIN-42" }),
         "a PATCH body's source is ignored"
     );
+}
+
+// ---- landing does not hold the global lock ----
+
+/// A project whose checks log `start`/`end` around a 2 s sleep once `mark`
+/// exists, so the agent's own runs stay fast. Returns the repo.
+fn slow_project(d: &Path, app: &App, name: &str, log: &Path, mark: &Path) -> std::path::PathBuf {
+    let repo = d.join(name);
+    std::fs::create_dir(&repo).unwrap();
+    let agent = d.join(format!("{name}-agent"));
+    std::fs::write(
+        &agent,
+        format!("#!/bin/sh\necho fixed > done.txt\necho '{RESULT}'\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = ['[ ! -f {m} ] || {{ echo start >> {l}; sleep 2; echo end >> {l}; }}', \
+             'grep -q fixed done.txt']\nfixes = []\n[review]\nenabled = false\n\
+             [agent]\ncommand = \"{a}\"\n",
+            m = mark.display(),
+            l = log.display(),
+            a = agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+         && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    call(
+        app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": name }),
+    );
+    repo
+}
+
+/// Runs a card of `project` to Review; returns its merge url.
+fn card_in_review(app: &std::sync::Arc<App>, project: &str) -> String {
+    let t = call(
+        app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": project, "title": "fix it" }),
+    );
+    let url = format!("/api/tasks/{}", t["id"].as_str().unwrap());
+    call(app, Method::Patch, &url, json!({ "column": "ready" }));
+    app.tick().unwrap();
+    let t = wait_until(app, &url, |t| t["column"] != "running");
+    assert_eq!(t["column"], "review", "{t}");
+    url
+}
+
+/// Moves `main` so the card needs a real merge, with checks.
+fn move_main(repo: &Path) {
+    sh(repo, "git commit -q --allow-empty -m moved");
+}
+
+fn lines(p: &Path) -> Vec<String> {
+    std::fs::read_to_string(p)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+fn merge_in_thread(app: &std::sync::Arc<App>, url: &str) -> std::thread::JoinHandle<(u16, Value)> {
+    let (app, url) = (app.clone(), format!("{url}/merge"));
+    std::thread::spawn(move || app.handle(&Method::Post, &url, "null"))
+}
+
+#[test]
+fn reads_do_not_wait_for_a_landing_and_its_checks() {
+    let d = tempfile::tempdir().unwrap();
+    let (log, mark) = (d.path().join("log"), d.path().join("mark"));
+    let app = App::new(d.path().join("home"));
+    let repo = slow_project(d.path(), &app, "demo", &log, &mark);
+    let url = card_in_review(&app, "demo");
+    move_main(&repo);
+    std::fs::write(&mark, "").unwrap();
+
+    let h = merge_in_thread(&app, &url);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while lines(&log).is_empty() {
+        assert!(Instant::now() < deadline, "checks never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let t0 = Instant::now();
+    call(&app, Method::Get, "/api/tasks?project=demo", json!(null));
+    call(&app, Method::Get, &url, json!(null));
+    assert!(
+        t0.elapsed() < Duration::from_millis(900),
+        "{:?}",
+        t0.elapsed()
+    );
+    assert_eq!(lines(&log), ["start"], "checks should still be running");
+
+    let (code, v) = h.join().unwrap();
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["task"]["column"], "done");
+}
+
+#[test]
+fn cards_of_one_project_land_one_at_a_time_but_projects_in_parallel() {
+    let d = tempfile::tempdir().unwrap();
+    let (log, mark) = (d.path().join("log"), d.path().join("mark"));
+    let app = App::new(d.path().join("home"));
+    let repo = slow_project(d.path(), &app, "demo", &log, &mark);
+    let (log2, mark2) = (d.path().join("log2"), d.path().join("mark2"));
+    let other = slow_project(d.path(), &app, "other", &log2, &mark2);
+    let (a, b) = (card_in_review(&app, "demo"), card_in_review(&app, "demo"));
+    let c = card_in_review(&app, "other");
+    for r in [&repo, &other] {
+        move_main(r);
+    }
+    std::fs::write(&mark, "").unwrap();
+    std::fs::write(&mark2, "").unwrap();
+
+    // Same project: never overlapping.
+    let hs = [merge_in_thread(&app, &a), merge_in_thread(&app, &b)];
+    // Another project meanwhile: its checks run at the same time.
+    let hc = merge_in_thread(&app, &c);
+    for h in hs {
+        let (code, v) = h.join().unwrap();
+        assert_eq!(code, 200, "{v}");
+    }
+    assert_eq!(hc.join().unwrap().0, 200);
+    assert_eq!(lines(&log), ["start", "end", "start", "end"]);
+    assert_eq!(lines(&log2), ["start", "end"]);
+}
+
+#[test]
+fn a_card_commented_while_it_lands_is_not_marked_done() {
+    let d = tempfile::tempdir().unwrap();
+    let (log, mark) = (d.path().join("log"), d.path().join("mark"));
+    let app = App::new(d.path().join("home"));
+    let repo = slow_project(d.path(), &app, "demo", &log, &mark);
+    let url = card_in_review(&app, "demo");
+    move_main(&repo);
+    std::fs::write(&mark, "").unwrap();
+
+    let h = merge_in_thread(&app, &url);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while lines(&log).is_empty() {
+        assert!(Instant::now() < deadline, "checks never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    chat(&app, &url, "one more thing");
+    let (code, v) = h.join().unwrap();
+    assert_eq!(code, 200, "{v}");
+
+    let t = call(&app, Method::Get, &url, json!(null));
+    assert_ne!(t["column"], "done", "{t}");
+    assert_ne!(t["column"], "review", "{t}");
+    let chat = call(&app, Method::Get, &format!("{url}/chat"), json!(null));
+    assert!(chat.to_string().contains("was merged"), "{chat}");
 }

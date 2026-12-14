@@ -251,7 +251,7 @@ function KnobsForm({ project, tomlDirty, onSaved }: { project: string; tomlDirty
         <Field label="Standing goal" optional="none">
           <Textarea
             rows={2}
-            placeholder='e.g. "Keep the eval suite's cost going down"'
+            placeholder={`e.g. "Keep the eval suite's cost going down"`}
             value={k.goal}
             onChange={(e) => set({ goal: e.target.value })}
           />

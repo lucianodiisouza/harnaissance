@@ -1132,6 +1132,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn kills_an_agent_that_goes_quiet() {
         use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();
@@ -1255,6 +1256,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn runs_a_fake_codex_script() {
         use std::os::unix::fs::PermissionsExt;
         let d = tempfile::tempdir().unwrap();

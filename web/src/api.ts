@@ -103,12 +103,28 @@ export type Task = {
   pending?: string | null;
   /** The epic this card is in, or the card the planner split it from. */
   parent: string | null;
+  /** Files or folders the planner expects this card to change. */
+  touches: string[];
   priority: Priority;
   kind: "task" | "epic";
   /** Other cards on this board that must be Done before this one runs. */
   dependsOn: string[];
   /** 1-based position among this project's Ready cards; null off the Ready column. */
   queuePosition: number | null;
+  /** The card's pull request, when it has one (omitted by the server otherwise). */
+  prUrl?: string | null;
+  /** The commit the card landed as, and when (ms). */
+  landedSha?: string | null;
+  landedAt?: number | null;
+  /** GitHub's cached view of the PR; absent when there is none or the lookup failed. */
+  pr?: {
+    title: string;
+    url: string;
+    state: string;
+    mergeable: string;
+    checks: { name: string; conclusion: string }[];
+    checksOk: boolean;
+  } | null;
 };
 
 export type AgentProfile = {
@@ -133,6 +149,8 @@ export type Project = {
   /** The card prefix from harn.toml's [board]; empty for #12. */
   prefix: string;
   counts: Record<Column, number>;
+  /** The group it belongs to, if any. */
+  groupId?: string | null;
   /** Only in the answer to adding a project. */
   wroteToml?: boolean;
   indexed?: { files: number; symbols: number };
@@ -160,6 +178,10 @@ export type ServerInfo = {
   version: string | null;
   dirty: boolean;
   paused: boolean;
+  /** Started with `--insecure-no-auth`: bound beyond loopback, no auth. */
+  insecureNoAuth: boolean;
+  /** Only cards sent back from Review (or retried) run; nothing is planned. */
+  reviewOnly: boolean;
   update: {
     step: "idle" | "checking" | "pulling" | "building" | "waiting" | "restarting" | "failed";
     message: string;
@@ -186,6 +208,7 @@ export type ServerStatus = {
   dailyBudgetUsd: number;
   running: number;
   maxParallel: number;
+  reviewOnly?: boolean;
 };
 
 /** Calls the harn serve API; throws the server's error message on failure. */
@@ -252,3 +275,56 @@ export function useAgents(project: string | null): AgentsInfo | null {
   }, [project]);
   return info;
 }
+
+/** One kind of harn failure, grouped by fingerprint (see `errlog.rs`). */
+export type ErrorGroup = {
+  id: string;
+  source: string;
+  message: string;
+  detail: string;
+  count: number;
+  firstAt: number;
+  lastAt: number;
+  card: string | null;
+  filedAt: number | null;
+  muted: boolean;
+  cardState: { project: string; number: number; column: Column; title: string } | null;
+};
+
+export type ErrorCardSettings = { column: "off" | "backlog" | "ready"; project: string | null };
+
+export type ErrorLog = {
+  groups: ErrorGroup[];
+  lines: { at: number; level: "info" | "error"; text: string }[];
+  settings: ErrorCardSettings;
+  /** Where cards go right now; null when no project matches. */
+  project: string | null;
+};
+
+/** A product that spans several repos (see `projects.rs` `Group`). */
+export type Group = {
+  id: string;
+  name: string;
+  root: string | null;
+  contextFiles: string[];
+  projects: { id: string; name: string; path: string }[];
+  spend24h: number;
+};
+
+/** How the sidebar lists projects; saved on the server (`sidebar.rs`). */
+export type SidebarPrefs = { pinned: string[]; archived: string[]; order: string[]; collapsed: string[] };
+
+export type ProjectOverview = {
+  spend24h: number;
+  knobs: {
+    queue: boolean;
+    plan: boolean;
+    land: string;
+    push: string;
+    review: boolean;
+    maxCostUsd: number;
+    goal: string;
+    goalEveryMinutes: number;
+  } | null;
+  group: { id: string; name: string; root: string | null; contextFiles: string[] } | null;
+};

@@ -1,6 +1,7 @@
 //! Autopilot and limits against a fake agent: planned cards queue and merge
 //! on their own, a usage limit pauses the worker and requeues the card, and
 //! the cost cap and the daily budget stop spending.
+#![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

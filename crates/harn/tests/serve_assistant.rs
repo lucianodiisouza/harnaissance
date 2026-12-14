@@ -1,5 +1,6 @@
 //! The project chat against a fake agent: a session answers, creates a card
 //! through its actions, and the next message resumes the same CLI session.
+#![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;

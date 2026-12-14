@@ -85,27 +85,12 @@ pub fn pull_and_build(
     git(repo, &["pull", "--ff-only", "--quiet"])?;
     let after = git(repo, &["rev-parse", "HEAD"])?;
 
-    step("building", "Building harn");
-    let cargo =
-        find_cargo().ok_or_else(|| anyhow!("cargo not found: set CARGO or put it on PATH"))?;
-    let mut build = Command::new(&cargo);
-    build.args(["build", "-p", "harn"]).current_dir(repo);
-    // A toolchain's cargo finds rustc next to it only through PATH.
-    if let Some(dir) = cargo.parent() {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let dirs = std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&path));
-        build.env("PATH", std::env::join_paths(dirs)?);
-    }
-    if src.release {
-        build.arg("--release");
-    }
-    run(build)?;
+    build_cargo(repo, src.release, step)?;
 
     let own_web = web
         .and_then(|w| w.canonicalize().ok())
         .is_some_and(|w| repo.join("web/dist").canonicalize().ok().as_deref() == Some(w.as_path()));
     if own_web {
-        let web_dir = repo.join("web");
         let deps_changed = before != after
             && !git(
                 repo,
@@ -120,17 +105,58 @@ pub fn pull_and_build(
                 ],
             )?
             .is_empty();
-        if deps_changed || !web_dir.join("node_modules").exists() {
-            step("building", "Installing the web app's packages");
-            run(npm(&web_dir, &["ci"]))?;
-        }
-        step("building", "Building the web app");
-        run(npm(&web_dir, &["run", "build"]))?;
+        build_web_app(repo, deps_changed, step)?;
     }
     Ok(())
 }
 
+/// Builds the `harn` package in `repo` at whatever revision is checked out
+/// there, returning the built binary's path. Shared by [`pull_and_build`]
+/// and `versions::build_artifact`, which builds a worktree pinned to a
+/// specific revision instead of pulling first.
+pub fn build_cargo(
+    repo: &Path,
+    release: bool,
+    step: &mut dyn FnMut(&str, &str),
+) -> Result<PathBuf> {
+    step("building", "Building harn");
+    let cargo =
+        find_cargo().ok_or_else(|| anyhow!("cargo not found: set CARGO or put it on PATH"))?;
+    let mut build = Command::new(&cargo);
+    build.args(["build", "-p", "harn"]).current_dir(repo);
+    // A toolchain's cargo finds rustc next to it only through PATH.
+    if let Some(dir) = cargo.parent() {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&path));
+        build.env("PATH", std::env::join_paths(dirs)?);
+    }
+    if release {
+        build.arg("--release");
+    }
+    run(build)?;
+    let profile = if release { "release" } else { "debug" };
+    Ok(repo.join("target").join(profile).join("harn"))
+}
+
+/// Builds `repo/web`, installing its packages first when `install_deps` is
+/// set or `node_modules` is missing. Returns `web/dist`.
+pub fn build_web_app(
+    repo: &Path,
+    install_deps: bool,
+    step: &mut dyn FnMut(&str, &str),
+) -> Result<PathBuf> {
+    let web_dir = repo.join("web");
+    if install_deps || !web_dir.join("node_modules").exists() {
+        step("building", "Installing the web app's packages");
+        run(npm(&web_dir, &["ci"]))?;
+    }
+    step("building", "Building the web app");
+    run(npm(&web_dir, &["run", "build"]))?;
+    Ok(web_dir.join("dist"))
+}
+
 /// Replaces this process with a fresh run of the same binary and arguments.
+#[cfg(unix)]
 pub fn restart() -> Result<()> {
     use std::os::unix::process::CommandExt;
     let exe = std::env::current_exe()?;
@@ -138,6 +164,15 @@ pub fn restart() -> Result<()> {
     // Only returns on failure.
     let e = Command::new(exe).args(args).exec();
     Err(e).context("restart")
+}
+
+/// No `exec` outside Unix: run the new binary, wait for it, exit with its code.
+#[cfg(not(unix))]
+pub fn restart() -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let status = Command::new(exe).args(args).status().context("restart")?;
+    std::process::exit(status.code().unwrap_or(1));
 }
 
 fn npm(dir: &Path, args: &[&str]) -> Command {
