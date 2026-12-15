@@ -27,6 +27,52 @@ pub struct Case {
     /// Overrides `harn.toml`'s checks for this case only.
     #[serde(default)]
     pub checks: Option<Vec<String>>,
+    /// Lessons seeded into the project's memory (`memory::add`) before the
+    /// case runs. A case with lessons is run twice: as `name` with the
+    /// memory, then as `name (no memory)` without it.
+    #[serde(default)]
+    pub memory: Vec<String>,
+}
+
+/// Suffix of the report for a memory case's control run.
+pub const NO_MEMORY_SUFFIX: &str = " (no memory)";
+
+/// Sets the project memory for one run and puts the previous file back when
+/// dropped, so an eval never leaves lessons in the user's project.
+struct MemoryGuard {
+    root: PathBuf,
+    original: Option<String>,
+}
+
+impl MemoryGuard {
+    /// Replaces the memory with `lessons`; no lessons means no memory file.
+    fn set(root: &Path, lessons: &[String]) -> Result<Self> {
+        let file = crate::memory::path(root);
+        let original = std::fs::read_to_string(&file).ok();
+        let _ = std::fs::remove_file(&file);
+        let guard = MemoryGuard {
+            root: root.to_path_buf(),
+            original,
+        };
+        for l in lessons {
+            crate::memory::add(root, l)?;
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for MemoryGuard {
+    fn drop(&mut self) {
+        let file = crate::memory::path(&self.root);
+        match &self.original {
+            Some(text) => {
+                let _ = std::fs::write(&file, text);
+            }
+            None => {
+                let _ = std::fs::remove_file(&file);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -96,7 +142,11 @@ pub struct EvalSummary {
 
 impl EvalSummary {
     pub fn all_passed(&self) -> bool {
-        self.reports.iter().all(|r| r.status == Status::Passed)
+        // A "(no memory)" control run is expected to be able to fail.
+        self.reports
+            .iter()
+            .filter(|r| !r.name.ends_with(NO_MEMORY_SUFFIX))
+            .all(|r| r.status == Status::Passed)
     }
 }
 
@@ -110,35 +160,46 @@ pub fn run_suite(cwd: &Path, cases: &[&Case], cfg: &Config, keep: bool) -> Resul
     let mut log = RunLog::create_eval(&root)?;
     let mut reports = Vec::new();
     for case in cases {
-        eprintln!("harn: eval case {}", case.name);
-        let mut case_cfg = cfg.clone();
-        if let Some(checks) = &case.checks {
-            case_cfg.checks = checks.clone();
+        // (report name, lessons to seed; None leaves the memory alone)
+        let mut runs: Vec<(String, Option<&[String]>)> = Vec::new();
+        if case.memory.is_empty() {
+            runs.push((case.name.clone(), None));
+        } else {
+            runs.push((case.name.clone(), Some(&case.memory)));
+            runs.push((format!("{}{NO_MEMORY_SUFFIX}", case.name), Some(&[])));
         }
-        let start = Instant::now();
-        let summary = run::run(cwd, &case.task, &case_cfg, Some(&case.base))?;
-        let duration_ms = start.elapsed().as_millis();
-        if !keep {
-            let wt = git::Worktree {
-                path: summary.worktree.clone(),
-                branch: summary.branch.clone(),
-                base: summary.base.clone(),
+        for (name, lessons) in runs {
+            eprintln!("harn: eval case {name}");
+            let mut case_cfg = cfg.clone();
+            if let Some(checks) = &case.checks {
+                case_cfg.checks = checks.clone();
+            }
+            let _memory = lessons.map(|l| MemoryGuard::set(&root, l)).transpose()?;
+            let start = Instant::now();
+            let summary = run::run(cwd, &case.task, &case_cfg, Some(&case.base))?;
+            let duration_ms = start.elapsed().as_millis();
+            if !keep {
+                let wt = git::Worktree {
+                    path: summary.worktree.clone(),
+                    branch: summary.branch.clone(),
+                    base: summary.base.clone(),
+                };
+                git::remove_worktree(&root, &wt)?;
+            }
+            let report = CaseReport {
+                name,
+                base: case.base.clone(),
+                status: summary.status,
+                attempts: summary.attempts,
+                usage: summary.usage,
+                cost_usd: summary.cost_usd,
+                duration_ms,
+                log: summary.log.clone(),
+                review_rounds: summary.review.as_ref().map(|r| r.round),
             };
-            git::remove_worktree(&root, &wt)?;
+            log.event("case", &report)?;
+            reports.push(report);
         }
-        let report = CaseReport {
-            name: case.name.clone(),
-            base: case.base.clone(),
-            status: summary.status,
-            attempts: summary.attempts,
-            usage: summary.usage,
-            cost_usd: summary.cost_usd,
-            duration_ms,
-            log: summary.log.clone(),
-            review_rounds: summary.review.as_ref().map(|r| r.round),
-        };
-        log.event("case", &report)?;
-        reports.push(report);
     }
     Ok(EvalSummary {
         reports,
@@ -208,6 +269,51 @@ mod tests {
             log: PathBuf::from("log.jsonl"),
             review_rounds,
         }
+    }
+
+    #[test]
+    fn memory_field_is_optional_and_parsed() {
+        let cases = parse(
+            r#"
+[[case]]
+name = "a"
+base = "x"
+task = "t"
+
+[[case]]
+name = "b"
+base = "x"
+task = "t"
+memory = ["one", "two"]
+"#,
+        )
+        .unwrap();
+        assert!(cases[0].memory.is_empty());
+        assert_eq!(cases[1].memory, ["one", "two"]);
+    }
+
+    #[test]
+    fn a_failing_control_run_does_not_fail_the_suite() {
+        let mut off = report("a (no memory)", None);
+        off.status = Status::Failed;
+        let summary = EvalSummary {
+            reports: vec![report("a", None), off],
+            results_log: PathBuf::from("r.jsonl"),
+        };
+        assert!(summary.all_passed());
+    }
+
+    #[test]
+    fn memory_guard_seeds_and_restores_the_previous_file() {
+        let d = tempfile::tempdir().unwrap();
+        crate::memory::add(d.path(), "old").unwrap();
+        {
+            let _g = MemoryGuard::set(d.path(), &["new".to_string()]).unwrap();
+            assert_eq!(crate::memory::render(d.path()), "- new");
+            let _off = MemoryGuard::set(d.path(), &[]).unwrap();
+            assert_eq!(crate::memory::render(d.path()), "");
+        }
+        assert_eq!(crate::memory::render(d.path()), "- old");
     }
 
     #[test]

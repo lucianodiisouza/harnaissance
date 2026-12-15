@@ -22,6 +22,7 @@ pub mod inbox;
 pub mod index;
 pub mod inspect;
 pub mod land;
+pub mod memory;
 pub mod oidc;
 pub mod planner;
 pub mod power;

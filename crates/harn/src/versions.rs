@@ -543,6 +543,7 @@ mod tests {
             base: rev.clone(),
             task: "do nothing".into(),
             checks: Some(vec!["true".into()]),
+            memory: Vec::new(),
         };
 
         let home = tempfile::tempdir().unwrap();
