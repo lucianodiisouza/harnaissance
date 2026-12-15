@@ -409,3 +409,53 @@ fn project_memory_reaches_the_agent_prompt() {
         "{prompt}"
     );
 }
+
+#[test]
+fn retrieval_puts_the_file_the_task_is_about_in_the_context_and_the_log() {
+    let d = setup(&format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_LOG\"\necho fixed > done.txt\necho '{RESULT}'\n"
+    ));
+    let repo = d.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join("src/ledger.rs"),
+        "// reconcile invoices against payments\npub fn reconcile(invoices: &[u32]) -> u32 {\n    invoices.iter().sum()\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/colors.rs"),
+        "pub fn palette() -> Vec<&'static str> {\n    vec![\"red\", \"green\"]\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/network.rs"),
+        "pub fn connect(host: &str) -> bool {\n    !host.is_empty()\n}\n",
+    )
+    .unwrap();
+    sh(&repo, "git add -A && git commit -qm files");
+    let log = d.path().join("agent.log");
+    let out = Command::new(env!("CARGO_BIN_EXE_harn"))
+        .args(["run", "make the reconcile of invoices handle empty input"])
+        .current_dir(&repo)
+        .env("FAKE_LOG", &log)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let runs = sh(&repo, "cat .harn/runs/*.jsonl");
+    let start: serde_json::Value = runs
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|e| e["event"] == "run_start")
+        .unwrap();
+    let retrieved = start["retrieved"].as_array().unwrap();
+    assert_eq!(retrieved[0]["path"], "src/ledger.rs", "{retrieved:?}");
+    assert!(retrieved[0]["score"].as_f64().unwrap() > 0.0);
+    assert!(!retrieved[0]["why"].as_str().unwrap().is_empty());
+    assert!(retrieved.iter().all(|r| r["path"] != "src/colors.rs"));
+    let prompt = std::fs::read_to_string(&log).unwrap();
+    assert!(prompt.contains("<file path=\"src/ledger.rs\">"), "{prompt}");
+}

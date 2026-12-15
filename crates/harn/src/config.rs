@@ -35,6 +35,8 @@ pub struct Config {
     pub board: BoardConfig,
     /// Overrides for the agent catalog (`[catalog.claude] models = [...]`).
     pub catalog: CatalogConfig,
+    /// Related code put in the context pack.
+    pub retrieval: RetrievalConfig,
     /// Near the Claude plan's usage limit, hold new work and finish what is
     /// already running.
     pub limits: Limits,
@@ -217,6 +219,28 @@ impl Default for VerifyConfig {
 impl VerifyConfig {
     pub fn enabled(&self) -> bool {
         self.start.is_some() || self.url.is_some()
+    }
+}
+
+/// `[retrieval]`: the code most related to a card's text is put in the
+/// context pack, ranked from the repository index.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetrievalConfig {
+    pub enabled: bool,
+    /// Total size of the retrieved slices, in bytes.
+    pub max_bytes: usize,
+    /// At most this many files are retrieved.
+    pub max_files: usize,
+}
+
+impl Default for RetrievalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_bytes: 24 * 1024,
+            max_files: 8,
+        }
     }
 }
 
@@ -543,6 +567,7 @@ impl Default for Config {
             autopilot: Autopilot::default(),
             board: BoardConfig::default(),
             catalog: CatalogConfig::default(),
+            retrieval: RetrievalConfig::default(),
             limits: Limits::default(),
             deploy: Deploy::default(),
             env: None,
@@ -1057,6 +1082,18 @@ pub fn allow_local(root: &Path, agent: Option<&str>, rule: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retrieval_defaults_and_parses() {
+        let d = Config::parse("").unwrap().retrieval;
+        assert!(d.enabled);
+        assert_eq!((d.max_bytes, d.max_files), (24 * 1024, 8));
+        let c = Config::parse("[retrieval]\nenabled = false\nmax_bytes = 100\nmax_files = 2\n")
+            .unwrap()
+            .retrieval;
+        assert!(!c.enabled);
+        assert_eq!((c.max_bytes, c.max_files), (100, 2));
+    }
+
     #[test]
     fn default_allow_list_has_read_only_git_and_nothing_that_writes() {
         let tools = AgentConfig::default().allowed_tools;

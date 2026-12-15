@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use crate::config::RetrievalConfig;
 use crate::index::Symbol;
 
 /// Rules files, in order of preference. All that exist are included.
@@ -34,7 +35,21 @@ pub struct Context {
     /// a group's `context_files`), distinct from `files` since they are not
     /// paths inside `dir`.
     pub shared: Vec<String>,
+    /// Slices added because they rank high against the task text.
+    pub retrieved: Vec<Retrieved>,
     pub text: String,
+}
+
+/// A slice of code put in the pack by retrieval, and why.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Retrieved {
+    pub path: PathBuf,
+    pub symbol: Option<String>,
+    pub score: f64,
+    /// The matched task terms.
+    pub why: String,
+    /// Size of the slice in the pack.
+    pub bytes: usize,
 }
 
 /// Builds the pack from files under `dir` (the task's worktree).
@@ -66,6 +81,23 @@ pub fn build_full(
     shared: &[(String, String)],
     memory: Option<&str>,
 ) -> Context {
+    build_retrieving(dir, task, extra, shared, memory, None)
+}
+
+/// Like [`build_full`], then adding the best-ranked slices of the repository
+/// (see [`crate::retrieve`]) after the mentioned files and before the shared
+/// blocks, within `retrieval.max_files` and `retrieval.max_bytes`. Files
+/// already in the pack are not repeated. `None` or a disabled config gives
+/// the same pack as [`build_full`]; any failure means no retrieval.
+pub fn build_retrieving(
+    dir: &Path,
+    task: &str,
+    extra: &[String],
+    shared: &[(String, String)],
+    memory: Option<&str>,
+    retrieval: Option<&RetrievalConfig>,
+) -> Context {
+    let retrieval = retrieval.filter(|r| r.enabled);
     let mut paths: Vec<PathBuf> = RULES_FILES
         .iter()
         .map(PathBuf::from)
@@ -88,7 +120,12 @@ pub fn build_full(
         }
     }
 
-    let index = crate::index::load(dir).unwrap_or_default();
+    let mut index = crate::index::load(dir).unwrap_or_default();
+    if retrieval.is_some() && index.files.is_empty() {
+        if let Ok((fresh, _)) = crate::index::update(dir) {
+            index = fresh;
+        }
+    }
 
     let mut ctx = Context::default();
     let mut memory = memory.filter(|m| !m.trim().is_empty());
@@ -134,6 +171,9 @@ pub fn build_full(
     if let Some(m) = memory.take() {
         push_memory(&mut ctx, m);
     }
+    if let Some(r) = retrieval {
+        retrieve_into(&mut ctx, dir, task, &index, r);
+    }
     for (label, content) in shared {
         let body = truncate(content.clone(), MAX_FILE_BYTES);
         ctx.text.push_str(&format!(
@@ -144,6 +184,61 @@ pub fn build_full(
         ctx.shared.push(label.clone());
     }
     ctx
+}
+
+/// Appends the top-ranked slices to `ctx`, skipping files it already holds.
+fn retrieve_into(
+    ctx: &mut Context,
+    dir: &Path,
+    task: &str,
+    index: &crate::index::Index,
+    cfg: &RetrievalConfig,
+) {
+    let hits = crate::retrieve::rank(index, task, cfg.max_files + ctx.files.len());
+    let mut left = cfg.max_bytes;
+    for hit in hits {
+        if ctx.retrieved.len() >= cfg.max_files || left == 0 {
+            break;
+        }
+        if ctx.files.contains(&hit.path) {
+            continue;
+        }
+        let Some(entry) = index.files.iter().find(|f| f.path == hit.path) else {
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(dir.join(&hit.path)) else {
+            continue;
+        };
+        let content = String::from_utf8_lossy(&bytes).into_owned();
+        let terms: Vec<String> = hit.why.split(", ").map(str::to_string).collect();
+        let mut body = crate::retrieve::slice(&content, entry, &terms)
+            .trim_end()
+            .to_string();
+        if body.len() > left {
+            let mut cut = left;
+            while cut > 0 && !body.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            body.truncate(cut);
+        }
+        if body.is_empty() {
+            continue;
+        }
+        left -= body.len();
+        ctx.text.push_str(&format!(
+            "<file path=\"{}\">\n[retrieved: matches {}]\n{}\n</file>\n",
+            hit.path.display(),
+            hit.why,
+            body
+        ));
+        ctx.retrieved.push(Retrieved {
+            path: hit.path,
+            symbol: hit.symbol.map(|s| s.name),
+            score: hit.score,
+            why: hit.why,
+            bytes: body.len(),
+        });
+    }
 }
 
 /// Truncates `body` to `max_bytes`, at a char boundary, with a marker.
@@ -422,6 +517,94 @@ mod tests {
         let ctx = build(d.path(), "clean up src/lib.rs");
         assert!(ctx.text.contains("fn alpha"));
         assert!(ctx.text.contains("fn beta"));
+    }
+
+    fn retrieval_repo() -> tempfile::TempDir {
+        let d = fixture();
+        let entry = |path: &str, terms: &[(&str, u32)]| crate::index::FileEntry {
+            path: PathBuf::from(path),
+            hash: "x".into(),
+            bytes: 0,
+            lines: 3,
+            symbols: Vec::new(),
+            terms: terms.iter().map(|(t, c)| (t.to_string(), *c)).collect(),
+        };
+        std::fs::write(
+            d.path().join("src/widget.rs"),
+            "fn build() {\n    // widget\n}\n",
+        )
+        .unwrap();
+        std::fs::write(d.path().join("src/other.rs"), "fn other() {}\n").unwrap();
+        write_index(
+            d.path(),
+            &crate::index::Index {
+                files: vec![
+                    entry("src/widget.rs", &[("widget", 3)]),
+                    entry("src/other.rs", &[("other", 2)]),
+                    entry("src/main.rs", &[("widget", 1), ("main", 1)]),
+                ],
+            },
+        );
+        d
+    }
+
+    fn retrieving(d: &Path, task: &str, cfg: &RetrievalConfig) -> Context {
+        build_retrieving(d, task, &[], &[], None, Some(cfg))
+    }
+
+    #[test]
+    fn retrieval_adds_the_relevant_file_labelled_and_skips_included_ones() {
+        let d = retrieval_repo();
+        let cfg = RetrievalConfig::default();
+        let ctx = retrieving(d.path(), "rework the widget", &cfg);
+        let paths: Vec<_> = ctx.retrieved.iter().map(|r| r.path.clone()).collect();
+        assert_eq!(paths[0], PathBuf::from("src/widget.rs"));
+        assert!(!paths.contains(&PathBuf::from("src/other.rs")));
+        assert!(ctx
+            .text
+            .contains("<file path=\"src/widget.rs\">\n[retrieved: matches widget]"));
+        // A file already in the pack is not repeated.
+        let ctx = retrieving(d.path(), "rework the widget in src/widget.rs", &cfg);
+        assert!(ctx
+            .retrieved
+            .iter()
+            .all(|r| r.path != Path::new("src/widget.rs")));
+        assert_eq!(ctx.text.matches("<file path=\"src/widget.rs\">").count(), 1);
+    }
+
+    #[test]
+    fn retrieval_respects_the_size_and_file_caps() {
+        let d = retrieval_repo();
+        let cfg = RetrievalConfig {
+            enabled: true,
+            max_bytes: 10,
+            max_files: 8,
+        };
+        let ctx = retrieving(d.path(), "rework the widget", &cfg);
+        assert!(ctx.retrieved.iter().map(|r| r.bytes).sum::<usize>() <= 10);
+        let cfg = RetrievalConfig {
+            max_files: 1,
+            ..RetrievalConfig::default()
+        };
+        assert_eq!(
+            retrieving(d.path(), "rework the widget", &cfg)
+                .retrieved
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn disabled_retrieval_leaves_the_pack_unchanged() {
+        let d = retrieval_repo();
+        let off = RetrievalConfig {
+            enabled: false,
+            ..RetrievalConfig::default()
+        };
+        let plain = build_full(d.path(), "rework the widget", &[], &[], None);
+        let ctx = retrieving(d.path(), "rework the widget", &off);
+        assert_eq!(ctx.text, plain.text);
+        assert!(ctx.retrieved.is_empty());
     }
 
     #[test]
