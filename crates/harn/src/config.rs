@@ -50,7 +50,9 @@ pub struct Config {
     /// When set, each card's agent and checks run in a container from this
     /// image (`[env]`). Unset: they run on the host.
     pub env: Option<EnvConfig>,
-    /// Where the project brief lives, relative to the repository.
+    /// Repo-relative path of the project brief: what the person already
+    /// decided. Put in every agent's context. An absolute path or one with
+    /// `..` is replaced by the default.
     pub brief: String,
     /// The editor "Open in editor" starts (a program and optional
     /// arguments); unset: `$VISUAL`, then `$EDITOR`.
@@ -471,6 +473,15 @@ pub struct Tracker {
     pub done_state: Option<String>,
 }
 
+/// Where the project brief lives unless `brief` says otherwise.
+pub const DEFAULT_BRIEF: &str = "docs/brief.md";
+
+/// A brief path is repo-relative and stays inside the repo.
+pub fn valid_brief_path(p: &str) -> bool {
+    let path = std::path::Path::new(p);
+    !p.trim().is_empty() && !path.is_absolute() && !path.components().any(|c| c.as_os_str() == "..")
+}
+
 /// A card prefix: empty, or up to 10 letters and digits starting with a letter.
 pub fn valid_prefix(p: &str) -> bool {
     p.is_empty()
@@ -728,12 +739,12 @@ impl Default for Config {
             limits: Limits::default(),
             deploy: Deploy::default(),
             env: None,
-            brief: "docs/brief.md".into(),
             editor: None,
             terminal: None,
             tracker: None,
             role: None,
             local_allow: BTreeMap::new(),
+            brief: DEFAULT_BRIEF.into(),
         }
     }
 }
@@ -778,6 +789,9 @@ impl Config {
         let mut config: Self = toml::from_str(text).context("invalid harn.toml")?;
         if config.agent.kind == AgentKind::Codex && config.agent.command == "claude" {
             config.agent.command = "codex".into();
+        }
+        if !valid_brief_path(&config.brief) {
+            config.brief = DEFAULT_BRIEF.into();
         }
         anyhow::ensure!(config.max_attempts >= 1, "max_attempts must be at least 1");
         check_effort("agent.effort", &config.agent.effort)?;
@@ -1334,6 +1348,17 @@ provider = "openai"
             .retrieval;
         assert!(!c.enabled);
         assert_eq!((c.max_bytes, c.max_files), (100, 2));
+    }
+
+    #[test]
+    fn brief_defaults_and_rejects_unsafe_paths() {
+        assert_eq!(super::Config::parse("").unwrap().brief, "docs/brief.md");
+        let c = super::Config::parse("brief = \"notes/brief.md\"").unwrap();
+        assert_eq!(c.brief, "notes/brief.md");
+        for bad in ["/etc/passwd", "../x.md", "a/../../x.md"] {
+            let c = super::Config::parse(&format!("brief = \"{bad}\"")).unwrap();
+            assert_eq!(c.brief, "docs/brief.md", "{bad}");
+        }
     }
 
     #[test]

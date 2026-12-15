@@ -164,6 +164,9 @@ pub fn system_prompt(
          {role}\n\n\
          The coding agent works in a fresh branch, sees the repository map and the files \
          the task names, and is done when these checks pass:\n{checks}\n\
+         The context may include the project brief: what the person already decided. Read it \
+         before planning; its decisions are settled, so do not contradict them or ask again \
+         about anything it answers. Anything it marks as a placeholder is still open.\n\
          Agent profiles it can be given:\n{agents}\n\
          Other cards already on this board:\n{cards}\n\
          {projects}\
@@ -213,7 +216,7 @@ pub fn plan(
     let mut log = RunLog::create(root, &slug)?;
     index::update(root)?;
     let memory = crate::memory::render(root, context::MAX_MEMORY_BYTES);
-    let ctx = context::build_full(root, request, &[], &[], memory.as_deref());
+    let ctx = context::build_brief(root, request, &[], &[], memory.as_deref(), Some(&cfg.brief));
     log.event(
         "run_start",
         &json!({
@@ -273,6 +276,12 @@ pub fn plan(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_prompt_says_to_read_the_brief_first() {
+        let p = system_prompt(&Config::default(), &[], "CTX", &[], &[]);
+        assert!(p.contains("project brief") && p.contains("do not contradict"));
+    }
+
     use super::*;
 
     #[test]
