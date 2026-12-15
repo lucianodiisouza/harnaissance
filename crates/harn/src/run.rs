@@ -216,7 +216,11 @@ pub fn run_observed(
         .as_ref()
         .map(|r| r.skills.clone())
         .unwrap_or_default();
-    let shared = reg.map(|r| shared_context(r, &root)).unwrap_or_default();
+    let mut shared = reg.map(|r| shared_context(r, &root)).unwrap_or_default();
+    let memory = crate::memory::render(&root);
+    if !memory.is_empty() {
+        shared.push((crate::memory::MEMORY_FILE.to_string(), memory));
+    }
     let ctx = context::build_with(&wt.path, task, &skills, &shared);
     eprintln!("harn: branch {} in {}", wt.branch, wt.path.display());
     if !ctx.files.is_empty() {

@@ -215,3 +215,80 @@ task = "make done.txt say fixed"
     assert!(out.status.success(), "{stdout}");
     assert!(stdout.contains("1/1"), "{stdout}");
 }
+
+/// A fake agent that only does the right thing when its prompt carries the
+/// seeded lesson: the case passes with memory and fails without, and the
+/// report shows both rows.
+#[test]
+fn memory_case_passes_with_the_lesson_and_fails_without_it() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+
+    // The prompt (including the context pack) arrives in argv.
+    let agent = d.path().join("fake-agent");
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in *zebra-rule*) echo zebra > done.txt;; *) echo plain > done.txt;; esac\necho '{RESULT}'\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = [\"grep -q zebra done.txt\"]\n[agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    let base = sh(&repo, "git rev-parse HEAD");
+
+    let suite = d.path().join("suite.toml");
+    std::fs::write(
+        &suite,
+        format!(
+            r#"
+[[case]]
+name = "lesson"
+base = "{base}"
+task = "write done.txt"
+memory = ["follow the zebra-rule: done.txt must say zebra"]
+"#
+        ),
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_harn"))
+        .args([
+            "eval",
+            "--suite",
+            suite.to_str().unwrap(),
+            "--max-attempts",
+            "1",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    // The control run failing does not fail the suite.
+    assert!(out.status.success(), "{stdout}");
+    let rows: Vec<&str> = stdout.lines().collect();
+    let on = rows.iter().find(|l| l.starts_with("lesson ")).unwrap();
+    let off = rows
+        .iter()
+        .find(|l| l.starts_with("lesson (no memory)"))
+        .unwrap();
+    assert!(on.contains("passed"), "{stdout}");
+    assert!(off.contains("failed"), "{stdout}");
+
+    // The eval leaves no memory behind.
+    assert!(!repo.join(".harn/memory.md").exists());
+}
