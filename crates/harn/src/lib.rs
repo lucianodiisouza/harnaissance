@@ -39,6 +39,7 @@ pub mod router;
 pub mod run;
 pub mod runlog;
 pub mod runs;
+pub mod secrets;
 pub mod serve;
 pub mod service;
 pub mod sidebar;

@@ -239,14 +239,14 @@ pub fn home() -> PathBuf {
 /// files under `home`, or a Postgres database when `DATABASE_URL` is set.
 /// `paused`/`set_paused` always use `home`: that is a local worker flag, not
 /// registry state shared across a hosted deployment.
-enum Backend {
+pub(crate) enum Backend {
     File,
     Postgres(Box<Mutex<Client>>),
 }
 
 pub struct Registry {
     home: PathBuf,
-    backend: Backend,
+    pub(crate) backend: Backend,
 }
 
 impl Registry {
@@ -376,6 +376,7 @@ impl Registry {
                     return Ok(false);
                 }
                 write_json(&self.home.join("projects.json"), &all)?;
+                self.remove_secrets_file(id);
                 Ok(true)
             }
             Backend::Postgres(client) => {
