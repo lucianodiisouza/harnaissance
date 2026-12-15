@@ -1,17 +1,205 @@
 import { useEffect, useState } from "react";
-import { api, useAgents } from "./api";
-import { Actions, Button, Card, Choice, CodeBlock, ConfirmButton, Field, FieldError, Input, MoneyInput, Textarea } from "./ui";
+import { api, useAgents, usePoll, type ApproverStatus, type SecretInfo, type SecretsList } from "./api";
+import { ago } from "./format";
+import { useDeploy } from "./Deploy";
+import { Actions, Button, Card, Choice, CodeBlock, ConfirmButton, Field, FieldError, Hint, Input, MoneyInput, Pill, Textarea } from "./ui";
 import "./Config.css";
+
+const VERDICT_TONE: Record<string, "ok" | "bad" | "warn"> = {
+  approved: "ok",
+  refused_scores: "bad",
+  denied_list: "bad",
+  error: "warn",
+};
+
+function ApproverCard({ project }: { project: string }) {
+  const { data: a } = usePoll<ApproverStatus>(`/api/projects/${encodeURIComponent(project)}/approver`, 15000);
+  if (!a) return null;
+  const key = a.keySource === "env" ? "key found in the environment" : a.keySource === "file" ? "key found in harn's home" : "key missing";
+  return (
+    <Card>
+      <h2>
+        Approver <span className="muted">judges tool calls no allow rule covers</span>
+      </h2>
+      <p className="small">
+        <Pill tone={a.on ? "ok" : "neutral"}>{a.on ? "on" : "off"}</Pill> threshold {a.threshold} ·{" "}
+        <span className={a.keyPresent ? "ok" : "bad"}>{key}</span>
+        {a.profiles.length > 0 && <span className="muted"> · overridden by {a.profiles.join(", ")}</span>}
+      </p>
+      {a.on && !a.keyPresent && (
+        <p className="bad small">
+          No OpenRouter key: every call the approver judges will be refused. Set OPENROUTER_API_KEY or store the key in Settings.
+        </p>
+      )}
+      {!a.on && (
+        <>
+          <p className="muted small">Turn it on in harn.toml:</p>
+          <CodeBlock>{`[agent]
+approver = "jev"`}</CodeBlock>
+        </>
+      )}
+      {a.recent.length > 0 && (
+        <div className="agent-list">
+          {a.recent.map((d, i) => (
+            <div key={i} className="agent-item">
+              <Hint text={d.reason || undefined}>
+                <Pill tone={VERDICT_TONE[d.verdict] ?? "neutral"}>{d.verdict}</Pill>
+              </Hint>
+              <code>{d.command}</code>
+              <span className="muted small">
+                {Object.entries(d.scores ?? {})
+                  .map(([k, v]) => `${k} ${v}`)
+                  .join(" · ")}
+                {d.at ? ` · ${new Date(d.at).toLocaleString()}` : ""}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </Card>
+  );
+}
+
+/** Environments and their secrets: names and ages only, values are write-only. */
+function EnvironmentsCard({ project }: { project: string }) {
+  const base = `/api/projects/${encodeURIComponent(project)}/secrets`;
+  const { data, reload } = usePoll<SecretsList>(base, 15000);
+  const [extra, setExtra] = useState<string[]>([]);
+  const [newEnv, setNewEnv] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  if (!data) return null;
+  const names = [...data.environments.map((e) => e.name), ...extra.filter((n) => !data.environments.some((e) => e.name === n))];
+  const run = async (fn: () => Promise<unknown>) => {
+    try {
+      await fn();
+      setError(null);
+      reload();
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+  return (
+    <Card>
+      <h2>
+        Environments <span className="muted">secrets for deploy and verify</span>
+      </h2>
+      <p className="muted small">
+        Secrets are stored outside the repo, in harn's home, and only deploy and verify receive them. A stored value is never
+        shown again: enter a new one to replace it.
+      </p>
+      {names.length === 0 && <p className="muted small">No environments yet.</p>}
+      {names.map((name) => (
+        <EnvironmentBlock
+          key={name}
+          base={base}
+          name={name}
+          secrets={data.environments.find((e) => e.name === name)?.secrets ?? []}
+          run={run}
+          onDropped={() => setExtra((x) => x.filter((n) => n !== name))}
+        />
+      ))}
+      <Actions start>
+        <Input
+          value={newEnv}
+          placeholder="new environment, e.g. staging"
+          onChange={(e) => setNewEnv(e.target.value)}
+        />
+        <Button
+          disabled={!newEnv.trim()}
+          onClick={() => {
+            const n = newEnv.trim();
+            if (!names.includes(n)) setExtra([...extra, n]);
+            setNewEnv("");
+          }}
+        >
+          Add environment
+        </Button>
+      </Actions>
+      {error && <FieldError>{error}</FieldError>}
+    </Card>
+  );
+}
+
+function EnvironmentBlock({
+  base,
+  name,
+  secrets,
+  run,
+  onDropped,
+}: {
+  base: string;
+  name: string;
+  secrets: SecretInfo[];
+  run: (fn: () => Promise<unknown>) => Promise<void>;
+  onDropped: () => void;
+}) {
+  const [secret, setSecret] = useState("");
+  const [value, setValue] = useState("");
+  const url = `${base}/${encodeURIComponent(name)}`;
+  const save = (n: string) =>
+    run(async () => {
+      await api("PUT", `${url}/${encodeURIComponent(n)}`, { value });
+      setSecret("");
+      setValue("");
+    });
+  return (
+    <div className="agent-list">
+      <p>
+        <code>{name}</code>
+      </p>
+      {secrets.map((s) => (
+        <div key={s.name} className="agent-item">
+          <code>{s.name}</code>
+          <span className="muted small">set {ago(s.setAt)}</span>
+          <Button variant="ghost" disabled={!value} onClick={() => save(s.name)}>
+            Replace with the value below
+          </Button>
+          <ConfirmButton
+            label="Remove"
+            question={`Remove ${s.name}?`}
+            onConfirm={() => run(() => api("DELETE", `${url}/${encodeURIComponent(s.name)}`))}
+          />
+        </div>
+      ))}
+      <Actions start>
+        <Input value={secret} placeholder="NAME" onChange={(e) => setSecret(e.target.value.toUpperCase())} />
+        <Input
+          type="password"
+          autoComplete="new-password"
+          value={value}
+          placeholder="value"
+          onChange={(e) => setValue(e.target.value)}
+        />
+        <Button variant="primary" disabled={!secret || !value} onClick={() => save(secret)}>
+          Set secret
+        </Button>
+        <ConfirmButton
+          label="Remove environment"
+          question={`Remove ${name} and its secrets?`}
+          onConfirm={() =>
+            run(async () => {
+              if (secrets.length > 0) await api("DELETE", url);
+              onDropped();
+            })
+          }
+        />
+      </Actions>
+    </div>
+  );
+}
 
 export function ConfigPage({ project, onRemoved }: { project: string; onRemoved: () => void }) {
   const url = `/api/projects/${encodeURIComponent(project)}/config`;
   const [text, setText] = useState<string | null>(null);
+  const [proposed, setProposed] = useState<{ checks: string[]; fixes: string[] } | null>(null);
   const [saved, setSaved] = useState("");
   const [status, setStatus] = useState<{ ok: boolean; msg: string } | null>(null);
   const agents = useAgents(project);
+  const { deploy } = useDeploy(project, 15000);
   const [version, setVersion] = useState(0);
   useEffect(() => {
-    api<{ text: string }>("GET", url).then((r) => {
+    api<{ text: string; proposedChecks?: { checks: string[]; fixes: string[] } | null }>("GET", url).then((r) => {
+      setProposed(r.proposedChecks ?? null);
       setText(r.text);
       setSaved(r.text);
     });
@@ -30,8 +218,32 @@ export function ConfigPage({ project, onRemoved }: { project: string; onRemoved:
     }
   };
 
+  const accept = async () => {
+    try {
+      await api("POST", `${url}/accept`);
+      setStatus({ ok: true, msg: "Checks added to harn.toml." });
+      setVersion((v) => v + 1);
+    } catch (e) {
+      setStatus({ ok: false, msg: (e as Error).message });
+    }
+  };
+
   return (
     <div className="config">
+      {proposed && (
+        <Card>
+          <h2>
+            Proposed checks <span className="muted">this project has none, so autopilot will not merge</span>
+          </h2>
+          <CodeBlock>{[...proposed.checks, ...proposed.fixes.map((f) => `${f}   # fix`)].join("\n")}</CodeBlock>
+          <Actions start>
+            <Button variant="primary" disabled={dirty} onClick={accept}>
+              Accept
+            </Button>
+            {dirty && <span className="muted small">Save or revert the harn.toml edits below first.</span>}
+          </Actions>
+        </Card>
+      )}
       <KnobsForm key={version} project={project} tomlDirty={dirty} onSaved={() => setVersion((v) => v + 1)} />
       <Card>
         <h2>
@@ -92,6 +304,33 @@ model = "sonnet"
 enabled = true                    # the reviewer reads the diff after the checks
 max_rounds = 1`}</CodeBlock>
       </Card>
+      <ApproverCard project={project} />
+      <EnvironmentsCard project={project} />
+      <Card>
+        <h2>
+          Deploy <span className="muted">[deploy] in harn.toml</span>
+        </h2>
+        <p className="muted small">
+          {deploy?.configured ? (
+            <>
+              A deploy command is set and runs <b>{deploy.when === "auto" ? "automatically after each push" : "from the Deploy button on the Overview"}</b>
+              {deploy.held && ", and is held after a failure (Retry or Clear on the Overview)"}. Edit the section in harn.toml above.
+            </>
+          ) : (
+            <>
+              No <code>[deploy]</code> command, so merged code is not deployed by harn. Add one to deploy after a push:
+            </>
+          )}
+        </p>
+        {!deploy?.configured && (
+          <CodeBlock>{`[deploy]
+command = "fly deploy"            # run in the repo root
+when = "manual"                   # "auto": after each push; "manual": the Deploy button
+timeout_minutes = 10
+health_url = "https://app.example.com/health"   # optional, polled until 2xx
+rollback = "fly releases rollback"              # optional, run if the deploy fails`}</CodeBlock>
+        )}
+      </Card>
       <Card>
         <h2>Remove project</h2>
         <p className="muted small">harn forgets this project. The repository and its .harn/ folder stay where they are.</p>
@@ -113,7 +352,7 @@ max_rounds = 1`}</CodeBlock>
 type Knobs = {
   queue: boolean;
   plan: boolean;
-  land: "review" | "merge";
+  land: "review" | "merge" | "pr";
   push: "auto" | "manual" | "off";
   review: boolean;
   maxCostUsd: number;
@@ -125,6 +364,8 @@ type Knobs = {
   goal: string;
   /** How often the goal fires, in minutes. 0 means off. */
   goalEveryMinutes: number;
+  /** Whether the chat asks questions before building. */
+  ask: "auto" | "always" | "never";
 };
 
 /** Autopilot and limits as a form; it writes the same keys into harn.toml. */
@@ -194,13 +435,18 @@ function KnobsForm({ project, tomlDirty, onSaved }: { project: string; tomlDirty
         <Choice
           label="When a card passes"
           value={k.land}
-          onChange={(v) => set({ land: v, review: v === "merge" ? true : k.review })}
+          onChange={(v) => set({ land: v, review: v === "merge" || v === "pr" ? true : k.review })}
           options={[
             { value: "review", label: "Wait in Review", hint: "A person merges or sends it back." },
             {
               value: "merge",
               label: "Merge when approved",
               hint: "Merges into the branch checked out in the repo once the reviewer approves. Needs the reviewer.",
+            },
+            {
+              value: "pr",
+              label: "Open a pull request",
+              hint: "Pushes the branch and opens a GitHub pull request once the reviewer approves. Needs the reviewer and the gh CLI.",
             },
           ]}
         />
@@ -225,6 +471,16 @@ function KnobsForm({ project, tomlDirty, onSaved }: { project: string; tomlDirty
           options={[
             { value: "on", label: "On", hint: "Reads the diff after the checks pass and approves or sends it back." },
             { value: "off", label: "Off", hint: "Cards go to Review as soon as the checks pass." },
+          ]}
+        />
+        <Choice
+          label="Ask before building"
+          value={k.ask ?? "auto"}
+          onChange={(v) => set({ ask: v })}
+          options={[
+            { value: "auto", label: "Auto", hint: "Asks only when open decisions would change the plan." },
+            { value: "always", label: "Always", hint: "Always asks questions before building." },
+            { value: "never", label: "Never", hint: "Never asks; goes straight to the plan." },
           ]}
         />
       </div>

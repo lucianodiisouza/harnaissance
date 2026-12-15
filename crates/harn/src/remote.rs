@@ -126,7 +126,7 @@ pub fn push(root: &Path, remote: &str, checks_: &[String]) -> Result<String> {
                 "{remote}/{branch} moved and its commits conflict with ours; merge them by hand"
             )));
         }
-        let results = checks::run_all(&wt, checks_)?;
+        let results = checks::run_all(&wt, checks_, None)?;
         if !results.iter().all(|r| r.ok) {
             bail!(
                 "{remote}/{branch} moved, and with its commits merged the checks fail:\n{}",
@@ -181,6 +181,9 @@ mod tests {
         commit_all(root, &format!("harn: {file}")).unwrap();
     }
 
+    /// `--git-dir` makes this an explicit bare operation: some setups (e.g.
+    /// `safe.bareRepository = explicit`) refuse a bare repo found only by
+    /// `cwd`.
     fn remote_head(bare: &Path) -> String {
         // `--git-dir` names the bare repo explicitly; newer git's
         // `safe.bareRepository` check otherwise refuses to treat the cwd as

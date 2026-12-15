@@ -4,7 +4,7 @@
 
 This doc evaluates four options, recommends a default, and sketches how harn would make the choice pluggable. No provider is wired in by this card — see [ROADMAP.md](../ROADMAP.md) under "Conversation and mobile".
 
-**Update**: `AuthMode::Proxy` (`crates/harn/src/projects.rs`) now exists for operators who already run `harn serve` behind an authenticating reverse proxy (Tailscale `serve`, Cloudflare Access): it trusts a configurable identity header (`[auth].proxy.header`, e.g. `Tailscale-User-Login`), but only from an IP/CIDR on `[auth].proxy.trustedProxies` — `serve.rs::route` checks this before anything else. For Cloudflare Access specifically, setting `cloudflareTeamDomain` and `cloudflareAudience` also verifies the `Cf-Access-Jwt-Assertion` header's JWT (signature against Cloudflare's published JWKS, audience, expiry) rather than trusting the header's claims unchecked, per Cloudflare's own guidance that the JWT is the real credential. Full per-provider setup instructions (which header name, how to find the team domain and audience) are a separate follow-up; this card only adds the mechanism.
+**Update**: `AuthMode::Proxy` (`crates/harn/src/projects.rs`) now exists for operators who already run `harn serve` behind an authenticating reverse proxy (Tailscale `serve`, Cloudflare Access): it trusts a configurable identity header (`[auth].proxy.header`, e.g. `Tailscale-User-Login`), but only from an IP/CIDR on `[auth].proxy.trustedProxies` — `serve.rs::route` checks this before anything else. For Cloudflare Access specifically, setting `cloudflareTeamDomain` and `cloudflareAudience` also verifies the `Cf-Access-Jwt-Assertion` header's JWT (signature against Cloudflare's published JWKS, audience, expiry) rather than trusting the header's claims unchecked, per Cloudflare's own guidance that the JWT is the real credential. Per-provider setup (GitHub, Google, Authentik, Tailscale, Cloudflare Access: exact settings, env vars and files) is in [auth-providers.md](auth-providers.md).
 
 ## The common problem: harn has zero auth today
 
@@ -42,6 +42,8 @@ Today's code has neither, so **any exposure beyond `localhost` is a regression u
 - **Setup effort on a new machine**: install the `ngrok` binary, `ngrok config add-authtoken ...` (one-time account sign-up), then `ngrok http 7778`. Comparable simplicity to Tailscale for the happy path, but the account step and request quota make it a worse fit for an always-polling board.
 
 ### VPS mode (harn runs on a rented server, not your laptop)
+
+> Step-by-step setup (Caddy TLS, auth, firewall, backups) is in [deploying-vps.md](deploying-vps.md).
 
 This is a different shape of solution: instead of tunneling into a machine that sleeps when you close the lid, you run `harn serve` continuously on a small rented box with a public IP, and reach it directly (ideally behind a reverse proxy with TLS + its own auth) rather than through a tunnel to your own machine at all.
 

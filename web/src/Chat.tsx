@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { api, usePoll } from "./api";
+import { api, usePoll, type Question } from "./api";
+import { ENOUGH, formatAnswers, initial, parseQuestions, suggestionAnswers, type Answer } from "./answers";
 import { ago, tokens, usd } from "./format";
 import { go } from "./App";
 import { Entry, Working, type ChatEntry, type Live } from "./TaskPanel";
@@ -112,7 +113,10 @@ function Start({ project, onStarted }: { project: string; onStarted: (s: Session
         placeholder="Ask harn anything…"
         hint="Enter sends. Shift+Enter for a new line."
         send="Send"
-        onSend={async (t) => onStarted(await api<Session>("POST", `/api/projects/${encodeURIComponent(project)}/sessions`, { text: t }))}
+        project={project}
+        onSend={async (t, extra) =>
+          onStarted(await api<Session>("POST", `/api/projects/${encodeURIComponent(project)}/sessions`, { text: t, ...extra }))
+        }
       />
     </div>
   );
@@ -145,6 +149,9 @@ function Thread({
   if (data && firstCount.current === null) firstCount.current = count;
   const draftSeen = useRef(0);
   const last = data?.entries[count - 1];
+  // Only the latest questions entry nobody has answered yet takes answers.
+  const lastQ = data?.entries.map((e) => e.kind).lastIndexOf("questions") ?? -1;
+  const openAt = lastQ >= 0 && !data!.entries.slice(lastQ + 1).some((e) => e.author === "you") ? lastQ : -1;
   const draft = data?.draft && !(last?.author === "harn" && last.kind === "message" && last.text.startsWith(data.draft)) ? data.draft : null;
   if (draft) draftSeen.current = draft.length;
 
@@ -195,7 +202,20 @@ function Thread({
           atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
         }}
       >
-        {data.entries.map((e, i) => (
+        {data.entries.map((e, i) =>
+          e.kind === "questions" ? (
+            <Questions
+              key={i}
+              qs={parseQuestions(e.meta)}
+              live={i === openAt}
+              busy={busy}
+              onSend={async (t) => {
+                await api("POST", url, { text: t });
+                reload();
+                onChange();
+              }}
+            />
+          ) : (
           <Entry
             key={i}
             e={e}
@@ -207,7 +227,8 @@ function Thread({
                 : undefined
             }
           />
-        ))}
+          ),
+        )}
         {busy && draft ? (
           <Entry
             e={{ author: "harn", kind: "message", text: draft, ts: Date.now() } as ChatEntry}
@@ -227,13 +248,101 @@ function Thread({
         placeholder={busy ? "harn is answering…" : "Reply…"}
         hint="harn continues this conversation where it left off."
         send="Send"
-        onSend={async (t) => {
-          await api("POST", url, { text: t });
+        project={project}
+        onSend={async (t, extra) => {
+          await api("POST", url, { text: t, ...extra });
           reload();
           onChange();
         }}
       />
     </>
+  );
+}
+
+/** The agent's structured questions: option chips, a free-text box, and three ways to answer. */
+function Questions({
+  qs,
+  live,
+  busy,
+  onSend,
+}: {
+  qs: Question[];
+  live: boolean;
+  busy: boolean;
+  onSend: (text: string) => Promise<void>;
+}) {
+  const [answers, setAnswers] = useState<Record<string, Answer>>(() => Object.fromEntries(qs.map((q) => [q.id, initial(q)])));
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  if (qs.length === 0) return null;
+  const off = !live || busy || sending;
+  const get = (q: Question) => answers[q.id] ?? initial(q);
+  const set = (q: Question, a: Answer) => setAnswers({ ...answers, [q.id]: a });
+  const toggle = (q: Question, o: string) => {
+    const a = get(q);
+    const has = a.picked.includes(o);
+    set(q, { ...a, picked: q.multi ? (has ? a.picked.filter((p) => p !== o) : [...a.picked, o]) : has ? [] : [o] });
+  };
+  const send = async (text: string) => {
+    setSending(true);
+    setError(null);
+    try {
+      await onSend(text);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSending(false);
+    }
+  };
+  return (
+    <div className={`questions ${live ? "" : "readonly"}`}>
+      {qs.map((q) => (
+        <div key={q.id} className="question">
+          <p className="question-text">{q.text}</p>
+          {q.why && <p className="question-why muted small">{q.why}</p>}
+          {q.options.length > 0 && (
+            <div className="choice" role={q.multi ? "group" : "radiogroup"} aria-label={q.text}>
+              {q.options.map((o) => (
+                <ChoicePill
+                  key={o}
+                  role={q.multi ? "checkbox" : "radio"}
+                  aria-checked={get(q).picked.includes(o)}
+                  on={get(q).picked.includes(o)}
+                  disabled={off}
+                  onClick={() => toggle(q, o)}
+                >
+                  {o}
+                </ChoicePill>
+              ))}
+            </div>
+          )}
+          {q.free_text && (
+            <input
+              className="question-free"
+              type="text"
+              placeholder="Or write your own…"
+              value={get(q).free}
+              disabled={off}
+              onChange={(ev) => set(q, { ...get(q), free: ev.target.value })}
+            />
+          )}
+        </div>
+      ))}
+      {live && (
+        <div className="question-actions">
+          <button className="btn" disabled={off} onClick={() => send(formatAnswers(qs, answers))}>
+            Send answers
+          </button>
+          <button className="btn" disabled={off} onClick={() => send(suggestionAnswers(qs))}>
+            Go with the suggestions
+          </button>
+          <button className="btn" disabled={off} onClick={() => send(ENOUGH)}>
+            Enough, start
+          </button>
+        </div>
+      )}
+      {error && <p className="question-error">{error}</p>}
+    </div>
   );
 }
 
@@ -246,42 +355,66 @@ function Composer({
   send,
   disabled,
   inputRef,
+  project,
 }: {
   text: string;
   setText: (t: string) => void;
-  onSend: (t: string) => Promise<void>;
+  onSend: (t: string, extra: { ask?: "always" | "never" }) => Promise<void>;
   placeholder: string;
   hint: string;
   send: string;
   disabled?: boolean;
   inputRef?: React.RefObject<HTMLTextAreaElement>;
+  project: string;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Unset by default; a choice applies to the next message only.
+  const [ask, setAsk] = useState<"always" | "never" | null>(null);
+  const [setting, setSetting] = useState<string | null>(null);
+  useEffect(() => {
+    api<{ ask?: string }>("GET", `/api/projects/${encodeURIComponent(project)}/knobs`).then(
+      (k) => setSetting(k.ask ?? null),
+      () => setSetting(null),
+    );
+  }, [project]);
   const go = async () => {
     if (!text.trim() || busy || disabled) return;
     setBusy(true);
     setError(null);
     try {
-      await onSend(text.trim());
+      await onSend(text.trim(), ask ? { ask } : {});
       setText("");
+      setAsk(null);
     } catch (e) {
       setError((e as Error).message);
     } finally {
       setBusy(false);
     }
   };
+  const pick = (v: "always" | "never") => setAsk(ask === v ? null : v);
   return (
-    <ComposerBox
-      inputRef={inputRef}
-      text={text}
-      setText={setText}
-      onSend={go}
-      placeholder={placeholder}
-      hint={hint}
-      error={error}
-      send={send}
-      canSend={!busy && !disabled && !!text.trim()}
-    />
+    <>
+      <div className="choice" role="radiogroup" aria-label="Ask before building">
+        <ChoicePill role="radio" aria-checked={ask === "always"} on={ask === "always"} onClick={() => pick("always")}>
+          Ask first
+        </ChoicePill>
+        <ChoicePill role="radio" aria-checked={ask === "never"} on={ask === "never"} onClick={() => pick("never")}>
+          Just do it
+        </ChoicePill>
+        {!ask && setting && <span className="muted small">Project setting: {setting}</span>}
+      </div>
+      <ComposerBox
+        inputRef={inputRef}
+        text={text}
+        setText={setText}
+        onSend={go}
+        placeholder={placeholder}
+        hint={hint}
+        error={error}
+        send={send}
+        canSend={!busy && !disabled && !!text.trim()}
+      />
+    </>
   );
 }

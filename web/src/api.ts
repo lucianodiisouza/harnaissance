@@ -51,9 +51,34 @@ export type EvalCase = {
   cost_usd: number;
   duration_ms: number;
   log: string;
+  turns?: number;
+  cards?: number;
+  route?: string;
 };
 
-export type EvalRun = { id: string; startedAt: number; cases: EvalCase[] };
+export type RouteStat = {
+  route: string;
+  kind: string;
+  runs: number;
+  first_attempt_pass_rate: number;
+  avg_attempts: number;
+  avg_review_rounds: number;
+  avg_cost_usd: number;
+  avg_duration_ms: number;
+};
+
+export type EvalRegression = { name: string; reasons: string[] };
+
+export type EvalRun = {
+  id: string;
+  startedAt: number;
+  suite: string;
+  harnVersion: string;
+  cases: EvalCase[];
+  /** Id of the earlier run of the same suite on another harn version. */
+  previous: string | null;
+  regressions: EvalRegression[];
+};
 
 export type InboxCheck = { name: string; status: "pass" | "fail" | "error" | "pending" };
 
@@ -101,6 +126,10 @@ export type Task = {
   feedback: string | null;
   /** Notes left while it ran; they send it back to Ready when the run ends. */
   pending?: string | null;
+  /** Paused by a person: in Ready but skipped by the worker until resumed. */
+  paused?: boolean;
+  /** The agent's session id, resumed by the next run. */
+  session?: string | null;
   /** The epic this card is in, or the card the planner split it from. */
   parent: string | null;
   /** Files or folders the planner expects this card to change. */
@@ -111,6 +140,35 @@ export type Task = {
   dependsOn: string[];
   /** 1-based position among this project's Ready cards; null off the Ready column. */
   queuePosition: number | null;
+  /** Automatic land attempts (rebase requeues and retries) since the last passing run. */
+  landAttempts?: number;
+  /** Epoch ms when autopilot retries landing again; absent when not waiting. */
+  landRetryAt?: number | null;
+  /** The GitHub pull request opened for this branch, when autopilot landed it that way (omitted by the server otherwise). */
+  prUrl?: string | null;
+  /** The commit the card landed as, and when (ms). */
+  landedSha?: string | null;
+  landedAt?: number | null;
+  /** GitHub's cached view of the PR; absent when there is none or the lookup failed. */
+  pr?: {
+    title: string;
+    url: string;
+    state: string;
+    mergeable: string;
+    checks: { name: string; conclusion: string }[];
+    checksOk: boolean;
+  } | null;
+};
+
+/** A structured question in a chat `questions` entry (`meta.questions`). */
+export type Question = {
+  id: string;
+  text: string;
+  why?: string;
+  options: string[];
+  suggested?: string;
+  multi: boolean;
+  free_text: boolean;
 };
 
 export type AgentProfile = {
@@ -124,7 +182,7 @@ export type AgentProfile = {
 export type AgentsInfo = {
   agents: AgentProfile[];
   review: { enabled: boolean; agent: string; maxRounds: number };
-  autopilot: { queue: boolean; plan?: boolean; land: "review" | "merge" };
+  autopilot: { queue: boolean; plan?: boolean; land: "review" | "merge" | "pr" };
   maxCostUsd: number;
 };
 
@@ -142,6 +200,16 @@ export type Project = {
   indexed?: { files: number; symbols: number };
 };
 
+export type CatalogEntry = {
+  kind: string;
+  command: string;
+  found: boolean;
+  version: string | null;
+  logged_in: boolean | null;
+  models: string[];
+  effort: { levels: string[]; flag: string } | null;
+};
+
 export type Settings = {
   maxParallel: number;
   dailyBudgetUsd: number;
@@ -151,7 +219,20 @@ export type Settings = {
   digestHour: number;
 };
 
-export type Hold = { kind: "usage_limit" | "budget" | "paused" | "restarting"; reason: string; until: number | null };
+/** A provider and whether its key is set. The key itself never reaches the browser. */
+export type ProviderStatus = {
+  id: string;
+  name: string;
+  set: boolean;
+  /** Milliseconds since the epoch. */
+  setAt: number | null;
+};
+
+export type Hold = {
+  kind: "usage_limit" | "budget" | "paused" | "restarting" | "finish_mode";
+  reason: string;
+  until: number | null;
+};
 
 /** This harn server: its checkout, version, the worker pause and an update in progress. */
 export type ServerInfo = {
@@ -160,6 +241,10 @@ export type ServerInfo = {
   version: string | null;
   dirty: boolean;
   paused: boolean;
+  /** Started with `--insecure-no-auth`: bound beyond loopback, no auth. */
+  insecureNoAuth: boolean;
+  /** This browser reaches harn from the machine it runs on. */
+  local: boolean;
   /** Only cards sent back from Review (or retried) run; nothing is planned. */
   reviewOnly: boolean;
   update: {
@@ -168,6 +253,10 @@ export type ServerInfo = {
     behind: number | null;
     log: string[];
   };
+  /** The manual override of finish mode: forced on/off, or left to the usual detection. */
+  finishOverride: "auto" | "on" | "off";
+  /** Whether `[auth.github]` is set up: the login page can show the button. */
+  githubLoginEnabled: boolean;
 };
 /** What the Claude CLI last said about the plan's usage limit (its rate_limit_event). */
 export type RateLimit = {
@@ -180,6 +269,8 @@ export type RateLimit = {
 
 export type ServerStatus = {
   hold: Hold | null;
+  /** Set while finish mode holds fresh cards back (automatic near the usage limit, or forced on). */
+  finishMode?: (Hold & { projects: { id: string; name: string }[] }) | null;
   /** Only while near or at the limit, and before the window resets. */
   limit?: RateLimit | null;
   spent24h: number;
@@ -189,11 +280,38 @@ export type ServerStatus = {
   reviewOnly?: boolean;
 };
 
+/** What the login page may offer: from the public `GET /api/auth/providers`. */
+export type AuthProviders = {
+  mode: "off" | "password" | "proxy" | "oidc";
+  /** The admin password login: always on when harn itself does the login. */
+  password: boolean;
+  github: boolean;
+  oidc: boolean;
+};
+
+/** The session's CSRF token, kept after a password login and sent on every call. */
+let csrf = sessionStorage.getItem("harn.csrf") ?? "";
+export function setCsrf(token: string) {
+  csrf = token;
+  sessionStorage.setItem("harn.csrf", token);
+}
+
+export const hasCsrf = () => csrf !== "";
+
+/** After a redirect sign-in (SSO, GitHub) the token is not in hand: ask the server for this session's. */
+export async function loadCsrf() {
+  const r = await fetch("/api/auth/session");
+  if (r.ok) setCsrf(((await r.json()) as { csrf: string }).csrf);
+}
+
 /** Calls the harn serve API; throws the server's error message on failure. */
 export async function api<T = unknown>(method: string, url: string, body?: unknown): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (body !== undefined) headers["content-type"] = "application/json";
+  if (csrf) headers["X-CSRF-Token"] = csrf;
   const r = await fetch(url, {
     method,
-    headers: body === undefined ? undefined : { "content-type": "application/json" },
+    headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const json = await r.json().catch(() => ({}));
@@ -306,3 +424,56 @@ export type ProjectOverview = {
   } | null;
   group: { id: string; name: string; root: string | null; contextFiles: string[] } | null;
 };
+
+/** "Add as group": registers every repo under `root` and the group tying them together. */
+export async function addGroup(root: string, name: string | null, repos: string[]): Promise<{ id: string; name: string; projects: Project[] }> {
+  return api("POST", "/api/groups", { root, name, repos });
+}
+
+/** How the last deploy ended (`GET /api/projects/:id/deploy`). */
+export type DeployLast = {
+  started: number;
+  ended: number;
+  ok: boolean;
+  reason: string | null;
+  rolledBack: boolean;
+  sha: string | null;
+  card: string | null;
+  log: string;
+};
+
+export type DeployState = {
+  configured: boolean;
+  when: "auto" | "manual";
+  running: boolean;
+  /** Set by a failed deploy; nothing deploys until Retry or Clear. */
+  held: boolean;
+  last: DeployLast | null;
+  /** The tail of the latest log (the overview's copy omits it). */
+  log?: string | null;
+};
+
+export type ApproverDecision = {
+  command: string;
+  verdict: "approved" | "refused_scores" | "denied_list" | "error" | string;
+  scores: Record<string, number>;
+  reason: string;
+  at: number | null;
+};
+
+export type ApproverStatus = {
+  on: boolean;
+  threshold: number;
+  profiles: string[];
+  keyPresent: boolean;
+  keySource: "env" | "file" | null;
+  recent: ApproverDecision[];
+};
+
+/** A stored secret's name and when it was set. The value never reaches the browser. */
+export type SecretInfo = { name: string; setAt: number };
+
+export type SecretEnvironment = { name: string; secrets: SecretInfo[] };
+
+/** `GET /api/projects/:id/secrets`. */
+export type SecretsList = { environments: SecretEnvironment[] };

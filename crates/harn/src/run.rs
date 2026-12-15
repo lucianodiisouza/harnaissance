@@ -7,14 +7,19 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::agent::{self, ToolCall, Usage};
+use crate::agent::{self, Cancel, ToolCall, Usage};
+use crate::board::{Column, Task};
 use crate::checks;
 use crate::config::Config;
+use crate::container::{self, Container};
 use crate::context;
 use crate::git;
 use crate::index;
+use crate::models;
+use crate::projects::Registry;
 use crate::runlog::RunLog;
 use crate::slug::slugify;
+use crate::verify;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,6 +30,8 @@ pub enum Status {
     Failed,
     /// The agent itself reported an error (not logged in, crashed…).
     AgentError,
+    /// A person stopped the run; the work stays as it was.
+    Stopped,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -49,6 +56,14 @@ pub struct Summary {
     /// (epoch ms), or 0 when the message did not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_limit: Option<u64>,
+    /// The model of the last agent call and why it was chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_reason: Option<String>,
+    /// The agent's session id after the last call, for a later resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 /// The cost cap for this run is spent (`max_cost_usd`, 0 meaning none).
@@ -113,24 +128,107 @@ pub struct Started {
     pub log: PathBuf,
 }
 
+/// Already-read `(label, content)` blocks for the group the project rooted
+/// at `root` belongs to, if any: every file in `context_files` that still
+/// exists under the group's root, labeled by its path there. Missing or
+/// unreadable files are skipped rather than failing the run.
+fn shared_context(reg: &Registry, root: &Path) -> Vec<(String, String)> {
+    let Some(project) = reg
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|p| p.path == root)
+    else {
+        return Vec::new();
+    };
+    let Some(group_root) = project
+        .group_id
+        .as_deref()
+        .and_then(|g| reg.get_group(g).unwrap_or(None))
+        .and_then(|g| g.root.map(|r| (r, g.context_files)))
+    else {
+        return Vec::new();
+    };
+    let (group_root, context_files) = group_root;
+    context_files
+        .iter()
+        .filter_map(|f| {
+            let content = std::fs::read_to_string(group_root.join(f)).ok()?;
+            Some((f.clone(), content))
+        })
+        .collect()
+}
+
+/// How much of a card's spec the approver gets.
+const APPROVER_SPEC_CHARS: usize = 500;
+
+/// The card's title and a short slice of its spec: all of the task the
+/// approver sees.
+fn approver_task(task: &str) -> String {
+    let (title, spec) = task.split_once('\n').unwrap_or((task, ""));
+    let spec: String = spec.trim().chars().take(APPROVER_SPEC_CHARS).collect();
+    if spec.is_empty() {
+        title.to_string()
+    } else {
+        format!("{title}\n\n{spec}")
+    }
+}
+
+/// The decisions the approver hook appended to `path`, in order.
+fn read_decisions(path: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
 /// Runs `task` in the repo containing `cwd`. `base` is the revision the task
 /// branch starts from (defaults to HEAD when `None`). Progress goes to stderr.
 pub fn run(cwd: &Path, task: &str, cfg: &Config, base: Option<&str>) -> Result<Summary> {
-    run_observed(cwd, task, cfg, base, None, &mut |_| {})
+    run_observed(
+        cwd,
+        task,
+        cfg,
+        base,
+        None,
+        None,
+        None,
+        None,
+        None,
+        &mut |_| {},
+    )
 }
 
 /// Like [`run`], calling `on_start` once the branch and run log exist, so a
 /// caller (the board) can link to the run while it happens. With `existing`,
 /// the run continues on that worktree and branch instead of making new ones
-/// (a change request on work already done).
+/// (a change request on work already done). `reg`, when given, is used to
+/// find the group `cwd`'s project belongs to, if any, so the group's shared
+/// context files are included. `card` is the board card behind the task, for
+/// the model choice; without one it is made from the task text.
+#[allow(clippy::too_many_arguments)]
 pub fn run_observed(
     cwd: &Path,
     task: &str,
     cfg: &Config,
     base: Option<&str>,
     existing: Option<&git::Worktree>,
+    reg: Option<&Registry>,
+    card: Option<&Task>,
+    cancel: Option<&Cancel>,
+    steer: Option<&agent::Steer>,
     on_start: &mut dyn FnMut(&Started),
 ) -> Result<Summary> {
+    let made;
+    let card = match card {
+        Some(c) => c,
+        None => {
+            let (title, body) = task.split_once('\n').unwrap_or((task, ""));
+            made = Task::new("", title, body, Column::Ready, 0.0);
+            &made
+        }
+    };
     let root = git::repo_root(cwd)?;
     // The branch is named after the first line, the task's title.
     let slug = slugify(task.lines().next().unwrap_or(task));
@@ -157,17 +255,50 @@ pub fn run_observed(
         .as_ref()
         .map(|r| r.skills.clone())
         .unwrap_or_default();
-    let ctx = context::build_with(&wt.path, task, &skills);
+    let shared = reg.map(|r| shared_context(r, &root)).unwrap_or_default();
+    let memory = crate::memory::render(&root, context::MAX_MEMORY_BYTES);
+    let ctx = context::build_retrieving(
+        &wt.path,
+        task,
+        &skills,
+        &shared,
+        memory.as_deref(),
+        Some(&cfg.retrieval),
+    );
     eprintln!("harn: branch {} in {}", wt.branch, wt.path.display());
     if !ctx.files.is_empty() {
         let names: Vec<String> = ctx.files.iter().map(|p| p.display().to_string()).collect();
         eprintln!("harn: context {}", names.join(", "));
     }
-    let review_cfg = if cfg.review.enabled {
+    if !ctx.retrieved.is_empty() {
+        let names: Vec<String> = ctx
+            .retrieved
+            .iter()
+            .map(|r| format!("{} ({})", r.path.display(), r.why))
+            .collect();
+        eprintln!("harn: retrieved {}", names.join(", "));
+    }
+    if !ctx.shared.is_empty() {
+        eprintln!("harn: shared context {}", ctx.shared.join(", "));
+    }
+    let mut review_cfg = if cfg.review.enabled {
         Some(cfg.for_agent(&cfg.review.agent)?)
     } else {
         None
     };
+    let mut verify_cfg = if cfg.verify.enabled() {
+        Some(cfg.for_agent(&cfg.verify.agent)?)
+    } else {
+        None
+    };
+    // Each agent call gets the key of its own provider, if it names one.
+    for c in review_cfg.iter_mut().chain(verify_cfg.iter_mut()) {
+        c.agent.load_provider_key(reg);
+    }
+    let first = models::choose(cfg, models::Role::Implementer, card, 1);
+    let first_review = review_cfg
+        .as_ref()
+        .map(|r| models::choose(r, models::Role::Reviewer, card, 1));
     log.event(
         "run_start",
         &json!({
@@ -177,13 +308,27 @@ pub fn run_observed(
             "worktree": wt.path,
             "continued": existing.is_some(),
             "context_files": ctx.files,
+            "shared_context_files": ctx.shared,
+            "retrieved": ctx.retrieved,
             "context_bytes": ctx.text.len(),
             "index_md_bytes": map_bytes,
             "checks": cfg.checks,
             "max_attempts": cfg.max_attempts,
             "role": cfg.role.as_ref().map(|r| &r.name),
-            "review": review_cfg.as_ref().map(|r| json!({ "agent": cfg.review.agent, "model": r.agent.model, "max_rounds": cfg.review.max_rounds })),
-            "agent": { "command": cfg.agent.command, "model": cfg.agent.model },
+            "review": review_cfg.as_ref().map(|r| json!({
+                "agent": cfg.review.agent,
+                "model": first_review.as_ref().and_then(|c| c.model.clone()).or(r.agent.model.clone()),
+                "model_tier": first_review.as_ref().and_then(|c| c.tier).map(|t| t.as_str()),
+                "model_reason": first_review.as_ref().map(|c| c.reason.clone()),
+                "max_rounds": cfg.review.max_rounds,
+            })),
+            "agent": {
+                "command": cfg.agent.command,
+                "model": first.model.clone().or(cfg.agent.model.clone()),
+                "model_tier": first.tier.map(|t| t.as_str()),
+                "model_reason": first.reason,
+                "provider": cfg.agent.provider,
+            },
         }),
     )?;
 
@@ -203,14 +348,66 @@ pub fn run_observed(
         error: None,
         review: None,
         usage_limit: None,
+        model: None,
+        model_reason: None,
+        session: None,
     };
+    // With `[env]`, the agent and the checks run in this card's container.
+    // It goes with the run, except across a usage-limit pause that resumes it.
+    let mut guard = ContainerGuard::default();
+    let mut agent_cfg = cfg.agent.clone();
+    agent_cfg.load_provider_key(reg);
+    for c in [Some(&agent_cfg), review_cfg.as_ref().map(|c| &c.agent)]
+        .into_iter()
+        .chain([verify_cfg.as_ref().map(|c| &c.agent)])
+        .flatten()
+    {
+        log.hide(c.provider_env.0.values());
+    }
+    if let Some(env) = &cfg.env {
+        let started = container::available().and_then(|()| {
+            container::start(
+                env,
+                &container::project_key(&root),
+                &wt.branch,
+                &container::name_for(&wt.branch),
+                &wt.path,
+            )
+        });
+        match started {
+            Ok(c) => {
+                agent_cfg.container = Some(c.clone());
+                if let Some(r) = review_cfg.as_mut() {
+                    r.agent.container = Some(c.clone());
+                }
+                guard.container = Some(c);
+            }
+            Err(e) => {
+                summary.error = Some(format!("container: {e:#}"));
+                log.event("run_end", &summary)?;
+                return Ok(summary);
+            }
+        }
+    }
+    let container = guard.container.clone();
     let role_name = cfg
         .role
         .as_ref()
         .map(|r| r.name.clone())
         .unwrap_or_else(|| "implementer".into());
+    let adapter = agent::adapter_for(agent_cfg.kind);
+    for note in [
+        agent::effort_note(&*adapter, &agent_cfg),
+        agent::allowed_tools_note(&*adapter, &agent_cfg),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        log.event("note", &json!({ "text": note }))?;
+    }
     let mut prompt = task.to_string();
-    let mut session: Option<String> = None;
+    // A resumed card continues its agent session.
+    let mut session: Option<String> = steer.and_then(|s| s.session());
     let mut review_rounds = 0;
 
     for attempt in 1..=cfg.max_attempts {
@@ -227,26 +424,85 @@ pub fn run_observed(
             "harn: attempt {attempt}/{}: running {}",
             cfg.max_attempts, cfg.agent.command
         );
-        let req = agent::Request {
-            prompt: &prompt,
-            // The first call carries the context; resumed sessions already have it.
-            system: if session.is_none() { &system } else { "" },
-            resume: session.as_deref(),
+        let approver_log = std::env::temp_dir().join(format!(
+            "harn-approver-{}-{}-{attempt}.jsonl",
+            std::process::id(),
+            log.path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        ));
+        let _ = std::fs::remove_file(&approver_log);
+        let approver_task = approver_task(task);
+        let choice = models::choose(cfg, models::Role::Implementer, card, attempt);
+        if let Some(m) = &choice.model {
+            agent_cfg.model = Some(m.clone());
+        }
+        summary.model = agent_cfg.model.clone();
+        summary.model_reason = Some(choice.reason.clone());
+        let model_event = json!({
+            "model": agent_cfg.model,
+            "model_tier": choice.tier.map(|t| t.as_str()),
+            "model_reason": choice.reason,
+        });
+        // A message sent to the running agent ends a call at a turn boundary;
+        // the next call resumes the session with it, within the same attempt.
+        let res = loop {
+            let req = agent::Request {
+                prompt: &prompt,
+                // The first call carries the context; resumed sessions already have it.
+                system: if session.is_none() { &system } else { "" },
+                resume: session.as_deref(),
+                approver: Some(agent::ApproverRun {
+                    task: &approver_task,
+                    log: &approver_log,
+                }),
+            };
+            // The feed goes to stderr and, line by line, to the run log, so a
+            // dashboard can follow the run while it happens.
+            let res = agent::run_steered(
+                &wt.path,
+                &agent_cfg,
+                &req,
+                &mut |line| {
+                    eprintln!("{line}");
+                    let _ = log.event(
+                        "feed",
+                        &json!({ "attempt": attempt, "role": role_name, "line": line.trim_start() }),
+                    );
+                },
+                cancel,
+                steer,
+            )?;
+            for d in read_decisions(&approver_log) {
+                let mut d = d;
+                d["attempt"] = json!(attempt);
+                let _ = log.event("approver", &d);
+            }
+            let _ = std::fs::remove_file(&approver_log);
+            summary.usage.add(&res.usage);
+            summary.cost_usd += res.total_cost_usd;
+            summary.tools.extend(res.tools.iter().cloned());
+            if res.session_id.is_some() {
+                session = res.session_id.clone();
+            }
+            match &res.steered {
+                Some(msg) if !stopped(cancel) => {
+                    log.event("steer", &json!({ "attempt": attempt, "text": msg }))?;
+                    prompt = msg.clone();
+                }
+                _ => break res,
+            }
         };
-        // The feed goes to stderr and, line by line, to the run log, so a
-        // dashboard can follow the run while it happens.
-        let res = agent::run(&wt.path, &cfg.agent, &req, &mut |line| {
-            eprintln!("{line}");
-            let _ = log.event(
-                "feed",
-                &json!({ "attempt": attempt, "role": role_name, "line": line.trim_start() }),
-            );
-        })?;
-        summary.usage.add(&res.usage);
-        summary.cost_usd += res.total_cost_usd;
-        summary.tools.extend(res.tools.iter().cloned());
-        if res.session_id.is_some() {
-            session = res.session_id.clone();
+        summary.session = session.clone();
+        if stopped(cancel) {
+            summary.status = Status::Stopped;
+            summary.error = Some(STOPPED.into());
+            log.event(
+                "attempt",
+                &json!({ "n": attempt, "agent": res, "checks": [] }),
+            )?;
+            break;
         }
         if res.is_error {
             summary.status = Status::AgentError;
@@ -255,14 +511,23 @@ pub fn run_observed(
                 agent::limit_hit(&res, crate::runlog::now_ms() as u64).map(|r| r.unwrap_or(0));
             log.event(
                 "attempt",
-                &json!({ "n": attempt, "agent": res, "checks": [] }),
+                &json!({ "n": attempt, "agent": res, "checks": [], "model": model_event }),
             )?;
             break;
         }
 
-        let fixes = checks::run_fixes(&wt.path, &cfg.fixes)?;
+        let fixes = checks::run_fixes(&wt.path, &cfg.fixes, container.as_ref())?;
         eprintln!("harn: attempt {attempt}: checking");
-        let results = checks::run_all(&wt.path, &cfg.checks)?;
+        let results = checks::run_all_cancel(&wt.path, &cfg.checks, container.as_ref(), cancel)?;
+        if stopped(cancel) {
+            summary.status = Status::Stopped;
+            summary.error = Some(STOPPED.into());
+            log.event(
+                "attempt",
+                &json!({ "n": attempt, "agent": res, "fixes": fixes, "checks": results, "passed": false, "commit": null }),
+            )?;
+            break;
+        }
         let passed = results.iter().all(|r| r.ok);
         let mut commit = None;
         if passed && git::has_changes(&wt.path)? {
@@ -273,7 +538,7 @@ pub fn run_observed(
         }
         log.event(
             "attempt",
-            &json!({ "n": attempt, "agent": res, "fixes": fixes, "checks": results, "passed": passed, "commit": commit }),
+            &json!({ "n": attempt, "agent": res, "fixes": fixes, "checks": results, "passed": passed, "commit": commit, "model": model_event }),
         )?;
         if let Some(c) = commit {
             summary.commits.push(c);
@@ -284,6 +549,82 @@ pub fn run_observed(
             break;
         }
         if passed {
+            if stopped(cancel) {
+                summary.status = Status::Stopped;
+                summary.error = Some(STOPPED.into());
+                break;
+            }
+            if let Some(vcfg) = &verify_cfg {
+                if over_budget(cfg, summary.cost_usd) {
+                    summary.status = Status::Passed;
+                    summary.error = Some(format!(
+                        "not verified: cost cap reached (${:.2} of ${:.2})",
+                        summary.cost_usd, cfg.max_cost_usd
+                    ));
+                    break;
+                }
+                let env = match cfg.verify.environment.as_deref() {
+                    None => Ok(Default::default()),
+                    Some(name) => match reg {
+                        Some(r) => r.stage_secrets(&root, name),
+                        None => Err(format!("environment \"{name}\": no project registry")),
+                    },
+                };
+                let env = match env {
+                    Ok(e) => e,
+                    Err(why) => {
+                        summary.status = Status::Failed;
+                        summary.error = Some(format!("verification failed: {why}"));
+                        log.event(
+                            "verify",
+                            &json!({ "attempt": attempt, "passed": false, "error": why }),
+                        )?;
+                        break;
+                    }
+                };
+                let hidden: Vec<String> = env.values().cloned().collect();
+                log.hide(&hidden);
+                eprintln!("harn: attempt {attempt}: verifying the running app");
+                let shots = log
+                    .path
+                    .with_extension("shots")
+                    .join(format!("attempt-{attempt}"));
+                let out = verify::verify(
+                    &wt.path,
+                    vcfg,
+                    &cfg.verify,
+                    task,
+                    &shots,
+                    &env,
+                    &mut |line| {
+                        eprintln!("{line}");
+                        let _ = log.event(
+                        "feed",
+                        &json!({ "attempt": attempt, "role": cfg.verify.agent, "line": line.trim_start() }),
+                    );
+                    },
+                )?;
+                summary.usage.add(&out.usage);
+                summary.cost_usd += out.cost_usd;
+                summary.tools.extend(out.tools.iter().cloned());
+                let mut ev = out.event();
+                ev["attempt"] = json!(attempt);
+                crate::secrets::redact_json(&mut ev, &hidden);
+                log.event("verify", &ev)?;
+                if !out.passed() {
+                    eprintln!("harn: attempt {attempt}: verification failed");
+                    if attempt >= cfg.max_attempts {
+                        summary.status = Status::Failed;
+                        summary.error = Some(crate::secrets::redact(
+                            &format!("verification failed: {}", out.summary()),
+                            &hidden,
+                        ));
+                        break;
+                    }
+                    prompt = crate::secrets::redact(&verify::feedback_prompt(&out), &hidden);
+                    continue;
+                }
+            }
             summary.status = Status::Passed;
             let Some(rcfg) = &review_cfg else { break };
             if review_rounds >= cfg.review.max_rounds {
@@ -298,7 +639,26 @@ pub fn run_observed(
             }
             review_rounds += 1;
             eprintln!("harn: attempt {attempt}: review round {review_rounds}");
-            let (verdict, rres) = review(&wt, task, cfg, rcfg, &ctx.text, review_rounds, &mut log)?;
+            let mut rcfg = rcfg.clone();
+            let rc = models::choose(&rcfg, models::Role::Reviewer, card, attempt);
+            if let Some(m) = rc.model {
+                rcfg.agent.model = Some(m);
+            }
+            let (verdict, rres) = review(
+                &wt,
+                task,
+                cfg,
+                &rcfg,
+                &ctx.text,
+                review_rounds,
+                &mut log,
+                cancel,
+            )?;
+            if stopped(cancel) {
+                summary.status = Status::Stopped;
+                summary.error = Some(STOPPED.into());
+                break;
+            }
             summary.usage.add(&rres.usage);
             summary.cost_usd += rres.total_cost_usd;
             summary.tools.extend(rres.tools.iter().cloned());
@@ -318,8 +678,25 @@ pub fn run_observed(
         prompt = retry_prompt(&feedback);
     }
 
+    // A usage-limit pause resumes on this worktree: keep its container.
+    guard.keep = summary.usage_limit.is_some();
     log.event("run_end", &summary)?;
     Ok(summary)
+}
+
+/// Removes the container when the run function ends, however it ends.
+#[derive(Default)]
+struct ContainerGuard {
+    container: Option<Container>,
+    keep: bool,
+}
+
+impl Drop for ContainerGuard {
+    fn drop(&mut self) {
+        if let (Some(c), false) = (&self.container, self.keep) {
+            container::stop(c);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
@@ -373,8 +750,11 @@ pub fn review_system_prompt(rcfg: &Config, task: &str, base: &str, ctx: &str) ->
          {role}\n\n\
          The task given to the implementer:\n<task>\n{task}\n</task>\n\n\
          These checks already passed:\n{checks}\n\
-         See the change with `git diff {base}..HEAD` and read whatever code you need. \
-         Do not edit files.\n\
+         See the change with `git diff {base}...HEAD` (three dots: against the merge base) \
+         and read whatever code you need. Do not edit files.\n\
+         Judge the card's own diff against its base and the task's acceptance criteria. \
+         Being behind main, or an uncommitted merge in the worktree, is not a reason to \
+         request changes: landing merges with the current main and re-runs the checks.\n\
          End your answer with one line: {VERDICT_MARKER} followed by JSON, \
          {{\"verdict\": \"approve\"}} or {{\"verdict\": \"changes\", \"comments\": [\"...\"]}}. \
          Each comment says what is wrong and where (file and symbol), in one or two sentences.\n\n\
@@ -390,7 +770,15 @@ pub fn review_feedback_prompt(comments: &[String]) -> String {
     )
 }
 
+/// The error a stopped run reports.
+pub const STOPPED: &str = "stopped by you";
+
+fn stopped(cancel: Option<&Cancel>) -> bool {
+    cancel.is_some_and(Cancel::is_set)
+}
+
 /// Runs the reviewer agent once on the worktree and logs a `review` event.
+#[allow(clippy::too_many_arguments)]
 fn review(
     wt: &git::Worktree,
     task: &str,
@@ -399,6 +787,7 @@ fn review(
     ctx: &str,
     round: u32,
     log: &mut RunLog,
+    cancel: Option<&Cancel>,
 ) -> Result<(ReviewOutcome, agent::AgentResult)> {
     let role = &cfg.review.agent;
     let system = review_system_prompt(rcfg, task, &wt.base, ctx);
@@ -406,14 +795,21 @@ fn review(
         prompt: "Review the change on this branch.",
         system: &system,
         resume: None,
+        approver: None,
     };
-    let res = agent::run(&wt.path, &rcfg.agent, &req, &mut |line| {
-        eprintln!("{line}");
-        let _ = log.event(
-            "feed",
-            &json!({ "round": round, "role": role, "line": line.trim_start() }),
-        );
-    })?;
+    let res = agent::run_cancel(
+        &wt.path,
+        &rcfg.agent,
+        &req,
+        &mut |line| {
+            eprintln!("{line}");
+            let _ = log.event(
+                "feed",
+                &json!({ "round": round, "role": role, "line": line.trim_start() }),
+            );
+        },
+        cancel,
+    )?;
     let (verdict, comments) = if res.is_error {
         (
             Verdict::Unknown,
@@ -468,6 +864,7 @@ pub fn render(s: &Summary) -> String {
         Status::Passed => "passed",
         Status::Failed => "failed",
         Status::AgentError => "agent error",
+        Status::Stopped => "stopped",
     };
     let mut out = format!(
         "status:   {status}\nattempts: {}\ntokens:   {} (in {}, out {}, cache write {}, cache read {})\ncost:     ${:.4}\nbranch:   {}\nworktree: {}\n",
@@ -497,6 +894,24 @@ pub fn render(s: &Summary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reviewer_diffs_from_the_merge_base_and_ignores_staleness() {
+        let cfg = Config::parse("").unwrap();
+        let p = review_system_prompt(&cfg, "do it", "abc123", "");
+        assert!(p.contains("git diff abc123...HEAD"));
+        assert!(p.contains("Being behind main"));
+        assert!(p.contains("uncommitted merge"));
+    }
+
+    #[test]
+    fn the_approver_gets_the_title_and_a_slice_of_the_spec() {
+        assert_eq!(approver_task("Fix it"), "Fix it");
+        let long = format!("Fix it\n\n{}", "x".repeat(900));
+        let t = approver_task(&long);
+        assert!(t.starts_with("Fix it\n\nxxx"));
+        assert_eq!(t.chars().count(), "Fix it\n\n".len() + 500);
+    }
 
     #[test]
     fn commit_message_has_title_and_trailers() {
@@ -572,6 +987,9 @@ mod tests {
             error: None,
             review: None,
             usage_limit: None,
+            model: None,
+            model_reason: None,
+            session: None,
         };
         assert!(render(&s).contains("tools:    Bash 2, Edit 1 (1 failed)\n"));
         assert!(!render(&Summary {

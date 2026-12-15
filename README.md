@@ -72,6 +72,8 @@ With `sandbox = true` the agent's shell runs in Claude Code's sandbox, passed wi
 
 When `harn` itself runs inside a Claude Code session (`CLAUDECODE` is set), it removes `CLAUDECODE` and every `CLAUDE_*` variable from the agent's environment, so `claude` starts the way it does in your terminal instead of inheriting the parent session's ids, messaging socket or bare mode. `ANTHROPIC_*` is left alone. List any `CLAUDE_*` you need to keep in `keep_env`.
 
+**No checks, no automatic merge.** A project whose `harn.toml` has no `checks` never merges or opens a pull request on its own: a passed card stays in Review with a note saying so (a person can still merge it). When such a card reaches Review, harn looks at the project again; if it now finds a stack, it stores the proposed `checks` and `fixes` in `.harn/proposed-checks.json` and the Config tab shows them with an Accept button, which writes them into `harn.toml` and keeps its other keys. With autopilot on, the proposal is applied at once and a note on the card lists the checks.
+
 ## Run log
 
 Each run writes `.harn/runs/<unix-ms>-<slug>.jsonl` with `run_start`, one `attempt` per try (agent usage and cost, each check's result and compressed errors, commit) and `run_end` (the summary). `.harn/` is added to `.git/info/exclude`, so it never shows up in `git status`.
@@ -98,6 +100,18 @@ task = "Add a --max-attempts ..." # the task text
 
 Each case writes one line to `.harn/evals/<unix-ms>.jsonl`; the command exits 1 if any case did not pass.
 
+### Benchmark
+
+```sh
+harn eval --suite bench
+```
+
+`evals/bench.toml` is the second suite: 12 realistic cases (Rust, TypeScript web, Python, a three-card plan with `depends_on`, two parallel cards that conflict on one file, a flaky test and a failing web build), each on a small fixture repository in `evals/fixtures/<case>/` with its own `harn.toml`. A case passes when its `pass` command succeeds in the finished repository. Cases whose `requires` program (`python3`, `npm`, `cargo`) is missing are skipped.
+
+It runs real agents, so it costs real money: roughly the price of a dozen small cards, a few dollars on a Sonnet-class model, and `npm` cases need network for `npm install`. Run a few cases with `--case <NAME>`.
+
+To add a case, copy a fixture folder to `evals/fixtures/<name>/` (a tiny repo with its own `harn.toml` and `checks`), then add a `[[case]]` to `evals/bench.toml` with `name`, `fixture`, `request` (or `cards`, each `{ id, request, depends_on }`), `pass`, `requires` and `timeout_secs`. The `pass` command may only use `sh`, `cargo`, `python3` and `npm`, and it must fail on the untouched fixture; `cargo test --test bench_suite_files` checks both.
+
 ## `harn index`
 
 ```sh
@@ -108,11 +122,24 @@ Builds or updates a hash index of the repository at `.harn/index.json`: for ever
 
 It also renders a compact markdown map from that index to `.harn/index.md`, one line per file (path, line count and symbols, test helpers under `mod tests` dropped, capped at 40 symbols). `harn run` regenerates this map for the task's worktree before the first attempt and includes it in the context pack right after the rules files, so the agent stops exploring the repo with `cat`, `ls` and `grep` to find things the map already shows.
 
+### Retrieval
+
+`harn run` also puts the code most related to the card's text in the context pack, after the files the task names and before shared blocks. It ranks the files of the index by BM25 on the terms stored in `.harn/index.json` (no embeddings, no network), and packs the matching symbols of each (or the head of the file when none match), each wrapped as `<file path="...">` with a `[retrieved: matches ...]` line. Files already in the pack are not repeated. The run log's `run_start` event has a `retrieved` list with each slice's `path`, `symbol`, `score`, matched terms (`why`) and `bytes`. If the index cannot be built, nothing is retrieved and the run goes on.
+
+```toml
+[retrieval]
+enabled = true     # false: the pack is the same as without retrieval
+max_bytes = 24576  # total size of the retrieved slices
+max_files = 8
+```
+
 ## Board (`harn serve` + `web/`)
 
 The web app is where you organize and run the work. `harn serve` manages several projects (git repositories); each has its own kanban board, and an "All projects" board shows every card together.
 
 **Adding a project** starts from the git repositories harn finds in the usual code folders (`~/code`, `~/dev`, `~/Developer`, `~/projects`, `~/Documents/projects` and the like, two levels deep), most recently touched first. Search them, browse folders, paste a path, or drop a folder from the Finder; a dropped folder is matched by name, since browsers don't hand over its path. Picking one looks inside before anything is written: the stacks it can check (Rust, Node, Python and Go, at the root or one folder down, with the package manager from the lockfile), the rules files agents will read (`AGENTS.md`, `CLAUDE.md`, `INDEX.md`), and the number of files. Without a `harn.toml` it proposes one with those checks, which you edit before adding; a repository's own `harn.toml` is kept as it is. Adding writes it and builds the repository map (`.harn/index.md`), so the first card doesn't wait for it. No model is called.
+
+**Starting a new project** from an empty folder: `POST /api/projects/start` with `{ parent, name, description?, kind?, github?: { enabled, private } }`. harn creates `parent/<slug of name>` (`parent` defaults to `~/Documents/projects`, and is created if missing), runs `git init -b main`, writes `README.md` and, when a description is given, an `AGENTS.md` from it, writes `harn.toml` (from the stacks it finds), makes the first commit (with a fallback identity when git has none) and registers the project. Existing files in the folder are never overwritten or deleted. It refuses with a 400 a folder inside another git repository or one that is already a project. With a description it also creates a Backlog card "Set up the project", whose spec asks for a working skeleton, an `AGENTS.md` with the rules, and the build, lint and test commands as `checks` in `harn.toml`; the response carries it as `task`. With `github.enabled` it also runs `gh repo create <name> --private|--public --source . --remote origin` (private by default); if `gh` is missing, not logged in or fails, the local project is still created and the response has `githubError`.
 
 | Column | What happens |
 |---|---|
@@ -161,10 +188,10 @@ max_cost_usd = 3          # stop a card once its runs cost this much (0: no cap)
 [autopilot]
 queue = true              # cards the planner wrote, and their subtasks, go straight to Ready
 plan = true               # when Ready runs dry, plan the next Backlog card by priority (one at a time; needs queue; never an epic)
-land = "merge"            # merge a card on its own once checks pass and the reviewer approves
+land = "merge"            # "merge": merge a card on its own once checks pass and the reviewer approves; "pr": open a GitHub pull request instead
 
 [review]
-enabled = true            # required by land = "merge": harn merges only what the reviewer approved
+enabled = true            # required by land = "merge" and "pr": harn lands only what the reviewer approved
 
 [agent]
 timeout_minutes = 45      # stop one agent call after this long (0: never)
@@ -175,6 +202,8 @@ With `plan = true` the Backlog is the to-do list: whenever a worker slot is free
 
 `land = "merge"` merges into the branch checked out in the repository. To review the night's work in the morning, check out an integration branch (say `harn/integration`) before you leave and merge that one yourself.
 
+`land = "pr"` pushes the card's branch to `origin` and opens a pull request with the `gh` CLI (log in with `gh auth login`) instead of merging. The card stays in Review with a link to the PR, and its branch is kept. When the PR is merged on GitHub, harn notices (it checks every minute) and moves the card to Done. Reviewing the PR happens on GitHub.
+
 Limits that keep it safe to leave running:
 
 - **Budget for 24 hours** (Settings): once agents spent this much across all projects, no new card starts until older spending rolls off. Running cards finish. Spending is recorded in `~/.harn/spend.jsonl`.
@@ -182,6 +211,25 @@ Limits that keep it safe to leave running:
 - **Restarts**: on autopilot, a card that was running when the server stopped goes back to Ready; otherwise it goes to Failed for a person to look at.
 
 The board shows an Autopilot chip on projects that have it, and whatever is holding the worker back.
+
+## Deploys
+
+A project can tell harn how to put merged code live. Without a `[deploy]` section nothing changes: harn never deploys.
+
+```toml
+[deploy]
+command = "fly deploy"                 # shell command, run in the repository root (or "ssh host ./deploy.sh")
+when = "manual"                        # "manual" (default): the Deploy button; "auto": after each successful push
+timeout_minutes = 10                   # the command and the health check get this long in total (default 10, at least 1)
+health_url = "https://app.example.com/health"   # optional: polled with `curl -fsS` until it answers 2xx
+rollback = "fly releases rollback"     # optional: shell command run when the deploy fails
+```
+
+- **`command`**: without it nothing deploys. Output goes to a log under `.harn/deploys/`.
+- **`when = "auto"`**: a deploy starts after a merged card is pushed (right after the merge when `push = "off"`; with `push = "manual"` it waits for the Push button). **`"manual"`**: the project Overview shows a Deploy button.
+- **`health_url`** needs `curl` on the PATH. **`rollback`** runs only when the deploy fails.
+- **One at a time, held after a failure.** A failed deploy holds the project: no deploy (auto or manual) starts until you press Retry or Clear on the Overview, which shows "Deploy failed" with the reason and the log. A push notification is sent.
+- **In the web app.** The Overview shows the latest deploy (running, succeeded or failed, when, its log); a Done card that triggered it shows the status and the log. Config explains the section.
 
 ## Running `harn serve` as a service
 
@@ -297,6 +345,198 @@ Two roles are built in:
 - **reviewer**: with `[review] enabled`, after the checks pass it reads the diff and approves or sends comments back to the implementer, up to `max_rounds`. Its verdict shows on the card in Review.
 
 From Review you can also send the card back with a comment; the agent continues on the same branch. On the command line: `harn run --agent web "task"`.
+
+### Effort and the catalog
+
+`effort` (`low`, `medium` or `high`) sets reasoning effort in `[agent]` or in a profile, which overrides `[agent]`. harn passes it in the CLI's own way: `--effort <level>` for Claude, `-c model_reasoning_effort="<level>"` for Codex. An adapter with no such setting ignores it, and the run log gets one `note` event saying so.
+
+```toml
+[agent]
+effort = "medium"
+
+[agents.hard]
+effort = "high"
+```
+
+The catalog (`harn::catalog::detect`) lists, for each agent CLI, whether it is on PATH, its `--version`, whether it is logged in (`null` when the CLI has no status command that is free of side effects), its models and its effort levels. It only runs `--version` and a status subcommand; it never starts an agent session. `[catalog.<kind>] models = [...]` replaces the built-in model list for `claude` or `codex`:
+
+```toml
+[catalog.codex]
+models = ["gpt-5-codex"]
+```
+
+## Isolated environments
+
+With an `[env]` section, each card's agent and checks run inside a docker container instead of on your machine. Without it nothing changes and docker is never called. harn shells out to the `docker` CLI; it needs a reachable daemon (see the setup notes below).
+
+```toml
+[env]
+image = "harn-env:latest"                 # required: the image the card's container starts from
+# devcontainer = ".devcontainer/devcontainer.json"  # planned; harn.toml fails to parse with it today
+services = "docker-compose.harn.yml"      # optional: compose file with postgres, redis...
+cache = ["/root/.cargo/registry", "/root/.npm"]   # optional: absolute dirs kept between cards
+```
+
+| Key | Meaning |
+|---|---|
+| `image` | The docker image. It must hold the toolchain your `checks` use and the agent CLI (`claude`). harn does not build it: build or pull it yourself. |
+| `devcontainer` | Path of a `devcontainer.json`, for projects that already describe their environment that way. **Not supported yet, and rejected today**: harn.toml does not accept unknown keys, so setting `devcontainer` makes the file fail to parse. Leave it out until the code supports it. |
+| `services` | A compose file, relative to the repository (resolved inside the card's worktree). Brought up for each card with `docker compose up -d --wait`; the card's container joins its network, so it reaches `postgres` or `redis` by service name. |
+| `cache` | Absolute paths inside the container (cargo registry, npm cache, pip cache). Each is a named docker volume, `harn-cache-<project>-<dir>`, shared by all of the project's cards. |
+
+A complete `harn.toml`:
+
+```toml
+checks = ["cargo build", "cargo test"]
+max_attempts = 3
+
+[agent]
+command = "claude"
+permission_mode = "acceptEdits"
+allowed_tools = ["Bash(cargo *)", "Bash(git status *)", "Bash(git diff *)"]
+
+[env]
+image = "harn-env:latest"
+services = "docker-compose.harn.yml"
+cache = ["/root/.cargo/registry", "/root/.npm"]
+```
+
+```yaml
+# docker-compose.harn.yml: the card's own database. No fixed host ports.
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: dev
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      retries: 15
+```
+
+`up --wait` needs health checks to know a service is ready, so give each service one. The checks reach it as `db:5432`.
+
+A minimal image with a Rust toolchain, Node and the agent CLI (build it with `docker build -t harn-env:latest .` in a folder holding this file):
+
+```dockerfile
+FROM rust:1-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates curl \
+    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && npm install -g @anthropic-ai/claude-code \
+    && rm -rf /var/lib/apt/lists/*
+```
+
+Swap the base image for your stack (`python:3.12-bookworm`, `node:20-bookworm`...). `git` must be inside, since the agent and checks work in a git worktree.
+
+### Where the worktree and the checks run
+
+harn starts one container per card (`docker run -d ... sleep infinity`, named `harn-<branch>`), mounts the card's worktree at the **same absolute path** inside it, and runs the agent and each check with `docker exec` there. File changes land in the worktree on the host, so the diff, the commit and the merge work as usual. The git directory is reached through the worktree's own `.git` file, which points at the repository's path on the host; for git commands inside the container to work the repository must be reachable at the same path too, which the same-path mount of the worktree does not cover by itself.
+
+### Credentials
+
+harn never reads, stores or forwards your Claude credentials; that rule does not change with containers. The agent in the container is the `claude` CLI you installed in the image, and it needs a login of its own. The decision is to give it **your own CLI config directory** (`~/.claude`) by bind-mounting it into the container, read-only where the CLI can work that way, rather than copying tokens into the image or passing them as environment variables. The trade-off:
+
+- The container (and so any command the agent runs in it) can read your login. Anything that escapes the container, or a malicious dependency a check installs, can use it. A card in a container is isolated from your files and processes, not from your credentials.
+- Read-only keeps the agent from changing the config, but the CLI writes session state and refreshes tokens there, so a fully read-only mount can make it fail. Where it does, mount it read-write, or use a separate login for a dedicated machine.
+- Never put the login in the image: images get pushed and shared.
+
+> **Current limit.** `[env]` cannot authenticate the agent yet. harn's container start mounts only the worktree and the cache volumes; it does not mount `~/.claude` (nor support `devcontainer`), and it has no setting for extra mounts. The `claude` inside a card's container therefore starts without a login, and cards that use `[env]` will not get a working agent until harn adds that mount. The mount described above is the intended design, not current behavior.
+
+### Networks, ports and clean-up
+
+- **Per-card networks.** With `services`, each card gets its own compose project, `harn-<project>-<slug>`, and so its own network (`<project>_default`). Two cards running at once each have their own `db`; their ports never collide, because services are reached by name inside that network and not through host ports. Your own local postgres on 5432 is not touched, and a service that does publish a port may bind a free local port of your choosing without affecting other cards.
+- **When things are removed.** The container and the card's compose project, with its volumes (`down -v`), are removed when the run ends, when the card lands (merged) or is discarded, and for any leftover found at server start, such as after a crash. A card paused by a usage limit and resumed has its container replaced by a fresh one.
+- **The shared cache survives.** The `cache` volumes are named per project, not per card, and are never removed by harn. That is the point (the second card does not download crates again). Delete one yourself when it grows or goes stale: `docker volume ls --filter name=harn-cache-` and `docker volume rm <name>`.
+
+### macOS setup
+
+Any engine that gives you a `docker` CLI and a daemon works. The worktrees live under your repository's `.harn/worktrees/`, so that folder must be shared with the engine's VM.
+
+| Engine | Install and start | File sharing |
+|---|---|---|
+| Docker Desktop | `brew install --cask docker`, then open Docker once. | Settings → Resources → File sharing. Your home folder (`/Users`) is shared by default; add the folder if your repositories live elsewhere, such as an external disk. |
+| OrbStack | `brew install --cask orbstack`, then open it once. | Your home folder is shared automatically at the same path. Nothing to configure for repositories under `/Users/<you>`. |
+| Colima | `brew install colima docker`, then `colima start`. | Colima mounts your home folder (read-only by default in some versions): start it with `colima start --mount-type virtiofs --mount $HOME:w`, or add `--mount /path:w` for a folder outside home. The mount must be writable, since the agent edits the worktree. |
+
+Check that harn can use it:
+
+```sh
+docker version --format '{{.Server.Version}}'
+```
+
+A version number means the daemon is reachable; harn runs this same command before starting a card and fails the card with the error if it does not answer. If a card's container starts but the agent sees an empty worktree, the folder is not shared with the VM: add it as above.
+
+On a VPS, see [docs/deploying-vps.md](docs/deploying-vps.md#running-cards-in-containers).
+
+## Products with several repos
+
+A product that spans several repositories (an API, a web app, a shared library) is a **group**: a name, the projects in it, and optionally a `root` folder above them. A project is in at most one group. Create one, or move a project in or out, from a project's menu in the sidebar; groups are listed by `GET /api/groups`, each with its member projects and its spend over 24 hours. Removing a group only clears the membership: the projects and their cards stay.
+
+- **Shared context files.** The group's context files (`AGENTS.md`, `CLAUDE.md` and the like, looked for under its `root` and editable per group) are given to the agents of every member project, so the rules of the product are written once.
+- **Cross-repo `depends_on`.** A card can depend on a card of another project in the same group, by number. It waits in Ready until that card is Done, as it does for a card of its own board; if the other card fails, it says so.
+- **The combined board.** Open a group's "Combined board" in the sidebar (`#/g/<groupId>`): the cards of every member project in one board, each with a chip naming its project. A Project filter narrows it to one member. The bar above shows the group's total spend over 24 hours and each member's own. Each project's own board (`#/p/<projectId>`) works as before.
+
+Out of scope, on purpose:
+
+- No atomic commits across repos: each card has its own branch in its own repository, and lands on its own.
+- No group-wide merge or pull request: merge each card from its project.
+- A card cannot move to another project; create it again where it belongs.
+
+## The approver (Jev)
+
+By default a tool call that no allow rule covers is refused: nobody is there to approve it. With `approver = "jev"` in `[agent]` (or in one `[agents.<name>]` profile, which overrides the base), harn asks [Jev](https://typesafe.ai), TypeSafe AI's classifier, before refusing. It is off unless you turn it on, and works with Claude Code runs (it is a `PermissionRequest` hook that points at harn itself, merged into the same `--settings` as the sandbox).
+
+- **What is sent, and to whom.** For each shell command that would be refused: the command, the project's directory path, and the card's title with about 500 characters of its spec. The request goes to Jev through OpenRouter (`openrouter.ai`). Tool output, file contents and the conversation are never sent.
+- **The deny list runs first and never leaves the machine.** Commands that use `sudo`, a shell (`sh -c`, `bash`), `eval`, cloud and deploy tools (`terraform`, `kubectl`, `aws`, ...), `git push`, `rm -rf` and the like, or command substitution, are refused without a request.
+- **The threshold.** Jev scores each command from 0 to 1 on whether it is `reversible` and whether it serves the task. The call is approved only when every score is at least `approver_threshold` (default `0.9`). An error, a timeout (8 s) or a malformed reply refuses.
+- **How to opt in.** Set `approver = "jev"` and put an OpenRouter key in the `OPENROUTER_API_KEY` environment variable of the process that runs harn, or in the file `openrouter.key` in harn's home folder. The key is never read from harn.toml and harn never writes it anywhere.
+- **Cost.** About US$0.00002 per judged call.
+- **What you see.** Every decision (command, scores, verdict, latency, cost) is an `approver` event in the run log. A refused call shows on the card under "Blocked by permissions" as `Jev: reversible 0.45 · serves_task 0.09`, `blocked by harn's deny list` or `Jev unavailable`; approved calls are listed in a note below.
+
+```toml
+[agent]
+approver = "jev"
+approver_threshold = 0.9
+```
+
+### The approver and auto mode
+
+**Under `permission_mode = "auto"` the approver is never consulted.** Measured on 2026-12-15 with Claude Code 2.1.332 and a real OpenRouter key:
+
+- The ignored test in `crates/harn/tests/approver_fake_jev.rs` asks the real `claude` to run `cd sub && git status` under `--permission-mode auto`. The call ran, and the `PermissionRequest` hook was called 0 times: the auto-mode classifier allowed it itself.
+- On real cards with `approver = "jev"`, auto mode refused 4 calls (for example `claude --version; ...` and a `for ... git cat-file` loop), and the run logs held 0 `approver` events. Auto-mode refusals do not reach the hook.
+
+So with `permission_mode = "auto"` the approver neither helps nor costs anything. It only judges calls in a permission mode that would otherwise prompt (for example `default`). The other tests in that file prove harn's side with a fake agent (`--permission-mode auto` and the hook go out in the same `--settings`; the hook approves a call no allow rule covers and refuses a deny-list call). To re-check against a newer CLI, run the ignored test; it prints whether the hook was called, with what verdict, and whether the call ran:
+
+```sh
+OPENROUTER_API_KEY=... cargo test -p harn --test approver_fake_jev -- --ignored --nocapture
+```
+
+**Recommended for unattended runs:**
+
+| Setting | Value | Why |
+|---|---|---|
+| `permission_mode` | `"auto"` | The classifier decides each action without a person; with `acceptEdits`, any shell call outside the allow list is refused. |
+| `allowed_tools` | A narrow list (`Bash(cargo *)`, `Read`...); widen it for harmless commands that auto mode keeps refusing | Allowed calls never wait on a model, and the list is the only gate on models without the classifier (haiku). With auto mode this is the way to get fewer refusals, since the approver is not consulted. |
+| `sandbox` | `true` | It bounds where the shell writes and what it reaches, whatever any approver says. It is the one control that does not depend on a model's judgment. |
+| `approver` | `"off"` with `permission_mode = "auto"`; `"jev"` only in a mode that would otherwise prompt (such as `default`) | Under auto mode it is never called. Elsewhere it adds a paid, networked judge; its deny list and threshold still apply, but it is not a substitute for the sandbox. |
+
+**To opt in:**
+
+1. Set `approver = "jev"` in `[agent]` (or in one `[agents.<name>]` profile) in `harn.toml`.
+2. Put the key in the `OPENROUTER_API_KEY` environment variable of the process that runs harn, or in the file `openrouter.key` in harn's home folder (`~/.harn`, or `HARN_HOME`). Never in `harn.toml`.
+3. Keep `sandbox = true`.
+4. Read the decisions: in the run log (`.harn/runs/*.jsonl`, `approver` events) and on the card ("Blocked by permissions", plus a note listing approved calls).
+
+## Security
+
+`harn serve` can run agents with this machine's Claude login, git push keys and any configured API keys, so anyone who can send it a request controls them. With authentication off (the default, `[auth] mode = "off"` in settings), it relies on two guards:
+
+- Every request's `Host` header, and the `Origin` header of any `POST`/`PUT`/`PATCH`/`DELETE`, must name the server itself (the bound address, or `localhost`/`127.0.0.1`/`[::1]` with the bound port when bound to loopback); anything else gets `403`. This stops CSRF from a page in your browser and DNS rebinding from a hostile site. With a login or trusted-proxy mode on, this check is off (the session, CSRF token or proxy identity is the guard, and the Host may be a public name).
+- With authentication off, `harn serve` refuses to bind to anything but `127.0.0.1`/`localhost`/`::1` unless you pass `--insecure-no-auth`, which also makes it print a loud, repeated warning to stderr while it runs that way, and shows a red banner in the web app.
+
+To reach the board from another machine, turn on the login or trusted-proxy mode, or put an authenticated proxy in front of a loopback bind (Tailscale, Cloudflare Access, or Caddy with basic auth), rather than exposing `harn serve` directly.
 
 ## Development
 

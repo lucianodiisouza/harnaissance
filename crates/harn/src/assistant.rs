@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::board::{new_id, valid_id, ChatEntry, Column, Task};
+use crate::board::{new_id, valid_id, ChatEntry, Column, Kind, Task};
 use crate::config::{Config, READ_ONLY_TOOLS};
 use crate::runlog::now_ms;
 
@@ -41,10 +41,35 @@ pub struct Session {
     pub is_goal: bool,
 }
 
+/// The most questions one `ask` keeps.
+pub const MAX_QUESTIONS: usize = 5;
+
+/// One clarifying question the assistant puts to the person.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Question {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub why: Option<String>,
+    #[serde(default)]
+    pub options: Vec<String>,
+    /// One of `options`.
+    #[serde(default)]
+    pub suggested: Option<String>,
+    #[serde(default)]
+    pub multi: bool,
+    #[serde(default)]
+    pub free_text: bool,
+}
+
 /// Something the assistant asks harn to do on the board.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "lowercase")]
 pub enum Action {
+    /// Questions for the person, answered through the next message.
+    Ask { questions: Vec<Question> },
     /// A new card, in Backlog unless `column` is `ready`.
     Create {
         title: String,
@@ -57,6 +82,16 @@ pub enum Action {
         /// 0 (P0, urgent) to 3 (P3, low); P2 when left out.
         #[serde(default)]
         priority: Option<u8>,
+        /// `epic` groups cards and never runs; it must be in Backlog.
+        #[serde(default)]
+        kind: Option<Kind>,
+        /// An existing card id, or the title of a card created earlier in the
+        /// same answer.
+        #[serde(default)]
+        parent: Option<String>,
+        /// Cards that must be Done first: ids or earlier titles.
+        #[serde(default, rename = "dependsOn")]
+        depends_on: Vec<String>,
     },
     /// Changes a Backlog, Ready or Failed card.
     Edit {
@@ -74,6 +109,8 @@ pub enum Action {
     Move { id: String, column: Column },
     /// Sends a Backlog card to the planner.
     Plan { id: String },
+    /// Saves the confirmed scope as the project brief, through a card.
+    Brief { content: String },
 }
 
 pub struct Sessions {
@@ -212,11 +249,43 @@ pub fn split_reply(text: &str) -> (String, Vec<Action>) {
         return (text.trim().to_string(), Vec::new());
     };
     let rest = &text[i + ACTIONS_MARKER.len()..];
-    let actions = match (rest.find('['), rest.rfind(']')) {
+    let items: Vec<serde_json::Value> = match (rest.find('['), rest.rfind(']')) {
         (Some(a), Some(b)) if b > a => serde_json::from_str(&rest[a..=b]).unwrap_or_default(),
         _ => Vec::new(),
     };
+    let actions = items
+        .into_iter()
+        .filter_map(|v| serde_json::from_value::<Action>(v).ok())
+        .filter_map(|a| match a {
+            Action::Ask { questions } => {
+                let questions = clean_questions(questions);
+                (!questions.is_empty()).then_some(Action::Ask { questions })
+            }
+            other => Some(other),
+        })
+        .collect();
     (text[..i].trim().to_string(), actions)
+}
+
+/// Keeps the usable questions: an id and a text, no repeated id, a suggestion
+/// that is one of the options, at most `MAX_QUESTIONS`.
+fn clean_questions(questions: Vec<Question>) -> Vec<Question> {
+    let mut out: Vec<Question> = Vec::new();
+    for mut q in questions {
+        q.id = q.id.trim().to_string();
+        q.text = q.text.trim().to_string();
+        if q.id.is_empty() || q.text.is_empty() || out.iter().any(|o| o.id == q.id) {
+            continue;
+        }
+        if q.suggested.as_ref().is_some_and(|s| !q.options.contains(s)) {
+            q.suggested = None;
+        }
+        out.push(q);
+        if out.len() == MAX_QUESTIONS {
+            break;
+        }
+    }
+    out
 }
 
 /// The assistant's agent config: the project's base agent, read-only.
@@ -357,6 +426,15 @@ pub fn system_prompt(project: &str, cfg: &Config, max_parallel: u32, snapshot: &
             .map(|(n, p)| format!("\n- `{n}`: {}", p.description))
             .collect()
     };
+    let setup = if cfg.checks.is_empty() {
+        "This project has no checks yet. The first card you write for new work must be a \
+         checks setup card: it picks the stack's build, lint and test commands and writes \
+         them as `checks` (and `fixes` if the stack has a formatter) in harn.toml. Every \
+         other card in that answer lists the setup card in `dependsOn`, so no agent builds \
+         on a project without checks.\n"
+    } else {
+        ""
+    };
     format!(
         "You are harn, the orchestrator of coding agents for the project \"{project}\". You talk \
          with the person who runs it, about its board: what is running, what is stuck, what it \
@@ -369,12 +447,37 @@ pub fn system_prompt(project: &str, cfg: &Config, max_parallel: u32, snapshot: &
          spec. Agent roles for cards: {roles}\n\n\
          To change the board, end your answer with one line: {ACTIONS_MARKER} followed by a \
          JSON array. Each item is one of:\n\
-         {{\"do\": \"create\", \"title\": \"...\", \"body\": \"...\", \"agent\": null, \"column\": \"backlog\", \"priority\": 2}}\n\
+         {{\"do\": \"create\", \"title\": \"...\", \"body\": \"...\", \"agent\": null, \"column\": \"backlog\", \"priority\": 2, \"kind\": \"task\", \"parent\": null, \"dependsOn\": []}}\n\
          {{\"do\": \"edit\", \"id\": \"...\", \"title\": \"...\", \"body\": \"...\", \"agent\": \"...\", \"priority\": 1}}\n\
          {{\"do\": \"move\", \"id\": \"...\", \"column\": \"ready\"}}  (backlog or ready only)\n\
          {{\"do\": \"plan\", \"id\": \"...\"}}  (backlog cards)\n\
+         {{\"do\": \"brief\", \"content\": \"# Brief\\n...\"}}  (the whole brief, in markdown)\n\
+         {{\"do\": \"ask\", \"questions\": [{{\"id\": \"hosting\", \"text\": \"Where will it be hosted?\", \"why\": \"It decides the build setup.\", \"options\": [\"Vercel\", \"Netlify\"], \"suggested\": \"Vercel\", \"multi\": false, \"free_text\": true}}]}}  (at most 5 questions; `suggested` is one of `options`)\n\
+         Ask when open decisions would change the plan (stack, hosting, providers, style, what \
+         content exists). Do not ask for scoped tasks or for things that can be a placeholder. \
+         Ask in short rounds, the highest-impact questions first, each with a suggestion and a \
+         one-line `why`. Stop asking as soon as no remaining answer would change the plan; then \
+         end with a short scope summary and ask the person to confirm before creating cards. \
+         Never mix an `ask` with board changes in one answer.\n\
+         Send the `brief` action only after the person has confirmed a scope summary, never \
+         for guesses. Its `content` is the complete brief and replaces the file (default \
+         `{brief}`): start from the current brief if one is shown below and keep the decisions \
+         that still hold. Use the sections Audience, Stack, Hosting, Providers, Style, Out of \
+         scope and Placeholders; put what is still unknown under Placeholders. A card writes \
+         the file; you never do.\n\
+         `kind` is `task` (default) or `epic`; `parent` and `dependsOn` name an existing card id \
+         or the exact title of a card created earlier in the same answer.\n\
          Priority goes from 0 (P0, urgent) to 3 (P3, low); agents take Ready cards by \
          priority, then from the top. Leave it out unless the person gives one.\n\
+         Tell a scoped task from a product-sized request. A scoped task fits one agent run: \
+         create it as a card. A product-sized request (a new product, a new feature area, an \
+         empty or unfamiliar repository, such as \"make a landing page for my course\") must \
+         not become one big spec: either (a) create one card in Backlog and follow it with a \
+         `plan` action for it, so the planner splits it, or (b) create an epic \
+         (`kind: epic`, in Backlog) and its child cards with `parent` set to the epic's title, \
+         ordering them with `dependsOn`. Never put one big spec in Ready. An epic never runs \
+         and is never in Ready.\n\
+         {setup}\
          Only act when the person asks for it or agrees. Put new cards in Ready only when they \
          ask for the work to start. A card's title is one imperative line under 70 characters. \
          Its body is a full spec, because an agent works from it alone. {spec}\n\
@@ -386,12 +489,30 @@ pub fn system_prompt(project: &str, cfg: &Config, max_parallel: u32, snapshot: &
          refer to cards by title.\n\n\
          The board now:{snapshot}",
         spec = crate::board::SPEC_FORMAT,
+        setup = setup,
+        brief = cfg.brief,
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brief_action_parses_and_the_prompt_says_when_to_send_it() {
+        let (_, a) = split_reply("ok\nACTIONS: [{\"do\": \"brief\", \"content\": \"# B\"}]");
+        assert_eq!(
+            a,
+            vec![Action::Brief {
+                content: "# B".into()
+            }]
+        );
+        let p = system_prompt("p", &Config::default(), 1, "");
+        assert!(p.contains("\"do\": \"brief\""), "{p}");
+        assert!(p.contains("only after the person has confirmed a scope summary"));
+        assert!(p.contains("Placeholders"));
+        assert!(p.contains("docs/brief.md"));
+    }
 
     #[test]
     fn the_chat_reads_without_subagents_and_streams() {
@@ -401,6 +522,137 @@ mod tests {
         assert!(args.contains("--include-partial-messages"), "{args}");
         assert!(args.contains("--strict-mcp-config"), "{args}");
         assert_eq!(agent_config(&c).agent.extra_args, c.agent.extra_args);
+    }
+
+    #[test]
+    fn the_checks_setup_rule_appears_only_without_checks() {
+        let mut cfg = Config::default();
+        assert!(!system_prompt("p", &cfg, 1, "").contains("checks setup card"));
+        cfg.checks.clear();
+        let p = system_prompt("p", &cfg, 1, "");
+        assert!(p.contains("checks setup card"), "{p}");
+        assert!(p.contains("`dependsOn`"));
+    }
+
+    #[test]
+    fn create_parses_kind_parent_and_depends_on() {
+        let (_, a) = split_reply(
+            "x\nACTIONS: [{\"do\":\"create\",\"title\":\"E\",\"kind\":\"epic\"},\
+             {\"do\":\"create\",\"title\":\"B\",\"parent\":\"E\",\"dependsOn\":[\"A\"]}]",
+        );
+        assert_eq!(a.len(), 2);
+        assert!(matches!(
+            &a[0],
+            Action::Create {
+                kind: Some(Kind::Epic),
+                ..
+            }
+        ));
+        match &a[1] {
+            Action::Create {
+                kind,
+                parent,
+                depends_on,
+                ..
+            } => {
+                assert!(kind.is_none());
+                assert_eq!(parent.as_deref(), Some("E"));
+                assert_eq!(depends_on, &["A".to_string()]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_prompt_routes_product_requests() {
+        let p = system_prompt("p", &Config::default(), 2, "");
+        assert!(p.contains("product-sized"));
+        assert!(p.contains("`plan` action"));
+        assert!(p.contains("kind: epic"));
+        assert!(p.contains("Never put one big spec in Ready"));
+        assert!(p.contains("\"dependsOn\": []"));
+    }
+
+    #[test]
+    fn the_prompt_documents_ask() {
+        let p = system_prompt("p", &Config::default(), 2, "");
+        assert!(p.contains("\"do\": \"ask\""));
+        assert!(p.contains("confirm before creating cards"));
+    }
+
+    fn ask(items: &str) -> Vec<Action> {
+        split_reply(&format!("x\nACTIONS: [{items}]")).1
+    }
+
+    #[test]
+    fn ask_parses_with_defaults() {
+        let a = ask(
+            "{\"do\":\"ask\",\"questions\":[{\"id\":\"h\",\"text\":\"Where?\",\"why\":\"Build\",\
+             \"options\":[\"A\",\"B\"],\"suggested\":\"B\",\"multi\":true,\"free_text\":true},\
+             {\"id\":\"s\",\"text\":\"Style?\"}]}",
+        );
+        let [Action::Ask { questions }] = a.as_slice() else {
+            panic!("{a:?}")
+        };
+        assert_eq!(questions.len(), 2);
+        assert_eq!(questions[0].suggested.as_deref(), Some("B"));
+        assert!(questions[0].multi && questions[0].free_text);
+        assert!(questions[1].options.is_empty() && !questions[1].multi);
+    }
+
+    #[test]
+    fn malformed_items_do_not_drop_the_good_ones() {
+        let a = ask(
+            "{\"do\":\"nope\"},{\"do\":\"create\",\"title\":\"A\"},5,\
+             {\"do\":\"ask\",\"questions\":[{\"id\":\"\",\"text\":\"x\"},{\"id\":\"a\",\"text\":\"\"},\
+             {\"id\":\"b\",\"text\":\"ok\"}]},{\"do\":\"ask\",\"questions\":[{\"id\":\"\",\"text\":\"\"}]}",
+        );
+        assert_eq!(a.len(), 2);
+        assert!(matches!(&a[0], Action::Create { title, .. } if title == "A"));
+        assert!(
+            matches!(&a[1], Action::Ask { questions } if questions.len() == 1 && questions[0].id == "b")
+        );
+    }
+
+    #[test]
+    fn a_bad_suggestion_is_dropped_alone() {
+        let a = ask(
+            "{\"do\":\"ask\",\"questions\":[{\"id\":\"a\",\"text\":\"t\",\"options\":[\"x\"],\"suggested\":\"y\"}]}",
+        );
+        let [Action::Ask { questions }] = a.as_slice() else {
+            panic!("{a:?}")
+        };
+        assert_eq!(questions[0].suggested, None);
+        assert_eq!(questions[0].options, ["x"]);
+    }
+
+    #[test]
+    fn ask_keeps_five_questions_and_unique_ids() {
+        let qs: Vec<String> = (0..8)
+            .map(|i| format!("{{\"id\":\"q{}\",\"text\":\"t\"}}", i % 7))
+            .collect();
+        let a = ask(&format!(
+            "{{\"do\":\"ask\",\"questions\":[{}]}}",
+            qs.join(",")
+        ));
+        let [Action::Ask { questions }] = a.as_slice() else {
+            panic!("{a:?}")
+        };
+        let ids: Vec<&str> = questions.iter().map(|q| q.id.as_str()).collect();
+        assert_eq!(ids, ["q0", "q1", "q2", "q3", "q4"]);
+        let dup = ask("{\"do\":\"ask\",\"questions\":[{\"id\":\"a\",\"text\":\"1\"},{\"id\":\"a\",\"text\":\"2\"}]}");
+        assert!(
+            matches!(&dup[0], Action::Ask { questions } if questions.len() == 1 && questions[0].text == "1")
+        );
+    }
+
+    #[test]
+    fn an_ask_can_sit_next_to_a_create() {
+        let a = ask(
+            "{\"do\":\"ask\",\"questions\":[{\"id\":\"a\",\"text\":\"t\"}]},{\"do\":\"create\",\"title\":\"A\"}",
+        );
+        assert!(matches!(&a[0], Action::Ask { .. }));
+        assert!(matches!(&a[1], Action::Create { .. }));
     }
 
     #[test]

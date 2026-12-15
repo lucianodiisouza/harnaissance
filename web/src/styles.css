@@ -64,6 +64,10 @@ h2 code.muted { margin-left: auto; }
 .limit-banner.reached b { color: var(--bad); }
 .limit-banner.near { background: var(--warn-bg); border-color: var(--warn-border); }
 .limit-banner.near b { color: var(--warn); }
+.limit-banner.finishing { background: var(--info-bg); border-color: var(--info-border); }
+.limit-banner.finishing b { color: var(--info); }
+.limit-banner .limit-nudge { flex-basis: 100%; color: var(--text-soft); font-size: var(--text-xs); }
+.limit-banner .limit-nudge::before { content: none !important; }
 .page-head { display: flex; align-items: center; gap: var(--sp-14); flex-wrap: wrap; margin-bottom: var(--sp-18); }
 .crumbs { flex-basis: 100%; display: flex; gap: var(--sp-6); margin-bottom: calc(var(--sp-10) * -1); color: var(--faint); font-size: var(--text-xs); font-weight: var(--weight-medium); }
 .crumbs span + span::before { content: "/"; margin-right: var(--sp-6); color: var(--fill-strong); }

@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use harn::config::Config;
@@ -46,9 +46,19 @@ enum Command {
         /// Override `review.enabled` from harn.toml for this run.
         #[arg(long, value_name = "BOOL")]
         review: Option<bool>,
+        /// Run every case once per route (an agent profile), repeatable, and
+        /// compare them.
+        #[arg(long = "route", value_name = "NAME")]
+        route: Vec<String>,
     },
     /// Build or update the repository's hash index.
     Index,
+    /// Hooks called by the agent CLI, not by people.
+    #[command(hide = true)]
+    Hook {
+        #[command(subcommand)]
+        action: HookAction,
+    },
     /// Serve the board: HTTP API plus a worker that runs Ready tasks.
     Serve {
         /// Address to listen on.
@@ -57,12 +67,26 @@ enum Command {
         /// Serve the built web app from this directory (e.g. web/dist).
         #[arg(long, value_name = "DIR")]
         web: Option<std::path::PathBuf>,
+        /// Allow binding to a non-loopback address despite having no
+        /// authentication yet. Logs a loud warning on every start.
+        #[arg(long)]
+        insecure_no_auth: bool,
     },
+    /// Swap the installed `current` version back to `previous` and restart
+    /// the service. Fails when there is no previous version.
+    Rollback,
     /// Install or remove `harn serve` as an OS-managed background service.
     Service {
         #[command(subcommand)]
         action: ServiceAction,
     },
+}
+
+#[derive(Subcommand)]
+enum HookAction {
+    /// Claude Code's `PermissionRequest` hook: reads the request on stdin,
+    /// prints the allow decision only when the approver approves.
+    Permission,
 }
 
 #[derive(Subcommand)]
@@ -112,6 +136,7 @@ fn main() -> Result<()> {
             max_attempts,
             keep,
             review,
+            route,
         } => {
             let cwd = std::env::current_dir()?;
             let root = harn::git::repo_root(&cwd)?;
@@ -121,18 +146,41 @@ fn main() -> Result<()> {
             }
             apply_review_override(&mut config, review);
             let suite_path = suite.unwrap_or_else(|| eval::DEFAULT_SUITE.to_string());
-            let suite_path_buf = std::path::Path::new(&suite_path);
-            let resolved = if suite_path_buf.is_absolute() {
-                suite_path_buf.to_path_buf()
-            } else {
-                root.join(suite_path_buf)
-            };
+            let resolved = harn::bench::resolve_suite(&root, &suite_path);
+            let text = std::fs::read_to_string(&resolved)
+                .with_context(|| resolved.display().to_string())?;
+            if harn::bench::is_bench(&text) {
+                let cases =
+                    harn::bench::parse(&text).with_context(|| resolved.display().to_string())?;
+                let selected = harn::bench::filter(&cases, &case)?;
+                let name = resolved
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let summary = harn::bench::run_suite(&cwd, &name, &selected, &config)?;
+                print!("{}", harn::bench::render(&summary));
+                if !summary.all_passed() {
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
             let cases = eval::load(&resolved)?;
             let selected = eval::filter(&cases, &case)?;
-            let summary = eval::run_suite(&cwd, &selected, &config, keep)?;
+            let summary = eval::run_suite_routes(&cwd, &selected, &config, keep, &route)?;
             print!("{}", eval::render(&summary));
             if !summary.all_passed() {
                 std::process::exit(1);
+            }
+            Ok(())
+        }
+        Command::Hook {
+            action: HookAction::Permission,
+        } => {
+            // Always exit 0: no output leaves the call denied.
+            let mut input = String::new();
+            let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
+            if let Some(out) = harn::approver::hook_permission(&input) {
+                println!("{out}");
             }
             Ok(())
         }
@@ -150,7 +198,11 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
-        Command::Serve { addr, web } => {
+        Command::Serve {
+            addr,
+            web,
+            insecure_no_auth,
+        } => {
             // Checks and agents inherit this PATH; launchd's has no cargo.
             let path = std::env::var_os("PATH");
             let cargo = harn::update::find_cargo();
@@ -161,7 +213,27 @@ fn main() -> Result<()> {
                 );
                 std::env::set_var("PATH", p);
             }
-            harn::serve::serve(&addr, harn::projects::home(), web)
+            // An installed version carries its own web app next to the binary.
+            let web = web.or_else(|| {
+                let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+                let dist = exe.parent()?.join("web/dist");
+                dist.is_dir().then_some(dist)
+            });
+            harn::serve::serve(&addr, harn::projects::home(), web, insecure_no_auth)
+        }
+        Command::Rollback => {
+            let home = harn::projects::home();
+            let harn::versions::Outcome::Swapped { version } = harn::versions::rollback(&home)?
+            else {
+                unreachable!("rollback only swaps or fails");
+            };
+            println!("Rolled back to {version}.");
+            if harn::service::restart(&harn::service::user_home()?)? {
+                println!("harn service restarted.");
+            } else {
+                println!("No harn service is installed: restart `harn serve` to use it.");
+            }
+            Ok(())
         }
         Command::Service { action } => {
             let user_home = harn::service::user_home()?;
@@ -236,7 +308,9 @@ mod tests {
                     Command::Run { max_attempts, .. } => max_attempts,
                     Command::Eval { .. }
                     | Command::Index
+                    | Command::Hook { .. }
                     | Command::Serve { .. }
+                    | Command::Rollback
                     | Command::Service { .. } => None,
                 })
                 .unwrap(),
@@ -253,6 +327,7 @@ mod tests {
             max_attempts,
             keep,
             review,
+            route,
         } = cli.command
         else {
             panic!("expected Eval");
@@ -262,6 +337,7 @@ mod tests {
         assert_eq!(max_attempts, None);
         assert!(!keep);
         assert_eq!(review, None);
+        assert!(route.is_empty());
     }
 
     #[test]
@@ -280,6 +356,10 @@ mod tests {
             "--keep",
             "--review",
             "true",
+            "--route",
+            "a",
+            "--route",
+            "b",
         ])
         .unwrap();
         let Command::Eval {
@@ -288,6 +368,7 @@ mod tests {
             max_attempts,
             keep,
             review,
+            route,
         } = cli.command
         else {
             panic!("expected Eval");
@@ -297,6 +378,25 @@ mod tests {
         assert_eq!(max_attempts, Some(2));
         assert!(keep);
         assert_eq!(review, Some(true));
+        assert_eq!(route, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn eval_takes_a_suite_name() {
+        let cli = parse(&["harn", "eval", "--suite", "bench"]).unwrap();
+        let Command::Eval { suite, .. } = cli.command else {
+            panic!("expected Eval");
+        };
+        assert_eq!(suite, Some("bench".to_string()));
+    }
+
+    #[test]
+    fn rollback_takes_no_arguments() {
+        assert!(matches!(
+            parse(&["harn", "rollback"]).unwrap().command,
+            Command::Rollback
+        ));
+        assert!(parse(&["harn", "rollback", "x"]).is_err());
     }
 
     #[test]

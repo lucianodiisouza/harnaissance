@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { PickRepo } from "./PickRepo";
-import { api, useAgents, usePoll, type Column, type Priority, type Project, type ServerInfo, type Settings, type Task } from "./api";
+import { addGroup, api, useAgents, usePoll, type CatalogEntry, type Column, type Priority, type Project, type ProviderStatus, type ServerInfo, type Settings, type Task } from "./api";
 import { cardRef, PRIORITIES } from "./cards";
-import { Actions, Button, Choice, CodeBlock, ErrorBlock, Field, FieldError, Form, FormSep, Hint, Input, List, Modal, MoneyInput, Picker, Textarea } from "./ui";
+import { ago } from "./format";
+import { Actions, Button, Choice, CodeBlock, ConfirmButton, ErrorBlock, Field, FieldError, Form, FormSep, Hint, Input, List, Modal, MoneyInput, Picker, Pill, Textarea } from "./ui";
 import { subscribeToPush, unsubscribeFromPush } from "./push";
 import "./Dialogs.css";
 
@@ -138,11 +139,115 @@ const count = (n: number, one: string, many = one + "s") => `${n.toLocaleString(
  * start from), then add it, which writes that harn.toml and builds the map
  * agents read.
  */
-export function AddProject({ onClose, onAdded }: { onClose: () => void; onAdded: (p: Project) => void }) {
+/** Starts a project from scratch: a new folder, a git repository, optionally a first card and a GitHub repository. */
+function StartProject({
+  parent: initial,
+  onClose,
+  onBack,
+  onAdded,
+}: {
+  /** The folder browsed when started from there; empty for the default. */
+  parent: string;
+  onClose: () => void;
+  onBack: () => void;
+  onAdded: (p: Project) => void;
+}) {
+  const [name, setName] = useState("");
+  const [parent, setParent] = useState(initial || "~/Documents/projects");
+  const [description, setDescription] = useState("");
+  const [github, setGithub] = useState(false);
+  const [visibility, setVisibility] = useState<"private" | "public">("private");
+  const [done, setDone] = useState<{ project: Project; notice: string } | null>(null);
+  const { busy, error, run } = useSubmit();
+
+  if (done) {
+    return (
+      <Modal title="Project started" onClose={() => onAdded(done.project)}>
+        <FieldError>{done.notice}</FieldError>
+        <Actions>
+          <Button variant="primary" onClick={() => onAdded(done.project)}>
+            Continue
+          </Button>
+        </Actions>
+      </Modal>
+    );
+  }
+
+  return (
+    <Modal title="Start a project" onClose={onClose} wide>
+      <Form
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!name.trim()) return;
+          run(async () => {
+            const r = await api<Project & { project?: Project; githubError?: string | null }>("POST", "/api/projects/start", {
+              parent: parent.trim(),
+              name: name.trim(),
+              description: description.trim() || null,
+              github: { enabled: github, private: visibility === "private" },
+            });
+            const project = r.project ?? r;
+            if (r.githubError) setDone({ project, notice: `The project was created, but not the GitHub repository: ${r.githubError}` });
+            else onAdded(project);
+          });
+        }}
+      >
+        <Field label="Name">
+          <Input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="my-landing-page" />
+        </Field>
+        <Field label="Parent folder" optional="the project gets its own folder inside it">
+          <Input value={parent} onChange={(e) => setParent(e.target.value)} spellCheck={false} />
+        </Field>
+        <Field label="What is this project?" optional="optional">
+          <Textarea rows={3} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="a landing page in Next.js" />
+        </Field>
+        <label className="small">
+          <input type="checkbox" checked={github} onChange={(e) => setGithub(e.target.checked)} /> Create a GitHub repository
+        </label>
+        {github && (
+          <Choice
+            label="Visibility"
+            options={[
+              { value: "private", label: "Private" },
+              { value: "public", label: "Public" },
+            ]}
+            value={visibility}
+            onChange={setVisibility}
+          />
+        )}
+        {error && <FieldError>{error}</FieldError>}
+        <Actions>
+          <Button variant="ghost" onClick={onBack} disabled={busy}>
+            Back
+          </Button>
+          <Button type="submit" variant="primary" disabled={busy || !name.trim()}>
+            {busy ? "Starting…" : "Start project"}
+          </Button>
+        </Actions>
+      </Form>
+    </Modal>
+  );
+}
+
+export function AddProject({
+  onClose,
+  onAdded,
+  onAddedGroup,
+}: {
+  onClose: () => void;
+  onAdded: (p: Project) => void;
+  /** Called instead of `onAdded` after "Add as group" registers every repo under a folder at once. */
+  onAddedGroup?: (projects: Project[]) => void;
+}) {
   const [name, setName] = useState("");
   const [found, setFound] = useState<Found | null>(null);
   const [toml, setToml] = useState("");
   const { busy, error, run } = useSubmit();
+  const [start, setStart] = useState<string | null>(null);
+
+  if (start !== null && !found) {
+    return <StartProject parent={start} onClose={onClose} onBack={() => setStart(null)} onAdded={onAdded} />;
+  }
 
   if (!found) {
     const look = (p: string) =>
@@ -151,12 +256,20 @@ export function AddProject({ onClose, onAdded }: { onClose: () => void; onAdded:
         setFound(f);
         setToml(f.toml);
       });
+    const pickGroup = (root: string, repos: string[]) =>
+      run(async () => {
+        const r = await addGroup(root, null, repos);
+        onClose();
+        onAddedGroup?.(r.projects);
+      });
     return (
       <Modal title="Add project" onClose={onClose} wide>
         <PickRepo
           busy={busy}
           error={error}
           onPick={look}
+          onPickGroup={onAddedGroup ? pickGroup : undefined}
+          onStart={(parent) => setStart(parent ?? "")}
           onOpen={(id) => {
             onClose();
             window.location.hash = `#/p/${encodeURIComponent(id)}`;
@@ -325,9 +438,15 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
             </Field>
           )}
           <FormSep />
+          <Providers />
+          <FormSep />
+          <AgentCatalog />
+          <FormSep />
           <ServerControls />
           <FormSep />
           <ThemeChoice />
+          <FormSep />
+          <NotificationChoice />
           {error && <FieldError>{error}</FieldError>}
           <Actions>
             <Button variant="ghost" onClick={onClose}>
@@ -340,6 +459,143 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
         </Form>
       )}
     </Modal>
+  );
+}
+
+/** Provider keys: write-only. The server says whether a key is set and when, never the key. */
+function Providers() {
+  const [list, setList] = useState<ProviderStatus[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const load = () =>
+    api<ProviderStatus[]>("GET", "/api/providers")
+      .then(setList)
+      .catch((e) => setError((e as Error).message));
+  useEffect(() => {
+    load();
+  }, []);
+  return (
+    <div className="field">
+      <span className="field-label">Providers</span>
+      <p className="muted small">API keys for the providers agents may call. A key is stored on the server and never shown again.</p>
+      {error && <FieldError>{error}</FieldError>}
+      {list?.map((p) => (
+        <ProviderRow key={p.id} p={p} reload={load} />
+      ))}
+    </div>
+  );
+}
+
+function ProviderRow({ p, reload }: { p: ProviderStatus; reload: () => Promise<unknown> }) {
+  const [key, setKey] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [test, setTest] = useState<string | null>(null);
+  const url = `/api/providers/${encodeURIComponent(p.id)}`;
+  const act = async (f: () => Promise<void>) => {
+    setBusy(true);
+    setError(null);
+    setTest(null);
+    try {
+      await f();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const save = () =>
+    act(async () => {
+      const value = key;
+      setKey("");
+      await api("PUT", url, { key: value });
+      await reload();
+    });
+  return (
+    <div className="provider">
+      <div>
+        <strong>{p.name}</strong>{" "}
+        <Pill tone={p.set ? "ok" : "neutral"}>{p.set ? "set" : "not set"}</Pill>
+        {p.set && p.setAt != null && <span className="muted small"> {ago(p.setAt)}</span>}
+      </div>
+      <Input
+        type="password"
+        autoComplete="off"
+        placeholder={p.set ? "New key" : "Key"}
+        aria-label={`${p.name} key`}
+        value={key}
+        onChange={(e) => setKey(e.target.value)}
+      />
+      <Actions>
+        <Button disabled={busy || !key.trim()} onClick={save}>
+          {p.set ? "Replace" : "Save"}
+        </Button>
+        {p.set && (
+          <>
+            <Button
+              disabled={busy}
+              onClick={() =>
+                act(async () => {
+                  const r = await api<{ ok?: boolean; error?: string | null }>("POST", `${url}/test`);
+                  setTest(r.ok === false || r.error ? (r.error ?? "failed") : "ok");
+                })
+              }
+            >
+              Test
+            </Button>
+            <ConfirmButton
+              label="Remove"
+              question="Remove this key?"
+              disabled={busy}
+              onConfirm={() =>
+                act(async () => {
+                  await api("DELETE", url);
+                  await reload();
+                })
+              }
+            />
+          </>
+        )}
+      </Actions>
+      {test && <span className="muted small">{test}</span>}
+      {error && <FieldError>{error}</FieldError>}
+    </div>
+  );
+}
+
+/** The agent CLIs this machine can run, with models and effort levels. */
+function AgentCatalog() {
+  const [agents, setAgents] = useState<CatalogEntry[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    api<{ agents: CatalogEntry[] }>("GET", "/api/agent-catalog").then((r) => setAgents(r.agents), (e) => setError(String(e)));
+  }, []);
+  const refresh = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      setAgents((await api<{ agents: CatalogEntry[] }>("POST", "/api/agent-catalog/refresh")).agents);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div>
+      <strong>Agents</strong>
+      {agents?.map((a) => (
+        <p key={a.command} className="muted small">
+          <code>{a.command}</code>: {a.found ? "Found" : "Not found"}
+          {a.version ? `, ${a.version}` : ""}. Logged in: {a.logged_in === null ? "Unknown" : a.logged_in ? "Yes" : "No"}. Models:{" "}
+          {a.models.length ? a.models.join(", ") : "none"}. Effort: {a.effort ? a.effort.levels.join(", ") : "Not supported"}.
+        </p>
+      ))}
+      {error && <FieldError>{error}</FieldError>}
+      <Button type="button" variant="ghost" disabled={busy} onClick={refresh}>
+        Refresh
+      </Button>
+    </div>
   );
 }
 
@@ -379,7 +635,7 @@ function NotificationsToggle({ enabled, onChange }: { enabled: boolean; onChange
 
 /**
  * This server: pause the worker, check for and apply updates, restart.
- * An update pulls and builds the checkout harn runs from, then restarts once no agent is working.
+ * An update builds and checks the latest commits, installs them only if every gate passes, then restarts once no agent is working.
  */
 function ServerControls() {
   const { data: info, error: down, reload } = usePoll<ServerInfo>("/api/server", 2000);
@@ -392,11 +648,11 @@ function ServerControls() {
     if (step === "waiting" || step === "restarting") setRestarting(true);
     else if (restarting && !down && step === "idle") window.location.reload();
   }, [step, down, restarting]);
-  const act = (url: string) => async () => {
+  const act = (url: string, body?: unknown) => async () => {
     setBusy(true);
     setError(null);
     try {
-      await api("POST", url);
+      await api("POST", url, body);
       reload();
     } catch (e) {
       setError((e as Error).message);
@@ -411,14 +667,14 @@ function ServerControls() {
     <div className="field server">
       <span className="field-label">Server</span>
       <p className="small">
+        {info.version && <code>{info.version}</code>}
+        {info.dirty && <span className="muted"> · local edits</span>}
         {info.source ? (
-          <>
-            <code>{info.version}</code>
-            {info.dirty && <span className="muted"> · local edits</span>}
-            <span className="muted"> · {info.source}</span>
-          </>
+          <span className="muted"> · updates from {info.source}</span>
         ) : (
-          <span className="muted">Not running from a source checkout, so it cannot update itself.</span>
+          <span className="muted">
+            No source checkout is known, so it cannot update itself. Run <code>harn service install</code> from one.
+          </span>
         )}
       </p>
       <Actions start>
@@ -441,7 +697,7 @@ function ServerControls() {
             <Button size="sm" disabled={busy || working} onClick={act("/api/server/check")}>
               Check for updates
             </Button>
-            <Hint text="Pulls, builds harn and the web app, then restarts once no agent is working.">
+            <Hint text="Pulls, then builds and checks the new version, and only if it passes switches to it and restarts once no agent is working. A failure leaves the running version as it is.">
             <Button size="sm" disabled={busy || working} onClick={act("/api/server/update")}>
               Update and restart
             </Button>
@@ -454,6 +710,16 @@ function ServerControls() {
       </Actions>
       {status && <p className="muted small">{status}</p>}
       {step === "failed" && info.update.log.length > 0 && <ErrorBlock boxed>{info.update.log.join("\n")}</ErrorBlock>}
+      <Choice
+        label="Finish mode"
+        value={info.finishOverride}
+        onChange={(v) => act("/api/worker/finish-mode", { on: v === "auto" ? null : v === "on" })()}
+        options={[
+          { value: "auto", label: "Auto", hint: "Kicks in on its own near the usage limit." },
+          { value: "on", label: "Force on", hint: "Running cards finish, nothing new starts, regardless of usage." },
+          { value: "off", label: "Force off", hint: "New cards keep starting even near the usage limit." },
+        ]}
+      />
       {error && <FieldError>{error}</FieldError>}
     </div>
   );
@@ -558,5 +824,34 @@ function ThemeChoice() {
         { value: "light", label: "Light", hint: "Saved in this browser." },
       ]}
     />
+  );
+}
+
+/** Lets a card reaching Review raise a browser notification while this tab or the installed app is open. */
+function NotificationChoice() {
+  const supported = typeof Notification !== "undefined";
+  const [permission, setPermission] = useState(supported ? Notification.permission : "denied");
+  return (
+    <div className="field">
+      <span className="field-label">Notifications</span>
+      <p className="muted small">
+        Notify when a card reaches Review, while this tab or the installed app is open in the background.
+      </p>
+      <Actions start>
+        <Button
+          size="sm"
+          disabled={!supported || permission !== "default"}
+          onClick={async () => setPermission(await Notification.requestPermission())}
+        >
+          {!supported
+            ? "Not supported"
+            : permission === "granted"
+              ? "Allowed"
+              : permission === "denied"
+                ? "Blocked"
+                : "Allow notifications"}
+        </Button>
+      </Actions>
+    </div>
   );
 }

@@ -42,6 +42,10 @@ struct Env {
 }
 
 fn setup(toml: &str) -> Env {
+    setup_with("checks = [\"grep -q fixed done.txt\"]\n", toml)
+}
+
+fn setup_with(checks: &str, toml: &str) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     let repo = root.join("repo");
@@ -52,7 +56,7 @@ fn setup(toml: &str) -> Env {
     std::fs::write(
         repo.join("harn.toml"),
         format!(
-            "checks = [\"grep -q fixed done.txt\"]\nfixes = []\n{toml}\n[agent]\ncommand = \"{}\"\n",
+            "{checks}fixes = []\n{toml}\n[agent]\ncommand = \"{}\"\n",
             agent.display()
         ),
     )
@@ -114,6 +118,17 @@ fn drive(app: &Arc<App>, url: &str, done: impl Fn(&Value) -> bool) -> Value {
 
 fn idle(app: &Arc<App>) {
     drive(app, "/api/status", |s| s["running"] == 0);
+}
+
+/// Waits until no run is in flight, without ticking: a tick could start a
+/// requeued card again before the test reads it. A card's column changes
+/// before its run is over, so tests that act on the card wait for this first.
+fn settle(app: &Arc<App>) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while call(app, Method::Get, "/api/status", json!(null))["running"] != 0 {
+        assert!(Instant::now() < deadline, "timed out waiting for the run");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Pushes a chat session's `updatedAt` back in time, so a schedule check
@@ -289,7 +304,7 @@ fn usage_limit_pauses_the_worker_and_requeues_the_card() {
     let id = new_card(&e.app, "ready");
     let url = format!("/api/tasks/{id}");
     assert_eq!(e.app.tick().unwrap(), 1);
-    idle(&e.app);
+    settle(&e.app);
 
     let t = call(&e.app, Method::Get, &url, json!(null));
     assert_eq!(t["column"], "ready", "{t}");
@@ -335,7 +350,7 @@ fn usage_limit_resumes_on_its_existing_worktree_after_the_pause() {
     let id = new_card(&e.app, "ready");
     let url = format!("/api/tasks/{id}");
     assert_eq!(e.app.tick().unwrap(), 1);
-    idle(&e.app);
+    settle(&e.app);
 
     let t = call(&e.app, Method::Get, &url, json!(null));
     assert_eq!(t["column"], "ready", "{t}");
@@ -367,6 +382,9 @@ fn usage_limit_with_pending_feedback_keeps_the_feedback_once() {
         .as_str()
         .expect("a failed card keeps its branch")
         .to_string();
+    // The card shows `failed` before its run has finished; a comment now
+    // would race with the end of that run.
+    settle(&e.app);
 
     call(
         &e.app,
@@ -382,7 +400,7 @@ fn usage_limit_with_pending_feedback_keeps_the_feedback_once() {
     let reset = 4_102_444_800u64; // 2100-01-01, seconds
     std::fs::write(e.root.join("limit"), reset.to_string()).unwrap();
     assert_eq!(e.app.tick().unwrap(), 1);
-    idle(&e.app);
+    settle(&e.app);
 
     let t = call(&e.app, Method::Get, &url, json!(null));
     assert_eq!(t["column"], "ready", "{t}");
@@ -604,7 +622,20 @@ fn a_merge_conflict_requeues_the_card_for_a_rebase() {
         "the old, still-conflicting branch was abandoned"
     );
 
-    let chat = call(&e.app, Method::Get, &format!("{url}/chat"), json!(null));
+    // The card is Done before autopilot posts its note: wait for the note.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let chat = loop {
+        let chat = call(&e.app, Method::Get, &format!("{url}/chat"), json!(null));
+        let posted = chat.as_array().unwrap().iter().any(|c| {
+            c["text"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("Autopilot merged it"))
+        });
+        if posted || Instant::now() > deadline {
+            break chat;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
     let texts: Vec<&str> = chat
         .as_array()
         .unwrap()
@@ -739,4 +770,155 @@ fn autopilot_gives_up_after_too_many_rebase_requeues() {
                 && t.contains("after 5 automatic rebases")),
         "{texts:?}"
     );
+}
+
+/// Near the usage limit, autopilot finishes a card already in flight (a
+/// branch with a change request pending) and holds a fresh card and a
+/// backlog card back; once the limit eases, both run as normal. Driven
+/// through the manual override rather than a real `rate_limit_event`: see
+/// the per-kind tracking tests in `agent.rs` and the threshold/reset-floor
+/// tests in `finish.rs` for the event-parsing side of this.
+#[test]
+fn near_the_limit_finishes_in_flight_work_and_holds_fresh_cards_back() {
+    let e = setup("[autopilot]\nqueue = true\nplan = true");
+
+    // A second registered project: the override forces finish mode on for both.
+    let other = e.root.join("other");
+    std::fs::create_dir(&other).unwrap();
+    git(
+        &other,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+         && git config commit.gpgsign false && echo x > f && git add -A && git commit -qm init",
+    );
+    let added = call(
+        &e.app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": other, "name": "other" }),
+    );
+    let second_id = added["id"].as_str().unwrap().to_string();
+    let first_id = call(&e.app, Method::Get, "/api/projects", json!(null))
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap().to_string())
+        .find(|id| *id != second_id)
+        .unwrap();
+
+    // A card already in flight: it has a branch, and a change request
+    // waiting for the next run (tier 1).
+    std::fs::write(e.root.join("broken"), "").unwrap();
+    let feedback_id = new_card(&e.app, "ready");
+    let feedback_url = format!("/api/tasks/{feedback_id}");
+    drive(&e.app, &feedback_url, |t| t["column"] == "failed");
+    std::fs::remove_file(e.root.join("broken")).unwrap();
+    call(
+        &e.app,
+        Method::Post,
+        &format!("{feedback_url}/chat"),
+        json!({ "text": "please also handle the edge case" }),
+    );
+    let t = call(&e.app, Method::Get, &feedback_url, json!(null));
+    assert_eq!(t["column"], "ready", "{t}");
+    assert_eq!(t["feedback"], "please also handle the edge case");
+
+    // A fresh Ready card with no branch yet, and an unplanned backlog card.
+    let fresh_id = new_card(&e.app, "ready");
+    let fresh_url = format!("/api/tasks/{fresh_id}");
+    let backlog_id = new_card(&e.app, "backlog");
+    let backlog_url = format!("/api/tasks/{backlog_id}");
+
+    // The usage-limit windows (`agent::rate_limits`) are process-global, so
+    // asserting on them here would be at the mercy of every other test in
+    // this binary that also reports a usage-limit event. The manual
+    // override drives the same `App::finish_active` decision deterministically.
+    e.app.set_finish_override(Some(true));
+
+    assert_eq!(
+        e.app.tick().unwrap(),
+        1,
+        "only the in-flight card starts; the fresh one has no branch yet"
+    );
+    idle(&e.app);
+
+    let fresh = call(&e.app, Method::Get, &fresh_url, json!(null));
+    assert_eq!(
+        fresh["column"], "ready",
+        "held back with no branch: {fresh}"
+    );
+    let backlog = call(&e.app, Method::Get, &backlog_url, json!(null));
+    assert_eq!(backlog["column"], "backlog");
+    assert_eq!(
+        backlog["planning"], false,
+        "not planned while finishing: {backlog}"
+    );
+    let finished = call(&e.app, Method::Get, &feedback_url, json!(null));
+    assert_eq!(finished["column"], "review", "{finished}");
+
+    let s = call(&e.app, Method::Get, "/api/status", json!(null));
+    assert_eq!(s["finishMode"]["kind"], "finish_mode", "{s}");
+    let mut listed: Vec<&str> = s["finishMode"]["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    listed.sort();
+    let mut both = vec![first_id.as_str(), second_id.as_str()];
+    both.sort();
+    assert_eq!(listed, both, "{s}");
+
+    // The limit eases: back to automatic (no window is currently near it).
+    e.app.set_finish_override(None);
+
+    let s = call(&e.app, Method::Get, "/api/status", json!(null));
+    assert!(s["finishMode"].is_null(), "{s}");
+
+    let fresh = drive(&e.app, &fresh_url, |t| t["column"] == "review");
+    assert_eq!(fresh["column"], "review");
+    let backlog = drive(&e.app, &backlog_url, |t| t["column"] == "review");
+    assert_eq!(
+        backlog["column"], "review",
+        "planned, run and landed in review once finish mode lifted"
+    );
+}
+
+/// Without any `checks`, a passed and approved card never merges on its own:
+/// it stays in Review with a note saying why. A person can still merge it.
+#[test]
+fn without_checks_autopilot_leaves_the_card_in_review() {
+    let e = setup_with(
+        "checks = []\n",
+        "[review]\nenabled = true\n[autopilot]\nqueue = true\nland = \"merge\"",
+    );
+    let id = new_card(&e.app, "ready");
+    let url = format!("/api/tasks/{id}");
+    drive(&e.app, &url, |t| t["column"] == "review");
+    idle(&e.app);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let texts = loop {
+        let chat = call(&e.app, Method::Get, &format!("{url}/chat"), json!(null));
+        let texts: Vec<String> = chat
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["text"].as_str().unwrap().to_string())
+            .collect();
+        if texts
+            .iter()
+            .any(|t| t.starts_with("No checks are configured"))
+            || Instant::now() > deadline
+        {
+            break texts;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        texts.iter().any(|t| t == "No checks are configured, so autopilot will not merge this. Add checks in harn.toml or accept the proposal in Config."),
+        "{texts:?}"
+    );
+    let t = call(&e.app, Method::Get, &url, json!(null));
+    assert_eq!(t["column"], "review", "{t}");
+    call(&e.app, Method::Post, &format!("{url}/merge"), json!(null));
+    assert_eq!(git(&e.repo, "cat done.txt"), "fixed");
 }

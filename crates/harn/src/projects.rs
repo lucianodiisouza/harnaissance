@@ -65,8 +65,15 @@ pub struct Settings {
     /// The worker starts no new card once agents spent this much (USD) in
     /// the last 24 hours, across all projects. 0 means no limit.
     pub daily_budget_usd: f64,
+    /// Whether a card reaching Review or Failed sends a Web Push
+    /// notification to every subscribed browser.
+    pub notifications_enabled: bool,
     /// How `harn serve`'s HTTP API authenticates requests.
     pub auth: AuthSettings,
+    /// Whether a daily digest push goes out across every project.
+    pub digest_enabled: bool,
+    /// The local hour (0-23) past which the daily digest is sent.
+    pub digest_hour: u8,
 }
 
 impl Default for Settings {
@@ -74,7 +81,10 @@ impl Default for Settings {
         Self {
             max_parallel: 2,
             daily_budget_usd: 0.0,
+            notifications_enabled: true,
             auth: AuthSettings::default(),
+            digest_enabled: false,
+            digest_hour: 8,
         }
     }
 }
@@ -91,6 +101,32 @@ pub enum AuthMode {
     /// Access) in front of `harn serve`: an identity header is accepted
     /// only from a trusted proxy IP, per [`ProxySettings`].
     Proxy,
+    /// Login through an OpenID Connect identity provider (Google,
+    /// Authentik, Keycloak, ...), per [`OidcSettings`]. The password login
+    /// stays available alongside it as the break-glass admin path.
+    Oidc,
+}
+
+/// Config for `AuthMode::Oidc`. The client secret is never stored here:
+/// it is read from the environment variable or the 0600 file named below.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OidcSettings {
+    /// The provider's issuer URL; `/.well-known/openid-configuration` is
+    /// fetched from it.
+    pub issuer: String,
+    pub client_id: String,
+    /// Name of an environment variable holding the client secret.
+    pub client_secret_env: Option<String>,
+    /// Path of a file (mode 0600) holding the client secret.
+    pub client_secret_file: Option<String>,
+    /// Where the provider sends the browser back: this server's public
+    /// `/api/auth/oidc/callback` URL.
+    pub redirect_url: String,
+    /// Exact email addresses allowed to log in.
+    pub allowed_emails: Vec<String>,
+    /// Email domains (`example.com`) whose every address may log in.
+    pub allowed_domains: Vec<String>,
 }
 
 /// Config for `AuthMode::Proxy`: which header carries the authenticated
@@ -130,12 +166,18 @@ impl Default for ProxySettings {
 #[serde(rename_all = "camelCase", default)]
 pub struct AuthSettings {
     pub mode: AuthMode,
-    /// Not implemented yet; reserved for a future TOTP second factor.
+    /// When true, login is blocked until the admin account has an active
+    /// (confirmed) TOTP factor; see `serve::App::auth_login`.
     pub require_totp: bool,
     /// How long a session cookie lasts after login.
     pub session_hours: u64,
     /// Config for `AuthMode::Proxy`.
     pub proxy: ProxySettings,
+    /// Config for `AuthMode::Oidc`.
+    pub oidc: OidcSettings,
+    /// "Sign in with GitHub", on top of the password login above. The
+    /// client id and secret are not here: see [`crate::github::client_id`].
+    pub github: GithubAuthSettings,
 }
 
 impl Default for AuthSettings {
@@ -145,8 +187,30 @@ impl Default for AuthSettings {
             require_totp: false,
             session_hours: 24 * 7,
             proxy: ProxySettings::default(),
+            oidc: OidcSettings::default(),
+            github: GithubAuthSettings::default(),
         }
     }
+}
+
+/// The non-secret half of `[auth.github]`: who is allowed in, and where this
+/// server is reachable at (to build the OAuth callback URL). The client id
+/// and secret live outside settings.json, in an env var or a 0600 file under
+/// `home` (see [`crate::github`]), so they are never written to disk in
+/// plain settings or shipped to the browser.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GithubAuthSettings {
+    /// GitHub usernames (case-insensitive) let in regardless of org/team.
+    pub allowed_users: Vec<String>,
+    /// If set, a user must belong to this GitHub org.
+    pub allowed_org: String,
+    /// If set (with `allowed_org`), a user must also belong to this team
+    /// (its slug) within that org.
+    pub allowed_team: String,
+    /// This server's own base URL, e.g. `https://harn.example.com`, used to
+    /// build the OAuth callback URL registered with the GitHub app.
+    pub base_url: String,
 }
 
 /// One charge in `~/.harn/spend.jsonl`.
@@ -175,14 +239,14 @@ pub fn home() -> PathBuf {
 /// files under `home`, or a Postgres database when `DATABASE_URL` is set.
 /// `paused`/`set_paused` always use `home`: that is a local worker flag, not
 /// registry state shared across a hosted deployment.
-enum Backend {
+pub(crate) enum Backend {
     File,
     Postgres(Box<Mutex<Client>>),
 }
 
 pub struct Registry {
     home: PathBuf,
-    backend: Backend,
+    pub(crate) backend: Backend,
 }
 
 impl Registry {
@@ -312,6 +376,7 @@ impl Registry {
                     return Ok(false);
                 }
                 write_json(&self.home.join("projects.json"), &all)?;
+                self.remove_secrets_file(id);
                 Ok(true)
             }
             Backend::Postgres(client) => {
@@ -573,7 +638,8 @@ impl Registry {
             }
             Backend::Postgres(client) => {
                 let row = client.lock().unwrap().query_opt(
-                    "SELECT max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings \
+                    "SELECT max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings, oidc_settings, notifications_enabled, digest_enabled, digest_hour, \
+                     github_allowed_users, github_allowed_org, github_allowed_team, github_base_url \
                      FROM settings WHERE id = 1",
                     &[],
                 )?;
@@ -581,16 +647,27 @@ impl Registry {
                     Some(r) => Settings {
                         max_parallel: r.get::<_, i32>(0) as u32,
                         daily_budget_usd: r.get(1),
+                        notifications_enabled: r.get(7),
                         auth: AuthSettings {
                             mode: match r.get::<_, String>(2).as_str() {
                                 "password" => AuthMode::Password,
                                 "proxy" => AuthMode::Proxy,
+                                "oidc" => AuthMode::Oidc,
                                 _ => AuthMode::Off,
                             },
                             require_totp: r.get(3),
                             session_hours: r.get::<_, i64>(4) as u64,
                             proxy: serde_json::from_str(&r.get::<_, String>(5)).unwrap_or_default(),
+                            oidc: serde_json::from_str(&r.get::<_, String>(6)).unwrap_or_default(),
+                            github: GithubAuthSettings {
+                                allowed_users: r.get(10),
+                                allowed_org: r.get(11),
+                                allowed_team: r.get(12),
+                                base_url: r.get(13),
+                            },
                         },
+                        digest_enabled: r.get(8),
+                        digest_hour: r.get::<_, i16>(9) as u8,
                     },
                     None => Settings::default(),
                 })
@@ -610,6 +687,9 @@ impl Registry {
         if s.daily_budget_usd.is_nan() || s.daily_budget_usd < 0.0 {
             bail!("dailyBudgetUsd cannot be negative");
         }
+        if s.digest_hour > 23 {
+            bail!("digestHour must be between 0 and 23");
+        }
         match &self.backend {
             Backend::File => write_json(&self.home.join("settings.json"), s),
             Backend::Postgres(client) => {
@@ -617,13 +697,18 @@ impl Registry {
                     AuthMode::Off => "off",
                     AuthMode::Password => "password",
                     AuthMode::Proxy => "proxy",
+                    AuthMode::Oidc => "oidc",
                 };
                 let proxy = serde_json::to_string(&s.auth.proxy)?;
+                let oidc = serde_json::to_string(&s.auth.oidc)?;
                 client.lock().unwrap().execute(
-                    "INSERT INTO settings (id, max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings) \
-                     VALUES (1, $1, $2, $3, $4, $5, $6) \
+                    "INSERT INTO settings (id, max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings, oidc_settings, notifications_enabled, digest_enabled, digest_hour, \
+                     github_allowed_users, github_allowed_org, github_allowed_team, github_base_url) \
+                     VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
                      ON CONFLICT (id) DO UPDATE SET max_parallel = $1, daily_budget_usd = $2, \
-                     auth_mode = $3, require_totp = $4, session_hours = $5, proxy_settings = $6",
+                     auth_mode = $3, require_totp = $4, session_hours = $5, proxy_settings = $6, oidc_settings = $7, \
+                     notifications_enabled = $8, digest_enabled = $9, digest_hour = $10, \
+                     github_allowed_users = $11, github_allowed_org = $12, github_allowed_team = $13, github_base_url = $14",
                     &[
                         &(s.max_parallel as i32),
                         &s.daily_budget_usd,
@@ -631,6 +716,14 @@ impl Registry {
                         &s.auth.require_totp,
                         &(s.auth.session_hours as i64),
                         &proxy,
+                        &oidc,
+                        &s.notifications_enabled,
+                        &s.digest_enabled,
+                        &(s.digest_hour as i16),
+                        &s.auth.github.allowed_users,
+                        &s.auth.github.allowed_org,
+                        &s.auth.github.allowed_team,
+                        &s.auth.github.base_url,
                     ],
                 )?;
                 Ok(())
@@ -673,6 +766,23 @@ impl Registry {
         Ok(())
     }
 
+    /// The date ("YYYY-MM-DD", local) the daily digest was last sent, if
+    /// ever. Kept across restarts so a missed tick still sends once that
+    /// day, and a restart does not resend the same day's digest.
+    pub fn digest_last_sent(&self) -> Result<Option<String>> {
+        match std::fs::read_to_string(self.home.join("digest_last_sent")) {
+            Ok(s) => Ok(Some(s.trim().to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn set_digest_last_sent(&self, date: &str) -> Result<()> {
+        std::fs::create_dir_all(&self.home)?;
+        std::fs::write(self.home.join("digest_last_sent"), date)?;
+        Ok(())
+    }
+
     /// Records what an agent call cost.
     pub fn spend(&self, project: &str, what: &str, usd: f64) -> Result<()> {
         if usd <= 0.0 {
@@ -706,6 +816,35 @@ impl Registry {
         }
     }
 
+    pub fn vapid_public_key(&self) -> Result<String> {
+        Ok(crate::push::vapid_keys(&self.home)?.public_key)
+    }
+
+    pub fn push_subscribe(&self, sub: crate::push::Subscription) -> Result<()> {
+        crate::push::add_subscription(&self.home, sub)
+    }
+
+    pub fn push_unsubscribe(&self, endpoint: &str) -> Result<bool> {
+        crate::push::remove_subscription(&self.home, endpoint)
+    }
+
+    /// Sends a notification to every subscribed browser; logs but does not
+    /// fail on a send error (an expired subscription, a network hiccup).
+    pub fn notify_push(&self, title: &str, body: &str) {
+        let subs = match crate::push::subscriptions(&self.home) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("push: could not read subscriptions: {e:#}");
+                return;
+            }
+        };
+        for sub in &subs {
+            if let Err(e) = crate::push::notify(&self.home, sub, title, body) {
+                eprintln!("push: send failed for {}: {e:#}", sub.endpoint);
+            }
+        }
+    }
+
     /// What agents cost in the 24 hours before `now` (epoch ms).
     pub fn spent_since_day_before(&self, now: u64) -> Result<f64> {
         match &self.backend {
@@ -733,21 +872,146 @@ impl Registry {
         }
     }
 
+    fn provider_key_path(&self, id: &str) -> PathBuf {
+        self.home.join("providers").join(format!("{id}.key"))
+    }
+
+    /// The stored key for a provider, if any. For OpenRouter an old
+    /// `openrouter.key` in harn's home is copied to `providers/` on first
+    /// read (the old file stays).
+    pub fn provider_key(&self, id: &str) -> Option<String> {
+        crate::providers::get(id)?;
+        match &self.backend {
+            Backend::File => {
+                let path = self.provider_key_path(id);
+                if id == "openrouter" && !path.exists() {
+                    let old = std::fs::read_to_string(self.home.join("openrouter.key")).ok()?;
+                    let key = old.trim();
+                    if key.is_empty() {
+                        return None;
+                    }
+                    let _ = std::fs::create_dir_all(path.parent()?);
+                    let _ = crate::auth::write_private(&path, key);
+                    return Some(key.to_string());
+                }
+                let key = std::fs::read_to_string(path).ok()?;
+                let key = key.trim();
+                (!key.is_empty()).then(|| key.to_string())
+            }
+            Backend::Postgres(client) => {
+                let row = client
+                    .lock()
+                    .unwrap()
+                    .query_opt("SELECT key FROM provider_keys WHERE id = $1", &[&id])
+                    .ok()??;
+                Some(row.get::<_, String>(0)).filter(|k| !k.is_empty())
+            }
+        }
+    }
+
+    /// Stores a provider's key. Unknown ids and empty keys are rejected.
+    pub fn set_provider_key(&self, id: &str, key: &str) -> Result<()> {
+        let key = crate::providers::validate(id, key)?;
+        match &self.backend {
+            Backend::File => {
+                let path = self.provider_key_path(id);
+                std::fs::create_dir_all(path.parent().context("no parent dir")?)?;
+                crate::auth::write_private(&path, &key)
+            }
+            Backend::Postgres(client) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                client.lock().unwrap().execute(
+                    "INSERT INTO provider_keys (id, key, set_at) VALUES ($1, $2, $3) \
+                     ON CONFLICT (id) DO UPDATE SET key = $2, set_at = $3",
+                    &[&id, &key, &now],
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Removes a provider's key. For OpenRouter the old `openrouter.key` is
+    /// removed too, or it would come back through the migration.
+    pub fn clear_provider_key(&self, id: &str) -> Result<()> {
+        if crate::providers::get(id).is_none() {
+            bail!("unknown provider: {id}");
+        }
+        match &self.backend {
+            Backend::File => {
+                let mut paths = vec![self.provider_key_path(id)];
+                if id == "openrouter" {
+                    paths.push(self.home.join("openrouter.key"));
+                }
+                for p in paths {
+                    match std::fs::remove_file(&p) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e).with_context(|| p.display().to_string()),
+                    }
+                }
+                Ok(())
+            }
+            Backend::Postgres(client) => {
+                client
+                    .lock()
+                    .unwrap()
+                    .execute("DELETE FROM provider_keys WHERE id = $1", &[&id])?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Which providers have a key, never the key itself.
+    pub fn provider_status(&self) -> Vec<crate::providers::Status> {
+        crate::providers::PROVIDERS
+            .iter()
+            .map(|p| {
+                let set = self.provider_key(p.id).is_some();
+                let set_at = if !set {
+                    None
+                } else {
+                    match &self.backend {
+                        Backend::File => std::fs::metadata(self.provider_key_path(p.id))
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis() as u64),
+                        Backend::Postgres(client) => client
+                            .lock()
+                            .unwrap()
+                            .query_opt("SELECT set_at FROM provider_keys WHERE id = $1", &[&p.id])
+                            .ok()
+                            .flatten()
+                            .map(|r| r.get::<_, i64>(0) as u64),
+                    }
+                };
+                crate::providers::Status {
+                    id: p.id.into(),
+                    name: p.name.into(),
+                    set,
+                    set_at,
+                }
+            })
+            .collect()
+    }
+
     /// Test-only: clears every row so a run starts from a clean slate in a
     /// test database that persists data between `cargo test` invocations.
     #[cfg(test)]
     fn clear_postgres_for_test(&self) -> Result<()> {
         if let Backend::Postgres(client) = &self.backend {
-            client
-                .lock()
-                .unwrap()
-                .batch_execute("TRUNCATE groups, projects, settings, spend CASCADE")?;
+            client.lock().unwrap().batch_execute(
+                "TRUNCATE groups, projects, settings, spend, provider_keys CASCADE",
+            )?;
         }
         Ok(())
     }
 }
 
-fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> Result<T> {
+pub(crate) fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> Result<T> {
     match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).with_context(|| path.display().to_string()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
@@ -755,7 +1019,7 @@ fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> Result<T> {
     }
 }
 
-fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let dir = path.parent().context("no parent dir")?;
     std::fs::create_dir_all(dir)?;
     let tmp = path.with_extension("json.tmp");
@@ -767,6 +1031,52 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_keys_set_status_and_clear() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Registry::new(home.path().to_path_buf());
+        assert!(reg.provider_status().iter().all(|s| !s.set));
+        assert!(reg.set_provider_key("nope", "k").is_err());
+        assert!(reg.set_provider_key("openai", "  ").is_err());
+        assert!(reg.clear_provider_key("nope").is_err());
+        reg.set_provider_key("openai", " sk-1\n").unwrap();
+        assert_eq!(reg.provider_key("openai").as_deref(), Some("sk-1"));
+        assert_eq!(reg.provider_key("google"), None);
+        let status = reg.provider_status();
+        let openai = status.iter().find(|s| s.id == "openai").unwrap();
+        assert!(openai.set && openai.set_at.is_some());
+        assert!(!serde_json::to_string(&status).unwrap().contains("sk-1"));
+        reg.clear_provider_key("openai").unwrap();
+        assert_eq!(reg.provider_key("openai"), None);
+        reg.clear_provider_key("openai").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provider_key_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let reg = Registry::new(home.path().to_path_buf());
+        reg.set_provider_key("anthropic", "k").unwrap();
+        let mode = std::fs::metadata(home.path().join("providers/anthropic.key"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn the_old_openrouter_key_file_is_migrated() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("openrouter.key"), " sk-old\n").unwrap();
+        let reg = Registry::new(home.path().to_path_buf());
+        assert_eq!(reg.provider_key("openrouter").as_deref(), Some("sk-old"));
+        assert!(home.path().join("providers/openrouter.key").exists());
+        assert!(home.path().join("openrouter.key").exists());
+        reg.set_provider_key("openrouter", "sk-new").unwrap();
+        assert_eq!(reg.provider_key("openrouter").as_deref(), Some("sk-new"));
+    }
 
     #[test]
     fn adds_lists_and_removes_projects() {
@@ -816,6 +1126,47 @@ mod tests {
                 ..s(2)
             })
             .is_err());
+        assert!(reg
+            .save_settings(&Settings {
+                digest_hour: 24,
+                ..s(2)
+            })
+            .is_err());
+
+        reg.save_settings(&Settings {
+            auth: AuthSettings {
+                github: GithubAuthSettings {
+                    allowed_users: vec!["alice".into(), "bob".into()],
+                    allowed_org: "acme-org".into(),
+                    allowed_team: "platform".into(),
+                    base_url: "https://harn.example.com".into(),
+                },
+                ..AuthSettings::default()
+            },
+            ..s(2)
+        })
+        .unwrap();
+        assert_eq!(
+            reg.settings().unwrap().auth.github,
+            GithubAuthSettings {
+                allowed_users: vec!["alice".into(), "bob".into()],
+                allowed_org: "acme-org".into(),
+                allowed_team: "platform".into(),
+                base_url: "https://harn.example.com".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn digest_last_sent_round_trips() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Registry::new(home.path().to_path_buf());
+        assert_eq!(reg.digest_last_sent().unwrap(), None);
+        reg.set_digest_last_sent("2026-12-01").unwrap();
+        assert_eq!(
+            reg.digest_last_sent().unwrap(),
+            Some("2026-12-01".to_string())
+        );
     }
 
     #[test]
@@ -991,6 +1342,29 @@ mod tests {
                 ..s(2)
             })
             .is_err());
+
+        reg.save_settings(&Settings {
+            auth: AuthSettings {
+                github: GithubAuthSettings {
+                    allowed_users: vec!["alice".into(), "bob".into()],
+                    allowed_org: "acme-org".into(),
+                    allowed_team: "platform".into(),
+                    base_url: "https://harn.example.com".into(),
+                },
+                ..AuthSettings::default()
+            },
+            ..s(2)
+        })
+        .unwrap();
+        assert_eq!(
+            reg.settings().unwrap().auth.github,
+            GithubAuthSettings {
+                allowed_users: vec!["alice".into(), "bob".into()],
+                allowed_org: "acme-org".into(),
+                allowed_team: "platform".into(),
+                base_url: "https://harn.example.com".into(),
+            }
+        );
     }
 
     #[test]
@@ -1043,5 +1417,23 @@ mod tests {
             reg.spent_since_day_before(now + DAY_MS + 1000).unwrap(),
             0.0
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn digest_settings_persist_postgres() {
+        let Some((_home, reg)) = postgres_registry() else {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        };
+        reg.save_settings(&Settings {
+            digest_enabled: true,
+            digest_hour: 6,
+            ..Settings::default()
+        })
+        .unwrap();
+        let s = reg.settings().unwrap();
+        assert!(s.digest_enabled);
+        assert_eq!(s.digest_hour, 6);
     }
 }

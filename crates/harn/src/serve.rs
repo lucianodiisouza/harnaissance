@@ -3,7 +3,9 @@
 //! `max_parallel` agents at once across all projects.
 
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,8 +18,12 @@ use crate::agent;
 use crate::assistant::{self, Action, Sessions};
 use crate::board::{self, Board, ChatEntry, Column, Kind, Source, Task};
 use crate::config::{self, Config};
+use crate::container;
+use crate::deploy;
 use crate::errlog;
+use crate::gh;
 use crate::git;
+use crate::github;
 use crate::inbox;
 use crate::land;
 use crate::planner;
@@ -25,7 +31,9 @@ use crate::projects::{AuthMode, Project, Registry, Settings};
 use crate::remote;
 use crate::run::{self, Status};
 use crate::runs;
+use crate::secrets;
 use crate::update;
+use crate::verify;
 
 /// The latest steps of an agent at work: tool calls, its notes, failures.
 #[derive(Debug, Clone, Serialize)]
@@ -45,8 +53,15 @@ pub struct App {
     pub reg: Registry,
     /// Serializes every read-modify-write of task files.
     lock: Mutex<()>,
+    /// One gate per project id: two cards of a project never land at once.
+    /// Held across the checks, so it is never taken while holding `lock`.
+    landing: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Ids of tasks whose agent is running in this process.
     running: Mutex<HashSet<String>>,
+    /// The cancel handle of each running card, by id, set by `stop`.
+    cancels: Mutex<HashMap<String, agent::Cancel>>,
+    /// Messages for running agents, by card id.
+    steers: Mutex<HashMap<String, agent::Steer>>,
     /// What each answering chat session or planning card is doing, by id.
     live: Mutex<HashMap<String, Live>>,
     /// The reply each chat session is writing right now.
@@ -54,6 +69,9 @@ pub struct App {
     /// Set when an agent hit the provider's usage limit: no card starts
     /// until then.
     pause: Mutex<Pause>,
+    /// Forces finish mode on or off regardless of the usage-limit windows;
+    /// `None` leaves the decision automatic.
+    finish_override: Mutex<Option<bool>>,
     /// The web app's folder, when this server serves one.
     web: std::sync::OnceLock<PathBuf>,
     /// Updating and restarting this server.
@@ -63,8 +81,12 @@ pub struct App {
     this: std::sync::OnceLock<std::sync::Weak<App>>,
     /// The last push of each project, by project id.
     pushes: Mutex<HashMap<String, PushRun>>,
+    /// Ids of projects with a deploy running now.
+    deploying: Mutex<HashSet<String>>,
     /// Holds the machine awake while `running` is non-empty.
     power: Mutex<crate::power::Hold>,
+    /// Whether this server was started with `--insecure-no-auth`.
+    insecure: std::sync::OnceLock<bool>,
     /// GitHub's state of each card's PR, cached for a short TTL.
     inbox: inbox::Cache,
     /// Logged-in sessions, by opaque session id. In memory only: restarting
@@ -72,9 +94,44 @@ pub struct App {
     sessions: Mutex<HashMap<String, Session>>,
     /// Consecutive failed logins, by lowercased username, for backoff.
     login_attempts: Mutex<HashMap<String, LoginAttempts>>,
+    /// A password login awaiting its TOTP step, by opaque pending id.
+    pending_logins: Mutex<HashMap<String, PendingLogin>>,
     /// Cloudflare Access's JWKS for `AuthMode::Proxy`, cached by team
     /// domain for [`CF_JWKS_TTL`] so every request does not refetch it.
     cf_jwks: Mutex<Option<CfJwks>>,
+    /// OIDC logins sent to the provider and not yet back, by `state`.
+    oidc_pending: Mutex<HashMap<String, OidcPending>>,
+    /// When `check_prs` last ran: it shells out to `gh`, so it does not run
+    /// on every tick.
+    pr_checked: Mutex<std::time::Instant>,
+    /// Outstanding GitHub OAuth `state` values, by value, to their expiry
+    /// (epoch ms): CSRF protection for the login redirect, consumed once by
+    /// the callback.
+    oauth_states: Mutex<HashMap<String, u64>>,
+    /// What the callback route asks GitHub through: the real thing, unless
+    /// a test swaps in a fake with [`App::set_github_client`].
+    github_client: Mutex<Arc<dyn github::Client>>,
+    /// The agent CLIs found at start, or at the last refresh.
+    catalog: Mutex<Vec<crate::catalog::Entry>>,
+}
+
+/// Every known agent CLI, looked up on `PATH`.
+fn detect_catalog() -> Vec<crate::catalog::Entry> {
+    [
+        (config::AgentKind::Claude, "claude"),
+        (config::AgentKind::Codex, "codex"),
+    ]
+    .into_iter()
+    .map(|(k, c)| crate::catalog::detect(k, c))
+    .collect()
+}
+
+/// What `oidc_login` remembers until the provider redirects back.
+struct OidcPending {
+    verifier: String,
+    nonce: String,
+    /// Epoch ms, for `PENDING_LOGIN_TTL_MS`.
+    at: u64,
 }
 
 /// A cached Cloudflare Access JWKS, keyed by the team domain it came from.
@@ -94,6 +151,20 @@ struct Session {
     csrf: String,
     expires_at: u64,
 }
+
+/// A password login that matched but is waiting on a TOTP code or recovery
+/// code before a session is issued.
+#[derive(Debug, Clone)]
+struct PendingLogin {
+    username: String,
+    /// Epoch ms it was created, for `PENDING_LOGIN_TTL_MS`.
+    at: u64,
+    /// Set when `require_totp` is on and no factor is active: the id is
+    /// only good for the TOTP enroll and confirm routes, not a code step.
+    enroll: bool,
+}
+
+const PENDING_LOGIN_TTL_MS: u64 = 5 * 60 * 1000;
 
 #[derive(Debug, Clone, Default)]
 struct LoginAttempts {
@@ -150,6 +221,9 @@ pub struct PushRun {
     pub at: Option<u64>,
 }
 
+/// How long `check_prs` waits between runs.
+const PR_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Default)]
 struct Pause {
     /// Epoch ms; 0 when not paused.
@@ -159,7 +233,9 @@ struct Pause {
     strikes: u32,
 }
 
-/// Why the worker is holding new cards back, if it is.
+/// Why the worker is holding new cards back, if it is. `kind` is one of
+/// `"restarting"`, `"paused"`, `"usage_limit"`, `"budget"`, or (reported
+/// separately, not a full stop) `"finish_mode"`.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Hold {
@@ -177,6 +253,10 @@ impl From<anyhow::Error> for Fail {
     fn from(e: anyhow::Error) -> Self {
         Fail(500, format!("{e:#}"))
     }
+}
+
+fn no_source() -> Fail {
+    conflict("no source checkout to update from: run `harn service install` from one")
 }
 
 fn bad(msg: impl Into<String>) -> Fail {
@@ -209,6 +289,60 @@ fn not_found_err() -> anyhow::Error {
 
 type Reply = std::result::Result<Value, Fail>;
 
+/// The `pending` login id in a JSON request body, if it carries one.
+/// The short smoke check after a successful deploy: the verifier looks at
+/// the deployed URL only. Logged beside the card's last run (or a log of its
+/// own); returns the note for the card and what it cost.
+fn smoke_after_deploy(root: &Path, cfg: &Config, url: &str, card: Option<&str>) -> (String, f64) {
+    let vcfg = match cfg.for_agent(&cfg.verify.agent) {
+        Ok(c) => c,
+        Err(e) => return (format!("Smoke check skipped: {e:#}"), 0.0),
+    };
+    let last_run = card
+        .and_then(|id| Board::open(root).get(id).ok().flatten())
+        .and_then(|t| t.runs.last().cloned())
+        .map(|n| runs::runs_dir(root).join(n))
+        .filter(|p| p.is_file());
+    let log = match last_run {
+        Some(p) => crate::runlog::RunLog::append(&p),
+        None => crate::runlog::RunLog::create(root, "smoke"),
+    };
+    let Ok(mut log) = log else {
+        return ("Smoke check skipped: cannot write the run log".into(), 0.0);
+    };
+    let shots = log
+        .path
+        .with_extension("shots")
+        .join(format!("smoke-{}", crate::runlog::now_ms()));
+    match verify::smoke(root, &vcfg, url, &shots, &mut |_| {}) {
+        Ok(out) => {
+            let _ = log.event("smoke", &out.event());
+            let line = if out.passed() {
+                format!("Smoke check passed at {url}: {}", out.summary())
+            } else {
+                format!("Smoke check failed at {url}: {}", out.summary())
+            };
+            (line, out.cost_usd)
+        }
+        Err(e) => {
+            let _ = log.event(
+                "smoke",
+                &json!({ "url": url, "passed": false, "error": format!("{e:#}") }),
+            );
+            (format!("Smoke check could not run at {url}: {e:#}"), 0.0)
+        }
+    }
+}
+
+fn pending_id_in(body: &str) -> Option<String> {
+    serde_json::from_str::<Value>(body)
+        .ok()?
+        .get("pending")?
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
 /// Automatic land attempts (rebase requeues and backoff retries) before
 /// autopilot leaves an approved card in Review for a person.
 const MAX_LAND_ATTEMPTS: u32 = 5;
@@ -224,10 +358,14 @@ impl App {
         let app = Arc::new(Self {
             reg: Registry::new(home),
             lock: Mutex::new(()),
+            landing: Mutex::new(HashMap::new()),
             running: Mutex::new(HashSet::new()),
+            cancels: Mutex::new(HashMap::new()),
+            steers: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
             drafts: Mutex::new(HashMap::new()),
             pause: Mutex::new(Pause::default()),
+            finish_override: Mutex::new(None),
             web: std::sync::OnceLock::new(),
             update: Mutex::new(update::State {
                 step: "idle".into(),
@@ -235,11 +373,23 @@ impl App {
             }),
             this: std::sync::OnceLock::new(),
             pushes: Mutex::new(HashMap::new()),
+            deploying: Mutex::new(HashSet::new()),
             power: Mutex::new(crate::power::Hold::default()),
+            insecure: std::sync::OnceLock::new(),
             inbox: inbox::Cache::default(),
             sessions: Mutex::new(HashMap::new()),
             login_attempts: Mutex::new(HashMap::new()),
+            pending_logins: Mutex::new(HashMap::new()),
             cf_jwks: Mutex::new(None),
+            oidc_pending: Mutex::new(HashMap::new()),
+            pr_checked: Mutex::new(
+                std::time::Instant::now()
+                    .checked_sub(PR_CHECK_INTERVAL)
+                    .unwrap_or_else(std::time::Instant::now),
+            ),
+            oauth_states: Mutex::new(HashMap::new()),
+            github_client: Mutex::new(Arc::new(github::Http)),
+            catalog: Mutex::new(detect_catalog()),
         });
         let _ = app.this.set(Arc::downgrade(&app));
         app
@@ -248,7 +398,8 @@ impl App {
     /// Tasks left in Running by a previous server go to Failed.
     pub fn recover(&self) -> Result<()> {
         let _g = self.lock.lock().unwrap();
-        for p in self.reg.list()? {
+        let projects = self.reg.list()?;
+        for p in projects.iter().cloned() {
             let board = Board::open(&p.path);
             // Cards from before card numbers get theirs.
             board.backfill()?;
@@ -260,7 +411,13 @@ impl App {
                 }
                 if t.column == Column::Running {
                     let auto = Config::load(&p.path)
-                        .map(|c| c.autopilot.queue || c.autopilot.land == config::Land::Merge)
+                        .map(|c| {
+                            c.autopilot.queue
+                                || matches!(
+                                    c.autopilot.land,
+                                    config::Land::Merge | config::Land::Pr
+                                )
+                        })
                         .unwrap_or(false);
                     if auto && t.feedback.is_none() {
                         // On autopilot nobody may be around to press Retry.
@@ -303,7 +460,52 @@ impl App {
                 }
             }
         }
+        remove_orphan_containers(&projects);
         Ok(())
+    }
+
+    /// Every task of every project in `project_id`'s group, or just that
+    /// project's own board when it is in no group.
+    fn group_tasks(&self, project_id: &str) -> Result<Vec<Task>> {
+        let projects = self.reg.list()?;
+        let gid = projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .ok_or_else(|| anyhow!("no project {project_id}"))?
+            .group_id
+            .clone();
+        let mut out = Vec::new();
+        for p in projects {
+            if p.id == project_id || (gid.is_some() && p.group_id == gid) {
+                out.extend(Board::open(&p.path).list()?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Cards of the other projects in the task's group, each with its
+    /// project's name and card prefix, for the dependency picker.
+    fn group_cards(&self, id: &str) -> Reply {
+        let (p, _, _) = self.task(id)?;
+        let Some(gid) = p.group_id.clone() else {
+            return Ok(json!([]));
+        };
+        let mut out = Vec::new();
+        for q in self.reg.list()? {
+            if q.id == p.id || q.group_id.as_deref() != Some(gid.as_str()) {
+                continue;
+            }
+            let prefix = Config::load(&q.path)
+                .map(|c| c.board.prefix)
+                .unwrap_or_default();
+            for t in Board::open(&q.path).list()? {
+                let mut v = json!(t);
+                v["projectName"] = json!(q.name);
+                v["prefix"] = json!(prefix);
+                out.push(v);
+            }
+        }
+        Ok(json!(out))
     }
 
     fn find(&self, id: &str) -> Result<Option<(Project, Board, Task)>> {
@@ -326,6 +528,54 @@ impl App {
             board.save(&mut t)?;
         }
         Ok(())
+    }
+
+    /// A person's forced on/off for finish mode, overriding the automatic
+    /// decision from the usage-limit windows. `None` is automatic.
+    pub fn finish_override(&self) -> Option<bool> {
+        *self.finish_override.lock().unwrap()
+    }
+
+    pub fn set_finish_override(&self, v: Option<bool>) {
+        *self.finish_override.lock().unwrap() = v;
+    }
+
+    /// Whether finish mode is active for `limits`: the override if a person
+    /// set one, otherwise the automatic decision from the usage-limit
+    /// windows the CLI last reported.
+    fn finish_active(&self, limits: &config::Limits, now: u64) -> bool {
+        self.finish_override()
+            .unwrap_or_else(|| crate::finish::active(&agent::rate_limits(), limits, now))
+    }
+
+    /// Finish mode's status for the UI: the hold plus every project whose own
+    /// `[limits]` (or the override) says it is active; `None` when no project is.
+    pub fn finish_status(&self) -> Result<Option<Value>> {
+        let now = crate::runlog::now_ms() as u64;
+        self.finish_status_with(|limits| self.finish_active(limits, now))
+    }
+
+    fn finish_status_with(
+        &self,
+        active: impl Fn(&config::Limits) -> bool,
+    ) -> Result<Option<Value>> {
+        let mut projects = Vec::new();
+        for p in self.reg.list()? {
+            let limits = Config::load(&p.path).map(|c| c.limits).unwrap_or_default();
+            if active(&limits) {
+                projects.push(json!({ "id": p.id, "name": p.name }));
+            }
+        }
+        if projects.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(json!({
+            "kind": "finish_mode",
+            "reason": "Near the Claude usage limit: cards already underway keep going, \
+                       fresh cards wait.",
+            "until": null,
+            "projects": projects,
+        })))
     }
 
     /// Starts Ready tasks while there are free slots. Returns how many started.
@@ -373,11 +623,33 @@ impl App {
         Ok(None)
     }
 
+    /// Once a day, past `digestHour` local time, pushes a summary of what
+    /// happened across every project overnight.
+    fn send_digest_if_due(&self) -> Result<()> {
+        let settings = self.reg.settings()?;
+        if !settings.digest_enabled {
+            return Ok(());
+        }
+        let (today, hour) = local_now()?;
+        let last_sent = self.reg.digest_last_sent()?;
+        if !digest_due(last_sent.as_deref(), &today, hour, settings.digest_hour) {
+            return Ok(());
+        }
+        let now = crate::runlog::now_ms() as u64;
+        let text = compose_digest(&self.reg, now, self.hold()?)?;
+        self.reg.notify_push("Morning digest", &text);
+        self.reg.set_digest_last_sent(&today)
+    }
+
     pub fn tick(self: &Arc<Self>) -> Result<usize> {
         self.restart_when_idle();
+        if let Err(e) = self.send_digest_if_due() {
+            eprintln!("harn serve: digest: {e:#}");
+        }
         if let Err(e) = self.file_errors() {
             eprintln!("harn serve: filing error cards: {e:#}");
         }
+        self.check_prs()?;
         if self.hold()?.is_some() {
             return Ok(0);
         }
@@ -395,16 +667,19 @@ impl App {
         let mut to_plan = None;
         {
             let _g = self.lock.lock().unwrap();
+            let now = crate::runlog::now_ms() as u64;
             let mut ready = Vec::new();
             let mut backlog = Vec::new();
             let mut planning = false;
             let mut done = HashSet::new();
             let mut running_touches = Vec::new();
+            let mut finishing: HashMap<String, bool> = HashMap::new();
             for p in self.reg.list()? {
-                let auto_plan = !review_only
-                    && Config::load(&p.path)
-                        .map(|c| c.autopilot.plan)
-                        .unwrap_or(false);
+                let cfg = Config::load(&p.path).ok();
+                let auto_plan = !review_only && cfg.as_ref().is_some_and(|c| c.autopilot.plan);
+                let limits = cfg.map(|c| c.limits).unwrap_or_default();
+                let finish = self.finish_active(&limits, now);
+                finishing.insert(p.id.clone(), finish);
                 let tasks = Board::open(&p.path).list()?;
                 let epics: HashSet<&str> = tasks
                     .iter()
@@ -419,19 +694,24 @@ impl App {
                     if t.column == Column::Running {
                         running_touches.push(t.touches.clone());
                     }
-                    if t.column == Column::Ready && !t.is_epic() {
+                    if t.column == Column::Ready && !t.is_epic() && !t.paused {
                         if !review_only || is_rework(&t) {
                             ready.push((p.clone(), t));
                         }
-                    } else if auto_plan && unplanned(&t, &epics) {
+                    } else if auto_plan && !finish && unplanned(&t, &epics) {
                         backlog.push((p.clone(), t));
                     }
                 }
             }
-            for (p, mut t) in pick_ready(ready, &done, free, &mut running_touches) {
+            let active_for = |p: &Project| *finishing.get(&p.id).unwrap_or(&false);
+            for (p, mut t) in pick_ready(ready, &done, free, &mut running_touches, active_for) {
                 t.column = Column::Running;
                 t.error = None;
                 Board::open(&p.path).save(&mut t)?;
+                self.cancels
+                    .lock()
+                    .unwrap()
+                    .insert(t.id.clone(), agent::Cancel::new());
                 self.running.lock().unwrap().insert(t.id.clone());
                 picked.push((p, t));
             }
@@ -515,6 +795,51 @@ impl App {
         Ok(())
     }
 
+    /// Checks every Review card with an open pull request and lands the
+    /// ones GitHub has merged, the same way a local merge does.
+    fn check_prs(&self) -> Result<()> {
+        {
+            let mut last = self.pr_checked.lock().unwrap();
+            if last.elapsed() < PR_CHECK_INTERVAL {
+                return Ok(());
+            }
+            *last = std::time::Instant::now();
+        }
+        // List the candidates under the lock, ask GitHub without it (each
+        // call is a network round trip), then lock again per card.
+        let mut candidates = Vec::new();
+        {
+            let _g = self.lock.lock().unwrap();
+            for p in self.reg.list()? {
+                match Board::open(&p.path).list() {
+                    Ok(tasks) => candidates.extend(tasks.into_iter().filter_map(|t| {
+                        let url = t.pr_url.clone()?;
+                        (t.column == Column::Review).then(|| (p.clone(), t.id, url))
+                    })),
+                    Err(e) => eprintln!("harn serve: checking PRs of {}: {e:#}", p.name),
+                }
+            }
+        }
+        for (p, id, url) in candidates {
+            if !matches!(gh::pr_state(&p.path, &url), Ok(s) if s == "MERGED") {
+                continue;
+            }
+            let _g = self.lock.lock().unwrap();
+            let board = Board::open(&p.path);
+            let Ok(Some(mut t)) = board.get(&id) else {
+                continue;
+            };
+            if t.column != Column::Review || t.pr_url.as_deref() != Some(url.as_str()) {
+                continue;
+            }
+            match complete_via_pr(&p, &board, &mut t) {
+                Ok(()) => close_epics(&board),
+                Err(e) => eprintln!("harn serve: landing {id} after its PR merged: {e:#}"),
+            }
+        }
+        Ok(())
+    }
+
     /// A restart waits for every agent, planner and chat reply to finish, so
     /// none is cut off and nothing is left running behind the new process.
     fn restart_when_idle(&self) {
@@ -530,8 +855,48 @@ impl App {
         }
         self.set_update("restarting", "Restarting");
         errlog::info("restarting");
-        if let Err(e) = update::restart() {
+        // The swapped-in version, when one is installed; else this binary.
+        let installed = crate::versions::current_binary(self.reg.home());
+        let exe = if installed.is_file() {
+            installed
+        } else {
+            match std::env::current_exe() {
+                Ok(e) => e,
+                Err(e) => return self.fail_update(&e.into()),
+            }
+        };
+        if let Err(e) = update::restart_at(&exe) {
             self.fail_update(&e);
+        }
+    }
+
+    /// The checkout versions are built from: the one this binary was built
+    /// in, else the one recorded when the service was installed.
+    fn source(&self) -> Option<update::Source> {
+        update::Source::of_this_binary()
+            .or_else(|| crate::versions::recorded_source(self.reg.home()))
+    }
+
+    /// What a finished gated build means for the update: waiting to restart
+    /// onto the new version, or a failure that names the gate and leaves
+    /// the running version alone.
+    fn finish_update(&self, outcome: Result<crate::versions::Outcome>) {
+        match outcome {
+            Ok(crate::versions::Outcome::Swapped { .. }) => {
+                self.update.lock().unwrap().behind = Some(0);
+                self.set_update(
+                    "waiting",
+                    "Built and checked. Restarting once the running agents finish",
+                );
+            }
+            Ok(crate::versions::Outcome::UpToDate { .. }) => {
+                self.update.lock().unwrap().behind = Some(0);
+                self.set_update("idle", "Already up to date.");
+            }
+            Ok(crate::versions::Outcome::Skipped { reason }) => {
+                self.fail_update(&anyhow!("{reason}"))
+            }
+            Err(e) => self.fail_update(&e),
         }
     }
 
@@ -552,16 +917,41 @@ impl App {
         u.log = lines.map(str::to_string).collect();
     }
 
+    /// One provider's status, without its key.
+    fn provider_json(&self, id: &str) -> Reply {
+        let s = self
+            .reg
+            .provider_status()
+            .into_iter()
+            .find(|s| s.id == id)
+            .ok_or_else(not_found)?;
+        Ok(json!(s))
+    }
+
     fn server_info(&self) -> Reply {
-        let src = update::Source::of_this_binary();
-        let version = src.as_ref().and_then(|s| update::version(&s.repo).ok());
+        let src = self.source();
+        let checkout = src.as_ref().and_then(|s| update::version(&s.repo).ok());
+        let installed = crate::versions::current_version(self.reg.home())
+            .map(|v| v.chars().take(7).collect::<String>());
+        let version = installed.or_else(|| checkout.as_ref().map(|v| v.0.clone()));
+        let finish_override = match self.finish_override() {
+            Some(true) => "on",
+            Some(false) => "off",
+            None => "auto",
+        };
+        let settings = self.reg.settings()?;
+        let github_enabled = settings.auth.mode == AuthMode::Password
+            && github::configured(self.reg.home(), &settings.auth.github);
         Ok(json!({
             "source": src.as_ref().map(|s| s.repo.display().to_string()),
-            "version": version.as_ref().map(|v| &v.0),
-            "dirty": version.as_ref().is_some_and(|v| v.1),
+            "version": version,
+            "dirty": checkout.as_ref().is_some_and(|v| v.1),
             "paused": self.reg.paused(),
             "reviewOnly": self.reg.review_only(),
             "update": *self.update.lock().unwrap(),
+            "finishOverride": finish_override,
+            "insecureNoAuth": *self.insecure.get().unwrap_or(&false),
+            "githubLoginEnabled": github_enabled,
         }))
     }
 
@@ -600,7 +990,7 @@ impl App {
         if let Some(id) = &s.project {
             return list.into_iter().find(|p| &p.id == id);
         }
-        let repo = update::Source::of_this_binary()?.repo;
+        let repo = self.source()?.repo;
         let repo = repo.canonicalize().unwrap_or(repo);
         list.into_iter()
             .find(|p| p.path.canonicalize().ok().as_deref() == Some(repo.as_path()))
@@ -682,8 +1072,7 @@ impl App {
     }
 
     fn check_update(&self) -> Reply {
-        let src = update::Source::of_this_binary()
-            .ok_or_else(|| conflict("this harn does not run from a source checkout"))?;
+        let src = self.source().ok_or_else(no_source)?;
         let n = update::behind(&src.repo).map_err(|e| Fail(502, format!("{e:#}")))?;
         let mut u = self.update.lock().unwrap();
         u.behind = Some(n);
@@ -701,8 +1090,7 @@ impl App {
     /// Pulls and builds in the background, then restarts once idle. With
     /// `pull` false it only restarts.
     fn start_update(&self, pull: bool) -> Reply {
-        let src = update::Source::of_this_binary()
-            .ok_or_else(|| conflict("this harn does not run from a source checkout"))?;
+        let src = self.source().ok_or_else(no_source)?;
         {
             let u = self.update.lock().unwrap();
             if !matches!(u.step.as_str(), "idle" | "failed") {
@@ -720,24 +1108,28 @@ impl App {
             .and_then(|w| w.upgrade())
             .ok_or_else(|| Fail(500, "server not ready".into()))?;
         std::thread::spawn(move || {
-            let web = app.web.get().cloned();
-            let res = update::pull_and_build(&src, web.as_deref(), &mut |step, msg| {
-                app.set_update(step, msg)
-            });
-            match res {
-                Ok(()) => {
-                    let mut u = app.update.lock().unwrap();
-                    u.behind = Some(0);
-                    drop(u);
-                    app.set_update(
-                        "waiting",
-                        "Built. Restarting once the running agents finish",
-                    );
-                }
-                Err(e) => app.fail_update(&e),
-            }
+            let outcome = app.pull_gate_and_swap(&src);
+            app.finish_update(outcome);
         });
         self.server_info()
+    }
+
+    /// Pulls `src`, then builds the new revision and installs it as
+    /// `current` only if its build, checks and reference eval all pass.
+    fn pull_gate_and_swap(&self, src: &update::Source) -> Result<crate::versions::Outcome> {
+        update::pull(&src.repo)?;
+        self.set_update("building", "Building and checking the new version");
+        let cfg = Config::load(&src.repo)?;
+        let cases = crate::eval::load(&src.repo.join(crate::eval::DEFAULT_SUITE))?;
+        crate::versions::gate_and_swap_revision(
+            &src.repo,
+            self.reg.home(),
+            "HEAD",
+            src.release,
+            src.repo.join("web/package.json").is_file(),
+            &cfg,
+            &cases,
+        )
     }
 
     fn run_task(&self, p: &Project, task: &Task) {
@@ -758,7 +1150,17 @@ impl App {
                 task.prompt(),
                 wt.base
             ),
+            // A session to continue, with nothing new to say.
+            (None, Some(_)) if task.session.is_some() => "Continue where you left off.".to_string(),
             _ => task.prompt(),
+        };
+        let prompt = match &existing {
+            Some(wt) if task.by_hand => format!(
+                "{prompt}\n\nA person changed files by hand on this branch since your last run \
+                 (see `git log {}..HEAD`). Read their commits and build on them.",
+                wt.base
+            ),
+            _ => prompt,
         };
         let cfg = Config::load(&p.path).and_then(|cfg| match &task.agent {
             Some(a) => cfg.for_agent(a),
@@ -768,6 +1170,7 @@ impl App {
             .as_ref()
             .map(|c| c.autopilot.clone())
             .unwrap_or_default();
+        let no_checks = cfg.as_ref().is_ok_and(|c| c.checks.is_empty());
         if let Some(why) = cfg
             .as_ref()
             .ok()
@@ -786,6 +1189,34 @@ impl App {
                 ),
             );
         }
+        let cancel = self.cancels.lock().unwrap().get(&task.id).cloned();
+        // Only a branch already worked on has a session to resume.
+        let session = existing.as_ref().and(task.session.clone());
+        let steerable = cfg
+            .as_ref()
+            .is_ok_and(|c| c.agent.kind == config::AgentKind::Claude);
+        let steer = {
+            let (board, id) = (Board::open(&p.path), task.id.clone());
+            agent::Steer::new(
+                session,
+                steerable,
+                Some(Box::new(move |_| {
+                    let _ = board.post(
+                        &id,
+                        &ChatEntry::new(
+                            "harn",
+                            "status",
+                            "Delivered to the agent at its next turn.",
+                        )
+                        .with_meta(json!({ "deliveredAt": crate::runlog::now_ms() as u64 })),
+                    );
+                })),
+            )
+        };
+        self.steers
+            .lock()
+            .unwrap()
+            .insert(task.id.clone(), steer.clone());
         let outcome = cfg
             .and_then(|mut cfg| {
                 // The cap is per card: what earlier runs spent counts.
@@ -803,7 +1234,17 @@ impl App {
                 Ok(cfg)
             })
             .and_then(|cfg| {
-                run::run_observed(&p.path, &prompt, &cfg, None, existing.as_ref(), &mut |s| {
+                run::run_observed(
+                    &p.path,
+                    &prompt,
+                    &cfg,
+                    None,
+                    existing.as_ref(),
+                    Some(&self.reg),
+                    Some(task),
+                    cancel.as_ref(),
+                    Some(&steer),
+                    &mut |s| {
                     let log = s.log.file_name().map(|n| n.to_string_lossy().into_owned());
                     let _ = self.update(p, &task.id, |t| {
                         t.branch = Some(s.branch.clone());
@@ -811,6 +1252,7 @@ impl App {
                         t.base = Some(s.base.clone());
                         t.runs.extend(log);
                         t.feedback = None;
+                        t.by_hand = false;
                     });
                 })
             });
@@ -818,6 +1260,48 @@ impl App {
         let board = Board::open(&p.path);
         if let Ok(s) = &outcome {
             let _ = self.reg.spend(&p.id, "run", s.cost_usd);
+        }
+        // A stop keeps the work and the branch: Failed, nothing else.
+        if let Ok(s) = &outcome {
+            if s.status == Status::Stopped {
+                let log = s.log.file_name().map(|n| n.to_string_lossy().into_owned());
+                post_run(&board, &task.id, &author, &s.log, log.as_deref());
+                let paused = board.get(&task.id).ok().flatten().is_some_and(|t| t.paused);
+                let _ = board.post(
+                    &task.id,
+                    &ChatEntry::new(
+                        "harn",
+                        if paused { "status" } else { "error" },
+                        if paused {
+                            "Paused. Resume continues the same session."
+                        } else {
+                            "Stopped by you."
+                        },
+                    ),
+                );
+                let (cost, usage, attempts) = (s.cost_usd, s.usage.total(), s.attempts);
+                let session = s.session.clone();
+                let _ = self.update(p, &task.id, |t| {
+                    t.tokens += usage;
+                    t.cost_usd += cost;
+                    t.attempts += attempts;
+                    if session.is_some() {
+                        t.session = session;
+                    }
+                    self.drain_steer(t);
+                    if t.paused {
+                        // Out of the run, not out of the queue: Resume
+                        // continues the same session on the same worktree.
+                        t.column = Column::Ready;
+                        t.error = None;
+                    } else {
+                        t.column = Column::Failed;
+                        t.error = Some(run::STOPPED.to_string());
+                    }
+                });
+                self.forget_run(&task.id);
+                return;
+            }
         }
         // The provider's usage limit is not the card's fault: back to the
         // queue, and the worker waits for the reset.
@@ -838,10 +1322,18 @@ impl App {
                 );
                 let (cost, usage, attempts) = (s.cost_usd, s.usage.total(), s.attempts);
                 let feedback = task.feedback.clone();
+                let (model, model_reason) = (s.model.clone(), s.model_reason.clone());
+                let session = s.session.clone();
                 let _ = self.update(p, &task.id, |t| {
+                    if session.is_some() {
+                        t.session = session;
+                    }
+                    self.drain_steer(t);
                     t.tokens += usage;
                     t.cost_usd += cost;
                     t.attempts += attempts;
+                    t.model = model.clone();
+                    t.model_reason = model_reason.clone();
                     // The card keeps its branch and worktree so the next run
                     // resumes the interrupted work instead of starting over.
                     t.feedback = feedback;
@@ -850,7 +1342,7 @@ impl App {
                     }
                     t.column = Column::Ready;
                 });
-                self.running.lock().unwrap().remove(&task.id);
+                self.forget_run(&task.id);
                 return;
             }
             self.pause.lock().unwrap().strikes = 0;
@@ -877,6 +1369,7 @@ impl App {
                             if s.attempts == 1 { "" } else { "s" }
                         ),
                     },
+                    Status::Stopped => run::STOPPED.to_string(),
                     Status::AgentError => format!(
                         "The agent stopped with an error: {}",
                         s.error.clone().unwrap_or_default()
@@ -894,12 +1387,19 @@ impl App {
             }
         }
         let mut resent = false;
+        let mut reached: Option<Column> = None;
         let _ = self.update(p, &task.id, |t| {
+            self.drain_steer(t);
             match outcome {
                 Ok(s) => {
+                    if s.session.is_some() {
+                        t.session = s.session.clone();
+                    }
                     t.attempts += s.attempts;
                     t.tokens += s.usage.total();
                     t.cost_usd += s.cost_usd;
+                    t.model = s.model.clone();
+                    t.model_reason = s.model_reason.clone();
                     t.review = s.review.as_ref().map(|r| json!(r));
                     if s.status == Status::Passed {
                         t.column = Column::Review;
@@ -918,6 +1418,7 @@ impl App {
                     t.error = Some(format!("{e:#}"));
                 }
             }
+            reached = Some(t.column);
             // Comments left during the run send it straight back, first in
             // its priority, without waiting for a person in Review.
             if let Some(notes) = t.pending.take() {
@@ -925,6 +1426,19 @@ impl App {
                 resent = true;
             }
         });
+        if !resent && matches!(reached, Some(Column::Review) | Some(Column::Failed)) {
+            if let Ok(settings) = self.reg.settings() {
+                if settings.notifications_enabled {
+                    let verb = if reached == Some(Column::Review) {
+                        "is ready for review"
+                    } else {
+                        "failed"
+                    };
+                    self.reg
+                        .notify_push(&format!("{} {verb}", p.name), &task.title);
+                }
+            }
+        }
         if resent {
             let _ = board.post(
                 &task.id,
@@ -935,10 +1449,96 @@ impl App {
                 ),
             );
         }
-        if approved && !resent && autopilot.land == config::Land::Merge {
+        let held = reached == Some(Column::Review)
+            && !resent
+            && self.hold_without_checks(p, &board, &task.id, &autopilot, approved, no_checks);
+        if held {
+            // Stays in Review for a person.
+        } else if approved && !resent && autopilot.land == config::Land::Merge {
             self.land_or_requeue(p, &task.id);
+        } else if approved && !resent && autopilot.land == config::Land::Pr {
+            if let Err(Fail(_, msg)) = self.open_pr(&task.id) {
+                let _ = board.post(
+                    &task.id,
+                    &ChatEntry::new(
+                        "harn",
+                        "error",
+                        format!(
+                            "Autopilot could not open a pull request, so it waits in Review: {msg}"
+                        ),
+                    ),
+                );
+            }
         }
-        self.running.lock().unwrap().remove(&task.id);
+        self.forget_run(&task.id);
+    }
+
+    /// Drops what a finished run left in the in-memory maps.
+    fn forget_run(&self, id: &str) {
+        self.running.lock().unwrap().remove(id);
+        self.cancels.lock().unwrap().remove(id);
+        self.steers.lock().unwrap().remove(id);
+    }
+
+    /// A message the agent never took (the run ended first, or it cannot
+    /// resume a session) goes through `pending`, so nothing is lost or sent
+    /// twice.
+    fn drain_steer(&self, t: &mut Task) {
+        let left = self
+            .steers
+            .lock()
+            .unwrap()
+            .get(&t.id)
+            .and_then(|s| s.take_unsent());
+        if let Some(text) = left {
+            t.pending = Some(join_notes(t.pending.take(), &text));
+        }
+    }
+
+    /// For a card that reached Review in a project with no `checks`: looks
+    /// for a stack again and proposes its checks (autopilot applies them).
+    /// True when autopilot must not land the card because none exist.
+    fn hold_without_checks(
+        &self,
+        p: &Project,
+        board: &Board,
+        id: &str,
+        autopilot: &config::Autopilot,
+        approved: bool,
+        no_checks: bool,
+    ) -> bool {
+        if !no_checks {
+            return false;
+        }
+        let proposal = crate::inspect::propose_checks(&p.path).ok().flatten();
+        let on = autopilot.queue || autopilot.plan || autopilot.land != config::Land::Review;
+        if let (Some(_), true) = (&proposal, on) {
+            if let Ok(Some(done)) = crate::inspect::accept_proposal(&p.path) {
+                let _ = board.post(
+                    id,
+                    &ChatEntry::new(
+                        "harn",
+                        "status",
+                        format!(
+                            "No checks were configured; autopilot applied the ones it found in harn.toml: {}",
+                            done.checks.join(", ")
+                        ),
+                    ),
+                );
+                return false;
+            }
+        }
+        if approved && autopilot.land != config::Land::Review {
+            let _ = board.post(
+                id,
+                &ChatEntry::new(
+                    "harn",
+                    "status",
+                    "No checks are configured, so autopilot will not merge this. Add checks in harn.toml or accept the proposal in Config.",
+                ),
+            );
+        }
+        true
     }
 
     /// Holds the worker back until `reset` (epoch ms), or for a backoff of
@@ -1014,19 +1614,39 @@ impl App {
                 goal: board::goal_line(&t.body).unwrap_or_default(),
             })
             .collect();
+        // Other projects in this card's group: subtasks may be placed there.
+        let siblings: Vec<Project> = match &p.group_id {
+            Some(gid) => self
+                .reg
+                .list()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|q| q.id != p.id && q.group_id.as_ref() == Some(gid))
+                .collect(),
+            None => Vec::new(),
+        };
+        let sibling_names: Vec<(String, String)> = siblings
+            .iter()
+            .map(|q| (q.id.clone(), q.name.clone()))
+            .collect();
         let outcome = Config::load(&p.path).and_then(|cfg| {
             let profiles: Vec<(String, String)> = cfg
                 .agents
                 .iter()
                 .map(|(n, pr)| (n.clone(), pr.description.clone()))
                 .collect();
-            let pcfg = cfg.for_agent("planner")?;
+            let mut pcfg = cfg.for_agent("planner")?;
+            let choice = crate::models::choose(&pcfg, crate::models::Role::Planner, task, 1);
+            if let Some(m) = choice.model {
+                pcfg.agent.model = Some(m);
+            }
             planner::plan(
                 &p.path,
                 &request,
                 &pcfg,
                 &profiles,
                 &other_cards,
+                &sibling_names,
                 &mut |line| self.note_line(&task.id, line),
             )
             .map(|o| (o, cfg))
@@ -1039,6 +1659,7 @@ impl App {
         let Ok(Some(mut t)) = board.get(&task.id) else {
             return;
         };
+        let all_cards = self.group_tasks(&t.project).unwrap_or(all_cards);
         t.planning = false;
         match outcome {
             Ok((o, cfg)) => {
@@ -1088,22 +1709,31 @@ impl App {
                     t.column = Column::Ready;
                     t.order = board.next_order(Column::Ready).unwrap_or(t.order);
                 }
+                fill_touches(&p.path, &mut t);
                 let mut order = t.order;
                 let mut subs = Vec::new();
                 let created_ids: Vec<String> =
                     o.plan.subtasks.iter().map(|_| board::new_id()).collect();
-                let depends_on = planner::resolve_depends_on(&o.plan.subtasks, &created_ids);
+                let depends_on = planner::resolve_depends_on(&o.plan.subtasks, &created_ids, &t.id);
                 for (i, sub) in o.plan.subtasks.iter().enumerate() {
                     order += 0.001;
-                    let mut st = Task::new(&p.id, &sub.title, &sub.body, col, order);
+                    let target = sub
+                        .project
+                        .as_ref()
+                        .and_then(|id| siblings.iter().find(|q| &q.id == id))
+                        .unwrap_or(p);
+                    let sboard = Board::open(&target.path);
+                    let mut st = Task::new(&target.id, &sub.title, &sub.body, col, order);
                     st.id = created_ids[i].clone();
                     st.agent = valid(&sub.agent);
-                    st.parent = Some(t.id.clone());
+                    // A card's parent must be on its own board.
+                    st.parent = (target.id == p.id).then(|| t.id.clone());
                     st.priority = t.priority;
                     st.depends_on = depends_on[i].clone();
                     st.touches = sub.touches.clone();
-                    if board.save(&mut st).is_ok() {
-                        let _ = board.post(
+                    fill_touches(&target.path, &mut st);
+                    if sboard.save(&mut st).is_ok() {
+                        let _ = sboard.post(
                             &st.id,
                             &ChatEntry::new(
                                 "planner",
@@ -1219,8 +1849,16 @@ impl App {
                     }
                     self.drafts.lock().unwrap().remove(sid);
                     let mut lines = Vec::new();
+                    // Cards made in this answer, by lowercased title, so later
+                    // actions can refer to them before they have an id.
+                    let mut made = HashMap::new();
+                    let mut asked = Vec::new();
                     for a in actions {
-                        match self.apply(p, a) {
+                        if let Action::Ask { questions } = a {
+                            asked.extend(questions);
+                            continue;
+                        }
+                        match self.apply(p, a, &mut made) {
                             Ok((line, card)) => {
                                 lines.push(line);
                                 cards.extend(card);
@@ -1233,6 +1871,20 @@ impl App {
                             sid,
                             &ChatEntry::new("harn", "status", lines.join("\n"))
                                 .with_meta(json!({ "cards": cards })),
+                        );
+                    }
+                    // Last, so it is the latest entry and the one to answer.
+                    asked.truncate(assistant::MAX_QUESTIONS);
+                    if !asked.is_empty() {
+                        let list: Vec<String> = asked
+                            .iter()
+                            .enumerate()
+                            .map(|(i, q)| format!("{}. {}", i + 1, q.text))
+                            .collect();
+                        let _ = sessions.post(
+                            sid,
+                            &ChatEntry::new("harn", "questions", list.join("\n"))
+                                .with_meta(json!({ "questions": asked })),
                         );
                     }
                 }
@@ -1268,7 +1920,20 @@ impl App {
             d["summary"]["lastLine"].as_str().map(String::from)
         });
         let max = self.reg.settings()?.max_parallel;
-        let system = assistant::system_prompt(&p.name, &cfg, max, &snapshot);
+        let mut system = assistant::system_prompt(&p.name, &cfg, max, &snapshot);
+        match std::fs::read_to_string(p.path.join(&cfg.brief)) {
+            Ok(brief) if !brief.trim().is_empty() => {
+                system.push_str(&format!(
+                    "\n\nThe current project brief ({}):\n{}",
+                    cfg.brief,
+                    brief.trim()
+                ));
+            }
+            _ => system.push_str(&format!(
+                "\n\nThere is no project brief yet (it would live at {}).",
+                cfg.brief
+            )),
+        }
         let mut draft = agent::Draft::default();
         let mut on_event = |event: &Value| {
             self.note(&session.id, event);
@@ -1284,6 +1949,7 @@ impl App {
             prompt: text,
             system: &system,
             resume: session.claude_session.as_deref(),
+            approver: None,
         };
         let res = agent::run_streaming(&p.path, &acfg.agent, &req, &mut on_event)?;
         // A session the CLI no longer has: start over, with this message.
@@ -1301,8 +1967,29 @@ impl App {
 
     /// Carries out one assistant action through the same routes the web app
     /// uses. Returns a line for the conversation and the card it touched.
-    fn apply(&self, p: &Project, a: Action) -> std::result::Result<(String, Option<Value>), Fail> {
+    /// `made` maps the lowercased title of each card created earlier in the
+    /// same answer to its id.
+    fn apply(
+        &self,
+        p: &Project,
+        a: Action,
+        made: &mut HashMap<String, String>,
+    ) -> std::result::Result<(String, Option<Value>), Fail> {
         let card = |t: &Value| json!({ "id": t["id"], "title": t["title"] });
+        // A reference is the title of a card made earlier in this answer, or
+        // the id of a card of this project.
+        let resolve =
+            |made: &HashMap<String, String>, r: &str| -> std::result::Result<String, Fail> {
+                if let Some(id) = made.get(&r.trim().to_lowercase()) {
+                    return Ok(id.clone());
+                }
+                match self.task(r.trim()) {
+                    Ok((tp, _, t)) if tp.id == p.id => Ok(t.id),
+                    _ => Err(bad(format!(
+                        "no card \"{r}\" in this project or this answer"
+                    ))),
+                }
+            };
         let ours = |id: &str| -> std::result::Result<Task, Fail> {
             let (tp, _, t) = self.task(id)?;
             if tp.id != p.id {
@@ -1311,18 +1998,34 @@ impl App {
             Ok(t)
         };
         match a {
+            Action::Ask { .. } => Err(bad("questions are not a board change")),
             Action::Create {
                 title,
                 body,
                 agent,
                 column,
                 priority,
+                kind,
+                parent,
+                depends_on,
             } => {
                 let column = column.unwrap_or(Column::Backlog);
+                // Resolved first: a bad reference creates nothing.
+                let parent = parent
+                    .filter(|r| !r.trim().is_empty())
+                    .map(|r| resolve(made, &r))
+                    .transpose()?;
+                let depends_on = depends_on
+                    .iter()
+                    .map(|r| resolve(made, r))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
                 let t = self.create_task(
-                    &json!({ "project": p.id, "title": title, "body": body, "agent": agent, "column": column, "priority": priority })
+                    &json!({ "project": p.id, "title": title, "body": body, "agent": agent, "column": column, "priority": priority, "kind": kind.unwrap_or_default(), "parent": parent, "dependsOn": depends_on })
                         .to_string(),
                 )?;
+                if let Some(id) = t["id"].as_str() {
+                    made.insert(title.trim().to_lowercase(), id.to_string());
+                }
                 let line = format!(
                     "Created \"{}\" in {}.",
                     t["title"].as_str().unwrap_or(""),
@@ -1337,6 +2040,7 @@ impl App {
                 agent,
                 priority,
             } => {
+                let id = resolve(made, &id)?;
                 ours(&id)?;
                 let t = self.patch_task(
                     &id,
@@ -1349,6 +2053,7 @@ impl App {
                 ))
             }
             Action::Move { id, column } => {
+                let id = resolve(made, &id)?;
                 ours(&id)?;
                 let t = self.patch_task(&id, &json!({ "column": column }).to_string())?;
                 Ok((
@@ -1360,7 +2065,43 @@ impl App {
                     Some(card(&t)),
                 ))
             }
+            Action::Brief { content } => {
+                if content.trim().is_empty() {
+                    return Err(bad("the brief is empty"));
+                }
+                let path = Config::load(&p.path)
+                    .map(|c| c.brief)
+                    .unwrap_or_else(|_| Config::default().brief);
+                let body = brief_card_body(&path, &content);
+                let open = Board::open(&p.path).list()?.into_iter().find(|t| {
+                    t.title == BRIEF_CARD_TITLE
+                        && matches!(t.column, Column::Backlog | Column::Ready | Column::Running)
+                });
+                match open {
+                    Some(t) if t.column == Column::Running => Err(conflict(
+                        "the brief card is running; send the brief again once it is done",
+                    )),
+                    Some(t) => {
+                        let t = self.patch_task(&t.id, &json!({ "body": body }).to_string())?;
+                        Ok((
+                            format!("Updated the \"{BRIEF_CARD_TITLE}\" card for {path}."),
+                            Some(card(&t)),
+                        ))
+                    }
+                    None => {
+                        let t = self.create_task(
+                            &json!({ "project": p.id, "title": BRIEF_CARD_TITLE, "body": body, "column": Column::Ready, "priority": 1 })
+                                .to_string(),
+                        )?;
+                        Ok((
+                            format!("Created \"{BRIEF_CARD_TITLE}\" in Ready to write {path}."),
+                            Some(card(&t)),
+                        ))
+                    }
+                }
+            }
             Action::Plan { id } => {
+                let id = resolve(made, &id)?;
                 let t = ours(&id)?;
                 self.start_plan(&id)?;
                 Ok((
@@ -1392,6 +2133,7 @@ impl App {
     ) -> (u16, Value, Vec<(String, String)>) {
         let mut headers = Vec::new();
         match self.route(method, url, body, &auth, &mut headers) {
+            Ok(v) if headers.iter().any(|(k, _)| k == "Location") => (302, v, headers),
             Ok(v) => (200, v, headers),
             Err(Fail(code, msg)) => {
                 if code >= 500 && code != 502 {
@@ -1424,9 +2166,19 @@ impl App {
         let settings = self.reg.settings()?;
         let open_route = matches!(
             seg.as_slice(),
-            ["api", "auth", "setup"] | ["api", "auth", "login"]
-        );
-        if settings.auth.mode == AuthMode::Password && !open_route {
+            ["api", "auth", "setup"]
+                | ["api", "auth", "login"]
+                | ["api", "auth", "login", "totp"]
+                | ["api", "auth", "oidc", "login"]
+                | ["api", "auth", "oidc", "callback"]
+                | ["api", "auth", "github", "login"]
+                | ["api", "auth", "github", "callback"]
+                | ["api", "auth", "providers"]
+        ) || (matches!(
+            seg.as_slice(),
+            ["api", "auth", "totp", "enroll"] | ["api", "auth", "totp", "confirm"]
+        ) && pending_id_in(body).is_some());
+        if matches!(settings.auth.mode, AuthMode::Password | AuthMode::Oidc) && !open_route {
             // A valid bearer token is a full stand-in for a session: no
             // cookie, and (being non-cookie auth) no CSRF check either.
             let bearer_ok = auth.bearer.is_some_and(|t| {
@@ -1454,15 +2206,31 @@ impl App {
         }
 
         match (method, seg.as_slice()) {
+            (Get, ["api", "auth", "providers"]) => self.auth_providers(&settings),
+            (Get, ["api", "auth", "session"]) => self.auth_session(auth),
             (Post, ["api", "auth", "setup"]) => self.auth_setup(body),
             (Post, ["api", "auth", "login"]) => self.auth_login(body, &settings, extra),
+            (Post, ["api", "auth", "login", "totp"]) => {
+                self.auth_login_totp(body, &settings, extra)
+            }
+            (Get, ["api", "auth", "oidc", "login"]) => self.oidc_login(&settings, extra),
+            (Get, ["api", "auth", "oidc", "callback"]) => {
+                self.oidc_callback(query, &settings, extra)
+            }
             (Post, ["api", "auth", "logout"]) => self.auth_logout(auth, extra),
+            (Post, ["api", "auth", "totp", "enroll"]) => self.totp_enroll(body),
+            (Post, ["api", "auth", "totp", "confirm"]) => self.totp_confirm(body, &settings, extra),
+            (Get, ["api", "auth", "github", "login"]) => self.github_login(&settings),
+            (Get, ["api", "auth", "github", "callback"]) => {
+                self.github_callback(query, &settings, extra)
+            }
             (Get, ["api", "auth", "tokens"]) => self.list_tokens(),
             (Post, ["api", "auth", "tokens"]) => self.create_token(body),
             (Delete, ["api", "auth", "tokens", id]) => self.revoke_token(id),
             (Get, ["api", "projects"]) => self.projects(),
             (Post, ["api", "projects"]) => self.add_project(body),
             (Post, ["api", "projects", "inspect"]) => self.inspect_project(body),
+            (Post, ["api", "projects", "start"]) => self.start_project(body),
             (Patch, ["api", "projects", id]) => self.patch_project(id, body),
             (Delete, ["api", "projects", id]) => {
                 if self.reg.remove(id)? {
@@ -1496,7 +2264,8 @@ impl App {
                     Some(g) => self.reg.get_group(g)?,
                     None => None,
                 };
-                Ok(json!({ "spend24h": spend, "knobs": knobs, "group": group }))
+                let deploy = self.deploy_state(&p, false);
+                Ok(json!({ "spend24h": spend, "knobs": knobs, "group": group, "deploy": deploy }))
             }
             (Post, ["api", "groups"]) => self.add_group(body),
             (Patch, ["api", "groups", id]) => self.patch_group(id, body),
@@ -1511,7 +2280,19 @@ impl App {
                 let p = self.project(id)?;
                 let text =
                     std::fs::read_to_string(p.path.join(config::FILE_NAME)).unwrap_or_default();
-                Ok(json!({ "text": text, "file": config::FILE_NAME }))
+                let no_checks = Config::load(&p.path).is_ok_and(|c| c.checks.is_empty());
+                let proposed = crate::inspect::load_proposal(&p.path).filter(|_| no_checks);
+                Ok(json!({ "text": text, "file": config::FILE_NAME, "proposedChecks": proposed }))
+            }
+            (Post, ["api", "projects", id, "config", "accept"]) => {
+                let p = self.project(id)?;
+                match crate::inspect::accept_proposal(&p.path) {
+                    Ok(Some(done)) => {
+                        Ok(json!({ "ok": true, "proposedChecks": null, "applied": done }))
+                    }
+                    Ok(None) => Err(conflict("there is no proposal to accept")),
+                    Err(e) => Err(bad(format!("{e:#}"))),
+                }
             }
             (Put, ["api", "projects", id, "config"]) => {
                 let p = self.project(id)?;
@@ -1524,13 +2305,75 @@ impl App {
             (Get, ["api", "projects", id, "push"]) => self.push_state(&self.project(id)?),
             (Post, ["api", "projects", id, "push"]) => {
                 let p = self.project(id)?;
-                self.start_push(&p)?;
+                self.start_push(&p, None)?;
                 self.push_state(&p)
+            }
+            (Get, ["api", "projects", id, "deploy"]) => {
+                Ok(self.deploy_state(&self.project(id)?, true))
+            }
+            (Post, ["api", "projects", id, "deploy"]) => {
+                let p = self.project(id)?;
+                self.start_deploy(&p, None, false)?;
+                Ok(self.deploy_state(&p, true))
+            }
+            (Post, ["api", "projects", id, "deploy", "retry"]) => {
+                let p = self.project(id)?;
+                let card = deploy::load_state(&p.path).last.and_then(|l| l.card);
+                self.start_deploy(&p, card.as_deref(), true)?;
+                Ok(self.deploy_state(&p, true))
+            }
+            (Post, ["api", "projects", id, "deploy", "clear"]) => {
+                let p = self.project(id)?;
+                let mut state = deploy::load_state(&p.path);
+                state.held = false;
+                deploy::save_state(&p.path, &state)?;
+                Ok(self.deploy_state(&p, true))
+            }
+            (Get, ["api", "projects", id, "secrets"]) => {
+                let p = self.project(id)?;
+                Ok(json!({ "environments": self.reg.secret_environments(&p.id)? }))
+            }
+            (Put, ["api", "projects", id, "secrets", env, name]) => {
+                let p = self.project(id)?;
+                #[derive(Deserialize)]
+                struct ValueBody {
+                    value: String,
+                }
+                let v: ValueBody = serde_json::from_str(body)
+                    .map_err(|_| bad("body must be {\"value\": \"...\"}"))?;
+                secrets::validate_env(env).map_err(|e| bad(format!("{e:#}")))?;
+                secrets::validate_name(name).map_err(|e| bad(format!("{e:#}")))?;
+                secrets::validate_value(&v.value).map_err(|e| bad(format!("{e:#}")))?;
+                self.reg
+                    .set_secret(&p.id, env, name, &v.value)
+                    .map_err(|e| bad(format!("{e:#}")))?;
+                Ok(json!({ "ok": true }))
+            }
+            (Delete, ["api", "projects", id, "secrets", env, name]) => {
+                let p = self.project(id)?;
+                if self.reg.delete_secret(&p.id, env, name)? {
+                    Ok(json!({ "ok": true }))
+                } else {
+                    Err(not_found())
+                }
+            }
+            (Delete, ["api", "projects", id, "secrets", env]) => {
+                let p = self.project(id)?;
+                if self.reg.delete_environment(&p.id, env)? {
+                    Ok(json!({ "ok": true }))
+                } else {
+                    Err(not_found())
+                }
             }
             (Get, ["api", "projects", id, "knobs"]) => {
                 let p = self.project(id)?;
                 let cfg = Config::load(&p.path).map_err(|e| bad(format!("{e:#}")))?;
                 Ok(json!(cfg.knobs()))
+            }
+            (Get, ["api", "projects", id, "approver"]) => {
+                let p = self.project(id)?;
+                let cfg = Config::load(&p.path).map_err(|e| bad(format!("{e:#}")))?;
+                Ok(crate::approver::status(&cfg, &p.path, self.reg.home()))
             }
             (Put, ["api", "projects", id, "knobs"]) => {
                 let p = self.project(id)?;
@@ -1571,12 +2414,31 @@ impl App {
                 let l = crate::browse::list(&path).map_err(|e| bad(format!("{e:#}")))?;
                 Ok(json!(l))
             }
+            (Get, ["api", "push", "vapid-public-key"]) => {
+                Ok(json!({ "publicKey": self.reg.vapid_public_key()? }))
+            }
+            (Post, ["api", "push", "subscribe"]) => {
+                let sub: crate::push::Subscription = parse(body)?;
+                self.reg.push_subscribe(sub)?;
+                Ok(json!({ "ok": true }))
+            }
+            (Delete, ["api", "push", "subscribe"]) => {
+                #[derive(Deserialize)]
+                struct B {
+                    endpoint: String,
+                }
+                let b: B = parse(body)?;
+                self.reg.push_unsubscribe(&b.endpoint)?;
+                Ok(json!({ "ok": true }))
+            }
             (Get, ["api", "settings"]) => Ok(json!(self.reg.settings()?)),
             (Get, ["api", "status"]) => {
                 let now = crate::runlog::now_ms() as u64;
                 let settings = self.reg.settings()?;
                 Ok(json!({
                     "hold": self.hold()?,
+                    // Near the usage limit: fresh cards wait, in-flight ones keep going.
+                    "finishMode": self.finish_status()?,
                     // What the Claude CLI last said about the plan's limit.
                     "limit": agent::rate_limit(now),
                     "spent24h": self.reg.spent_since_day_before(now)?,
@@ -1586,7 +2448,10 @@ impl App {
                     "maxParallel": settings.max_parallel,
                 }))
             }
-            (Get, ["api", "server"]) => self.server_info(),
+            (Get, ["api", "server"]) => self.server_info().map(|mut v| {
+                v["local"] = json!(crate::takeover::is_local(auth.peer, &auth.headers));
+                v
+            }),
             (Get, ["api", "errors"]) => self.errors(),
             (Post, ["api", "errors"]) => {
                 #[derive(Deserialize)]
@@ -1656,6 +2521,15 @@ impl App {
                 self.reg.set_paused(false)?;
                 self.server_info()
             }
+            (Post, ["api", "worker", "finish-mode"]) => {
+                #[derive(serde::Deserialize)]
+                struct Body {
+                    on: Option<bool>,
+                }
+                let b: Body = parse(body)?;
+                self.set_finish_override(b.on);
+                self.server_info()
+            }
             (Post, ["api", "status", "resume"]) => {
                 let mut p = self.pause.lock().unwrap();
                 p.until = 0;
@@ -1669,11 +2543,58 @@ impl App {
                     .map_err(|e| bad(format!("{e:#}")))?;
                 Ok(json!(s))
             }
+            (Get, ["api", "providers"]) => Ok(json!(self.reg.provider_status())),
+            (Put, ["api", "providers", id]) => {
+                #[derive(Deserialize)]
+                struct B {
+                    key: String,
+                }
+                if crate::providers::get(id).is_none() {
+                    return Err(not_found());
+                }
+                let b: B = parse(body)?;
+                // The error never carries the key (validate only names the id).
+                self.reg
+                    .set_provider_key(id, &b.key)
+                    .map_err(|e| bad(format!("{e:#}")))?;
+                self.provider_json(id)
+            }
+            (Delete, ["api", "providers", id]) => {
+                if crate::providers::get(id).is_none() {
+                    return Err(not_found());
+                }
+                self.reg.clear_provider_key(id)?;
+                self.provider_json(id)
+            }
+            (Post, ["api", "providers", id, "test"]) => {
+                #[derive(Deserialize, Default)]
+                struct B {
+                    #[serde(default)]
+                    key: Option<String>,
+                }
+                if crate::providers::get(id).is_none() {
+                    return Err(not_found());
+                }
+                let b: B = if matches!(body.trim(), "" | "null") {
+                    B::default()
+                } else {
+                    parse(body)?
+                };
+                let given = b.key.filter(|k| !k.trim().is_empty());
+                let Some(key) = given.or_else(|| self.reg.provider_key(id)) else {
+                    return Err(bad("no key stored for this provider"));
+                };
+                Ok(match crate::providers::test(id, &key) {
+                    Ok(()) => json!({ "ok": true }),
+                    Err(e) => json!({ "ok": false, "error": crate::providers::redact(&e, &key) }),
+                })
+            }
             (Get, ["api", "inbox"]) => self.inbox(),
             (Post, ["api", "inbox", id, "merge"]) => self.merge_pr(id),
             (Get, ["api", "tasks"]) => self.tasks(query_param(query, "project").as_deref()),
             (Post, ["api", "tasks"]) => self.create_task(body),
-            (Get, ["api", "tasks", id]) => Ok(json!(self.task(id)?.2)),
+            (Get, ["api", "tasks", id, "group"]) => self.group_cards(id),
+            (Get, ["api", "tasks", id]) => Ok(self.task_json(&self.task(id)?.2)),
             (Patch, ["api", "tasks", id]) => self.patch_task(id, body),
             (Delete, ["api", "tasks", id]) => self.delete_task(id),
             (Get, ["api", "tasks", id, "diff"]) => {
@@ -1686,6 +2607,14 @@ impl App {
             }
             (Post, ["api", "tasks", id, "merge"]) => self.merge_task(id),
             (Post, ["api", "tasks", id, "changes"]) => self.request_changes(id, body),
+            (Get, ["api", "agent-catalog"]) => {
+                Ok(json!({ "agents": *self.catalog.lock().unwrap() }))
+            }
+            (Post, ["api", "agent-catalog", "refresh"]) => {
+                let fresh = detect_catalog();
+                *self.catalog.lock().unwrap() = fresh.clone();
+                Ok(json!({ "agents": fresh }))
+            }
             (Get, ["api", "projects", id, "agents"]) => {
                 let p = self.project(id)?;
                 let cfg = Config::load(&p.path).map_err(|e| bad(format!("{e:#}")))?;
@@ -1707,6 +2636,11 @@ impl App {
                 )
             }
             (Post, ["api", "tasks", id, "discard"]) => self.discard_task(id),
+            (Post, ["api", "tasks", id, "stop"]) => self.stop_task(id),
+            (Post, ["api", "tasks", id, "pause"]) => self.pause_task(id),
+            (Post, ["api", "tasks", id, "resume"]) => self.resume_task(id),
+            (Post, ["api", "tasks", id, "open"]) => self.open_task(id, body, auth),
+            (Post, ["api", "tasks", id, "handback"]) => self.handback_task(id),
             (Get, ["api", "tasks", id, "denials"]) => self.denials(id),
             (Post, ["api", "tasks", id, "allow"]) => self.allow(id, body),
             (Post, ["api", "tasks", id, "plan"]) => self.start_plan(id),
@@ -1802,6 +2736,34 @@ impl App {
         Ok(json)
     }
 
+    /// Which login methods the login page may offer. Public (the page is
+    /// shown before anyone is logged in) and secret-free: only booleans.
+    fn auth_providers(&self, settings: &Settings) -> Reply {
+        let auth = &settings.auth;
+        let oidc = auth.mode == AuthMode::Oidc
+            && !auth.oidc.issuer.trim().is_empty()
+            && !auth.oidc.client_id.trim().is_empty();
+        let github =
+            auth.mode == AuthMode::Password && github::configured(self.reg.home(), &auth.github);
+        Ok(json!({
+            "mode": auth.mode,
+            "password": matches!(auth.mode, AuthMode::Password | AuthMode::Oidc),
+            "github": github,
+            "oidc": oidc,
+        }))
+    }
+
+    /// The CSRF token of the caller's own session (behind the login gate), so
+    /// the app can read it after a redirect-based sign-in (SSO, GitHub).
+    fn auth_session(&self, auth: &Auth) -> Reply {
+        let session = auth
+            .cookie
+            .and_then(|c| cookie_value(c, "harn_session"))
+            .and_then(|id| self.valid_session(&id))
+            .ok_or_else(not_found)?;
+        Ok(json!({ "csrf": session.csrf }))
+    }
+
     fn auth_setup(&self, body: &str) -> Reply {
         let settings = self.reg.settings()?;
         if settings.auth.mode == AuthMode::Off {
@@ -1830,9 +2792,136 @@ impl App {
             &crate::auth::Admin {
                 username: username.to_string(),
                 password_hash,
+                totp: None,
             },
         )?;
         Ok(json!({ "ok": true }))
+    }
+
+    /// Returns a 429 `Fail` if `key` is still inside its backoff window after
+    /// consecutive failures, shared by the password and TOTP login steps.
+    fn check_login_backoff(&self, key: &str, now: u64) -> std::result::Result<(), Fail> {
+        let attempts = self.login_attempts.lock().unwrap();
+        if let Some(a) = attempts.get(key) {
+            let wait = login_backoff_secs(a.failures);
+            let elapsed = now.saturating_sub(a.at) / 1000;
+            if wait > 0 && elapsed < wait {
+                return Err(Fail(
+                    429,
+                    format!("too many attempts; retry in {}s", wait - elapsed),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn record_login_failure(&self, key: String, now: u64) {
+        let mut attempts = self.login_attempts.lock().unwrap();
+        let a = attempts.entry(key).or_default();
+        a.failures += 1;
+        a.at = now;
+    }
+
+    /// Creates a session and its `Set-Cookie` header, the last step of
+    /// either login path.
+    fn issue_session(
+        &self,
+        username: String,
+        settings: &Settings,
+        now: u64,
+        extra: &mut Vec<(String, String)>,
+    ) -> Value {
+        let session_id = crate::auth::random_token();
+        let csrf = crate::auth::random_token();
+        let max_age = settings.auth.session_hours * 3600;
+        self.sessions.lock().unwrap().insert(
+            session_id.clone(),
+            Session {
+                csrf: csrf.clone(),
+                expires_at: now + max_age * 1000,
+            },
+        );
+        extra.push((
+            "Set-Cookie".into(),
+            format!(
+                "harn_session={session_id}; HttpOnly; Secure; SameSite=Strict; Max-Age={max_age}"
+            ),
+        ));
+        json!({ "ok": true, "csrf": csrf, "username": username })
+    }
+
+    /// Starts an OIDC login: remembers a fresh state, nonce and PKCE
+    /// verifier, and redirects (302) to the provider.
+    fn oidc_login(&self, settings: &Settings, extra: &mut Vec<(String, String)>) -> Reply {
+        if settings.auth.mode != AuthMode::Oidc {
+            return Err(not_found());
+        }
+        let cfg = &settings.auth.oidc;
+        let d = crate::oidc::discover(&cfg.issuer)
+            .map_err(|e| Fail(502, format!("OIDC discovery failed: {e:#}")))?;
+        let (state, nonce, verifier) = (
+            crate::auth::random_token(),
+            crate::auth::random_token(),
+            crate::auth::random_token(),
+        );
+        let now = crate::runlog::now_ms() as u64;
+        let url = crate::oidc::authorization_url(
+            &d,
+            cfg,
+            &state,
+            &nonce,
+            &crate::oidc::pkce_challenge(&verifier),
+        );
+        {
+            let mut pending = self.oidc_pending.lock().unwrap();
+            pending.retain(|_, p| now.saturating_sub(p.at) < PENDING_LOGIN_TTL_MS);
+            pending.insert(
+                state,
+                OidcPending {
+                    verifier,
+                    nonce,
+                    at: now,
+                },
+            );
+        }
+        extra.push(("Location".into(), url));
+        Ok(json!({ "ok": true }))
+    }
+
+    /// The provider's redirect back: exchanges the code, validates the ID
+    /// token, checks the allowlist, and issues a session.
+    fn oidc_callback(
+        &self,
+        query: &str,
+        settings: &Settings,
+        extra: &mut Vec<(String, String)>,
+    ) -> Reply {
+        if settings.auth.mode != AuthMode::Oidc {
+            return Err(not_found());
+        }
+        let cfg = &settings.auth.oidc;
+        if let Some(err) = query_param(query, "error") {
+            return Err(Fail(401, format!("the provider refused the login: {err}")));
+        }
+        let now = crate::runlog::now_ms() as u64;
+        let pending = query_param(query, "state")
+            .and_then(|s| self.oidc_pending.lock().unwrap().remove(&s))
+            .filter(|p| now.saturating_sub(p.at) < PENDING_LOGIN_TTL_MS)
+            .ok_or_else(|| Fail(401, "unknown or expired login state".into()))?;
+        let code = query_param(query, "code").ok_or_else(|| bad("missing code"))?;
+        let fail = |e: anyhow::Error| Fail(401, format!("OIDC login failed: {e:#}"));
+        let secret = crate::oidc::client_secret(cfg).map_err(|e| Fail(500, format!("{e:#}")))?;
+        let d = crate::oidc::discover(&cfg.issuer).map_err(fail)?;
+        let jwt =
+            crate::oidc::exchange_code(&d, cfg, &secret, &code, &pending.verifier).map_err(fail)?;
+        let jwks = crate::oidc::fetch_jwks(&d).map_err(fail)?;
+        let who =
+            crate::oidc::verify_id_token(&jwt, &jwks, &cfg.issuer, &cfg.client_id, &pending.nonce)
+                .map_err(fail)?;
+        if !crate::oidc::is_allowed(&who.email, cfg) {
+            return Err(Fail(403, format!("{} is not allowed to log in", who.email)));
+        }
+        Ok(self.issue_session(who.email, settings, now, extra))
     }
 
     fn auth_login(
@@ -1849,36 +2938,281 @@ impl App {
         let b: B = parse(body)?;
         let key = b.username.trim().to_lowercase();
         let now = crate::runlog::now_ms() as u64;
-        {
-            let attempts = self.login_attempts.lock().unwrap();
-            if let Some(a) = attempts.get(&key) {
-                let wait = login_backoff_secs(a.failures);
-                let elapsed = now.saturating_sub(a.at) / 1000;
-                if wait > 0 && elapsed < wait {
-                    return Err(Fail(
-                        429,
-                        format!("too many attempts; retry in {}s", wait - elapsed),
-                    ));
-                }
-            }
-        }
+        self.check_login_backoff(&key, now)?;
         let admin = crate::auth::load_admin(self.reg.home())?;
         let ok = admin.as_ref().is_some_and(|a| {
             a.username.eq_ignore_ascii_case(b.username.trim())
                 && crate::auth::verify_password(&a.password_hash, &b.password)
         });
         if !ok {
-            let mut attempts = self.login_attempts.lock().unwrap();
-            let a = attempts.entry(key).or_default();
-            a.failures += 1;
-            a.at = now;
+            self.record_login_failure(key, now);
             return Err(Fail(401, "invalid username or password".into()));
         }
+        let admin = admin.unwrap();
+        let totp_active = admin.totp.as_ref().is_some_and(|t| t.confirmed);
+        if totp_active || settings.auth.require_totp {
+            // No session yet. The failure count stays until the second
+            // factor succeeds, so wrong codes keep building the backoff.
+            let pending_id = crate::auth::random_token();
+            self.pending_logins.lock().unwrap().insert(
+                pending_id.clone(),
+                PendingLogin {
+                    username: admin.username,
+                    at: now,
+                    enroll: !totp_active,
+                },
+            );
+            return Ok(if totp_active {
+                json!({ "totpRequired": true, "pending": pending_id })
+            } else {
+                json!({ "totpEnrollRequired": true, "pending": pending_id })
+            });
+        }
         self.login_attempts.lock().unwrap().remove(&key);
+        Ok(self.issue_session(admin.username, settings, now, extra))
+    }
+
+    /// The second login step once `auth_login` returned `totpRequired`: a
+    /// pending id plus either a TOTP code or an unused recovery code.
+    fn auth_login_totp(
+        &self,
+        body: &str,
+        settings: &Settings,
+        extra: &mut Vec<(String, String)>,
+    ) -> Reply {
+        #[derive(Deserialize)]
+        struct B {
+            pending: String,
+            #[serde(default)]
+            code: Option<String>,
+            #[serde(default, rename = "recoveryCode")]
+            recovery_code: Option<String>,
+        }
+        let b: B = parse(body)?;
+        let now = crate::runlog::now_ms() as u64;
+        let pending = {
+            let mut pendings = self.pending_logins.lock().unwrap();
+            pendings
+                .remove(&b.pending)
+                .filter(|p| now.saturating_sub(p.at) < PENDING_LOGIN_TTL_MS && !p.enroll)
+        };
+        let Some(pending) = pending else {
+            return Err(Fail(401, "expired or unknown pending login".into()));
+        };
+        let key = pending.username.to_lowercase();
+        self.check_login_backoff(&key, now)?;
+        let mut admin = crate::auth::load_admin(self.reg.home())?
+            .filter(|a| a.username == pending.username)
+            .ok_or_else(not_found)?;
+        let ok = {
+            let Some(factor) = admin.totp.as_mut().filter(|t| t.confirmed) else {
+                return Err(Fail(401, "TOTP is not active on this account".into()));
+            };
+            match (&b.code, &b.recovery_code) {
+                (Some(code), _) => crate::auth::verify_totp(&factor.secret, code),
+                (None, Some(rc)) => crate::auth::consume_recovery_code(factor, rc),
+                (None, None) => false,
+            }
+        };
+        if !ok {
+            self.record_login_failure(key, now);
+            return Err(Fail(401, "invalid TOTP code or recovery code".into()));
+        }
+        crate::auth::save_admin(self.reg.home(), &admin)?;
+        self.login_attempts.lock().unwrap().remove(&key);
+        Ok(self.issue_session(admin.username, settings, now, extra))
+    }
+
+    /// The username behind an enroll-only pending id in `body`, if there is
+    /// one and it is live. The id stays valid: it is spent by a successful
+    /// confirm.
+    fn enroll_pending(&self, body: &str) -> std::result::Result<Option<String>, Fail> {
+        let Some(id) = pending_id_in(body) else {
+            return Ok(None);
+        };
+        let now = crate::runlog::now_ms() as u64;
+        let pendings = self.pending_logins.lock().unwrap();
+        match pendings.get(&id) {
+            Some(p) if p.enroll && now.saturating_sub(p.at) < PENDING_LOGIN_TTL_MS => {
+                Ok(Some(p.username.clone()))
+            }
+            _ => Err(Fail(401, "expired or unknown pending login".into())),
+        }
+    }
+
+    /// Issues a fresh, unconfirmed TOTP secret for the (one) admin account.
+    /// It refuses while a confirmed factor exists, so a hijacked session or
+    /// API token cannot silently switch 2FA off.
+    fn totp_enroll(&self, body: &str) -> Reply {
+        self.enroll_pending(body)?;
+        let admin = crate::auth::load_admin(self.reg.home())?.ok_or_else(not_found)?;
+        if admin.totp.as_ref().is_some_and(|t| t.confirmed) {
+            return Err(conflict("TOTP is already active"));
+        }
+        let secret = crate::auth::generate_totp_secret();
+        let uri = crate::auth::totp_uri(&admin.username, &secret);
+        crate::auth::save_admin(
+            self.reg.home(),
+            &crate::auth::Admin {
+                totp: Some(crate::auth::TotpFactor {
+                    secret: secret.clone(),
+                    confirmed: false,
+                    recovery_codes: Vec::new(),
+                }),
+                ..admin
+            },
+        )?;
+        Ok(json!({ "secret": secret, "uri": uri }))
+    }
+
+    /// Activates the pending TOTP enrollment once its secret and `code`
+    /// agree, returning the recovery codes exactly once. With an enroll
+    /// pending id it also issues the session, ending the forced-enrollment
+    /// login.
+    fn totp_confirm(
+        &self,
+        body: &str,
+        settings: &Settings,
+        extra: &mut Vec<(String, String)>,
+    ) -> Reply {
+        #[derive(Deserialize)]
+        struct B {
+            code: String,
+        }
+        let b: B = parse(body)?;
+        let pending_user = self.enroll_pending(body)?;
+        let now = crate::runlog::now_ms() as u64;
+        let key = pending_user.as_ref().map(|u| u.to_lowercase());
+        if let Some(key) = &key {
+            self.check_login_backoff(key, now)?;
+        }
+        let mut admin = crate::auth::load_admin(self.reg.home())?.ok_or_else(not_found)?;
+        if admin.totp.as_ref().is_some_and(|f| f.confirmed) {
+            return Err(conflict("TOTP is already active"));
+        }
+        let ok = admin
+            .totp
+            .as_ref()
+            .is_some_and(|f| crate::auth::verify_totp(&f.secret, &b.code));
+        if !ok {
+            if let Some(key) = key {
+                self.record_login_failure(key, now);
+            }
+            return Err(Fail(401, "invalid code".into()));
+        }
+        let codes = crate::auth::generate_recovery_codes();
+        let factor = admin.totp.as_mut().expect("checked above");
+        factor.confirmed = true;
+        factor.recovery_codes = codes.iter().map(|c| crate::auth::sha256_hex(c)).collect();
+        crate::auth::save_admin(self.reg.home(), &admin)?;
+        let mut out = json!({ "ok": true, "recoveryCodes": codes });
+        if let Some(key) = key {
+            if let Some(id) = pending_id_in(body) {
+                self.pending_logins.lock().unwrap().remove(&id);
+            }
+            self.login_attempts.lock().unwrap().remove(&key);
+            let session = self.issue_session(admin.username, settings, now, extra);
+            out["csrf"] = session["csrf"].clone();
+            out["username"] = session["username"].clone();
+        }
+        Ok(out)
+    }
+
+    fn auth_logout(&self, auth: &Auth, extra: &mut Vec<(String, String)>) -> Reply {
+        if let Some(id) = auth.cookie.and_then(|c| cookie_value(c, "harn_session")) {
+            self.sessions.lock().unwrap().remove(&id);
+        }
+        extra.push((
+            "Set-Cookie".into(),
+            "harn_session=; HttpOnly; Secure; SameSite=Strict; Max-Age=0".into(),
+        ));
+        Ok(json!({ "ok": true }))
+    }
+
+    /// Starts the GitHub OAuth flow: the browser follows the URL this
+    /// returns to GitHub's authorize page. Needs `[auth] mode = "password"`
+    /// (GitHub login is an extra way into the same sessions, not a
+    /// replacement for the gate that checks them) and `[auth.github]` fully
+    /// set up.
+    /// Swaps in a fake for the GitHub calls the callback route makes, so
+    /// tests can exercise it without a reachable network.
+    pub fn set_github_client(&self, client: impl github::Client + 'static) {
+        *self.github_client.lock().unwrap() = Arc::new(client);
+    }
+
+    fn github_login(&self, settings: &Settings) -> Reply {
+        if settings.auth.mode != AuthMode::Password
+            || !github::configured(self.reg.home(), &settings.auth.github)
+        {
+            return Err(not_found());
+        }
+        let client_id = github::client_id(self.reg.home()).ok_or_else(not_found)?;
+        let state = crate::auth::random_token();
+        let now = crate::runlog::now_ms() as u64;
+        self.oauth_states
+            .lock()
+            .unwrap()
+            .insert(state.clone(), now + 10 * 60_000);
+        let redirect_uri = github_redirect_uri(&settings.auth.github);
+        Ok(json!({ "url": github::authorize_url(&client_id, &state, &redirect_uri) }))
+    }
+
+    /// Where GitHub sends the browser back after the user approves (or
+    /// denies) the app: exchanges the code for a token, checks the
+    /// allowlist, and creates a session if it passes.
+    fn github_callback(
+        &self,
+        query: &str,
+        settings: &Settings,
+        extra: &mut Vec<(String, String)>,
+    ) -> Reply {
+        let cfg = &settings.auth.github;
+        if settings.auth.mode != AuthMode::Password || !github::configured(self.reg.home(), cfg) {
+            return Err(not_found());
+        }
+        let code = query_param(query, "code").ok_or_else(|| bad("missing code"))?;
+        let state = query_param(query, "state").ok_or_else(|| bad("missing state"))?;
+        let now = crate::runlog::now_ms() as u64;
+        let valid_state = {
+            let mut states = self.oauth_states.lock().unwrap();
+            states.retain(|_, exp| *exp > now);
+            states.remove(&state).is_some()
+        };
+        if !valid_state {
+            return Err(bad("invalid or expired state"));
+        }
+        let client_id = github::client_id(self.reg.home()).ok_or_else(not_found)?;
+        let client_secret = github::client_secret(self.reg.home()).ok_or_else(not_found)?;
+        let redirect_uri = github_redirect_uri(cfg);
+        let client = self.github_client.lock().unwrap().clone();
+        let token = client
+            .exchange_code(&client_id, &client_secret, &code, &redirect_uri)
+            .map_err(|e| Fail(502, format!("{e:#}")))?;
+        let username = client
+            .fetch_username(&token)
+            .map_err(|e| Fail(502, format!("{e:#}")))?;
+        let org = cfg.allowed_org.trim();
+        let orgs = if org.is_empty() {
+            Vec::new()
+        } else {
+            client
+                .fetch_org_logins(&token)
+                .map_err(|e| Fail(502, format!("{e:#}")))?
+        };
+        let team = cfg.allowed_team.trim();
+        let team_member = if !org.is_empty() && !team.is_empty() {
+            client
+                .is_team_member(&token, org, team, &username)
+                .map_err(|e| Fail(502, format!("{e:#}")))?
+        } else {
+            false
+        };
+        if !github::allowed(&username, &orgs, team_member, cfg) {
+            return Err(Fail(403, format!("{username} is not on the allowlist")));
+        }
         let session_id = crate::auth::random_token();
         let csrf = crate::auth::random_token();
         let max_age = settings.auth.session_hours * 3600;
-        let username = admin.unwrap().username;
         self.sessions.lock().unwrap().insert(
             session_id.clone(),
             Session {
@@ -1893,17 +3227,6 @@ impl App {
             ),
         ));
         Ok(json!({ "ok": true, "csrf": csrf, "username": username }))
-    }
-
-    fn auth_logout(&self, auth: &Auth, extra: &mut Vec<(String, String)>) -> Reply {
-        if let Some(id) = auth.cookie.and_then(|c| cookie_value(c, "harn_session")) {
-            self.sessions.lock().unwrap().remove(&id);
-        }
-        extra.push((
-            "Set-Cookie".into(),
-            "harn_session=; HttpOnly; Secure; SameSite=Strict; Max-Age=0".into(),
-        ));
-        Ok(json!({ "ok": true }))
     }
 
     fn list_tokens(&self) -> Reply {
@@ -1993,10 +3316,13 @@ impl App {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct B {
-            name: String,
+            name: Option<String>,
             root: Option<String>,
             #[serde(default)]
             project_ids: Vec<String>,
+            /// Repos to register first ("Add as group"); their projects join the group.
+            #[serde(default)]
+            repos: Vec<String>,
         }
         let b: B = parse(body)?;
         let root = b
@@ -2005,11 +3331,52 @@ impl App {
             .map(str::trim)
             .filter(|r| !r.is_empty())
             .map(expand_home);
+        let name = b
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                root.as_ref()
+                    .and_then(|r| r.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .ok_or_else(|| bad("a group name is required"))?;
+        let mut ids = b.project_ids;
+        let mut registered = self.reg.list()?;
+        for repo in &b.repos {
+            let path = expand_home(repo.trim());
+            let top = crate::git::repo_root(&path)
+                .map_err(|_| bad(format!("{} is not inside a git repository", path.display())))?;
+            let id = match registered.iter().find(|p| p.path == top) {
+                Some(p) => p.id.clone(),
+                None => {
+                    let p = self
+                        .reg
+                        .add(&top, None)
+                        .map_err(|e| bad(format!("{e:#}")))?;
+                    registered.push(p.clone());
+                    p.id
+                }
+            };
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
         let g = self
             .reg
-            .add_group(&b.name, root.as_deref(), &b.project_ids)
+            .add_group(&name, root.as_deref(), &ids)
             .map_err(|e| bad(format!("{e:#}")))?;
-        Ok(json!(g))
+        let members: Vec<_> = self
+            .reg
+            .list()?
+            .into_iter()
+            .filter(|p| p.group_id.as_deref() == Some(g.id.as_str()))
+            .collect();
+        let mut out = json!(g);
+        out["projects"] = json!(members);
+        Ok(out)
     }
 
     fn patch_group(&self, id: &str, body: &str) -> Reply {
@@ -2087,13 +3454,110 @@ impl App {
             }
             _ => false,
         };
-        // The repository map agents get, built now so the first card doesn't wait for it.
-        crate::git::exclude_harn_dir(&p.path)?;
-        Board::open(&p.path).backfill()?;
-        let (_, stats) = crate::index::update(&p.path)?;
-        let mut v = json!(p);
-        v["wroteToml"] = json!(wrote_toml);
-        v["indexed"] = json!({ "files": stats.files, "symbols": stats.symbols });
+        finish_add(&p, wrote_toml)
+    }
+
+    /// Starts a project from an empty (or new) folder: creates it, `git init`,
+    /// starter files, the first commit, registers it, and queues a setup card.
+    fn start_project(&self, body: &str) -> Reply {
+        #[derive(Deserialize)]
+        struct Gh {
+            #[serde(default)]
+            enabled: bool,
+            #[serde(default = "yes")]
+            private: bool,
+        }
+        fn yes() -> bool {
+            true
+        }
+        #[derive(Deserialize)]
+        struct B {
+            parent: Option<String>,
+            name: String,
+            #[serde(default)]
+            description: String,
+            kind: Option<String>,
+            github: Option<Gh>,
+        }
+        let b: B = parse(body)?;
+        let name = b.name.trim().to_string();
+        if name.is_empty() {
+            return Err(bad("name is required"));
+        }
+        let folder = crate::slug::slugify(&name);
+        let parent = b
+            .parent
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(expand_home)
+            .unwrap_or_else(|| home_dir().join("Documents").join("projects"));
+        let target = parent.join(&folder);
+        if let Some(p) = self.reg.list()?.into_iter().find(|p| p.path == target) {
+            return Err(bad(format!(
+                "{} is already registered as {}",
+                target.display(),
+                p.id
+            )));
+        }
+        crate::start::check_target(&target).map_err(|e| bad(format!("{e:#}")))?;
+
+        git::init(&target).map_err(|e| bad(format!("{e:#}")))?;
+        crate::start::write_starter_files(&target, &name, &b.description)?;
+        git::exclude_harn_dir(&target)?;
+        let toml_path = target.join(config::FILE_NAME);
+        let wrote_toml = if toml_path.exists() {
+            false
+        } else {
+            let found = crate::inspect::inspect(&target)?;
+            std::fs::write(&toml_path, found.toml).map_err(anyhow::Error::from)?;
+            true
+        };
+        git::first_commit(&target, "Initial commit")?;
+        let p = self
+            .reg
+            .add(&target, Some(&name))
+            .map_err(|e| bad(format!("{e:#}")))?;
+        let mut v = finish_add(&p, wrote_toml)?;
+
+        let description = b.description.trim();
+        if !description.is_empty() {
+            let _g = self.lock.lock().unwrap();
+            let board = Board::open(&p.path);
+            let spec = crate::start::first_card_spec(&name, description, b.kind.as_deref());
+            let mut t = Task::new(
+                &p.id,
+                "Set up the project",
+                &spec,
+                Column::Backlog,
+                board.next_order(Column::Backlog)?,
+            );
+            board.save(&mut t)?;
+            board.post(&t.id, &ChatEntry::new("you", "message", t.prompt()))?;
+            v["task"] = json!(t);
+        }
+
+        if let Some(gh) = b.github.filter(|g| g.enabled) {
+            let vis = if gh.private { "--private" } else { "--public" };
+            let out = Command::new("gh")
+                .args([
+                    "repo", "create", &folder, vis, "--source", ".", "--remote", "origin",
+                ])
+                .current_dir(&p.path)
+                .output();
+            let error = match out {
+                Ok(o) if o.status.success() => None,
+                Ok(o) => Some(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+                Err(e) => Some(format!("could not run gh: {e}")),
+            };
+            if let Some(msg) = error {
+                v["githubError"] = json!(if msg.is_empty() {
+                    "gh repo create failed".to_string()
+                } else {
+                    msg
+                });
+            }
+        }
         Ok(v)
     }
 
@@ -2133,32 +3597,52 @@ impl App {
         Ok(v)
     }
 
-    fn tasks(&self, project: Option<&str>) -> Reply {
-        let _g = self.lock.lock().unwrap();
-        let mut out = Vec::new();
-        for p in self.reg.list()? {
-            if project.is_some_and(|id| id != p.id && id != "all") {
-                continue;
-            }
-            let tasks = Board::open(&p.path).list()?;
-            let mut ready: Vec<&Task> =
-                tasks.iter().filter(|t| t.column == Column::Ready).collect();
-            ready.sort_by(|a, b| board::queue_cmp(a, b));
-            let position: HashMap<String, usize> = ready
-                .into_iter()
-                .enumerate()
-                .map(|(i, t)| (t.id.clone(), i + 1))
-                .collect();
-            for t in tasks {
-                let order = t.order;
-                let pos = position.get(&t.id).copied();
-                let mut v = json!(t);
-                v["queuePosition"] = json!(pos);
-                out.push((order, v));
+    /// A task as JSON, with GitHub's cached PR status under `pr` when it
+    /// has a PR. A failed lookup leaves `pr` out rather than failing.
+    fn task_json(&self, t: &Task) -> Value {
+        let mut v = json!(t);
+        if let Some(url) = &t.pr_url {
+            if let Ok(status) = self.inbox.get(url, || inbox::fetch(url)) {
+                v["pr"] = json!(status);
             }
         }
-        out.sort_by(|a, b| a.0.total_cmp(&b.0));
-        Ok(json!(out.into_iter().map(|(_, v)| v).collect::<Vec<_>>()))
+        v
+    }
+
+    fn tasks(&self, project: Option<&str>) -> Reply {
+        let mut rows = Vec::new();
+        {
+            let _g = self.lock.lock().unwrap();
+            for p in self.reg.list()? {
+                if project.is_some_and(|id| id != p.id && id != "all") {
+                    continue;
+                }
+                let tasks = Board::open(&p.path).list()?;
+                let mut ready: Vec<&Task> =
+                    tasks.iter().filter(|t| t.column == Column::Ready).collect();
+                ready.sort_by(|a, b| board::queue_cmp(a, b));
+                let position: HashMap<String, usize> = ready
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, t)| (t.id.clone(), i + 1))
+                    .collect();
+                for t in tasks {
+                    let pos = position.get(&t.id).copied();
+                    rows.push((t.order, pos, t));
+                }
+            }
+        }
+        // The lock is released: `gh` lookups must not stall task mutations.
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let out = rows
+            .into_iter()
+            .map(|(_, pos, t)| {
+                let mut v = self.task_json(&t);
+                v["queuePosition"] = json!(pos);
+                v
+            })
+            .collect::<Vec<_>>();
+        Ok(json!(out))
     }
 
     /// Every card across every project with an open PR of harn's, waiting on
@@ -2188,14 +3672,17 @@ impl App {
 
     /// Squash-merges a card's PR on GitHub, then marks the card done.
     fn merge_pr(&self, id: &str) -> Reply {
-        let _g = self.lock.lock().unwrap();
-        let (_p, board, mut t) = self.task(id)?;
-        let url = t
-            .pr_url
-            .clone()
-            .ok_or_else(|| conflict("this card has no PR"))?;
+        // The `gh` call is a network round trip: run it without the lock.
+        let url = {
+            let _g = self.lock.lock().unwrap();
+            let (_p, _board, t) = self.task(id)?;
+            t.pr_url.ok_or_else(|| conflict("this card has no PR"))?
+        };
         inbox::merge(&url).map_err(|e| conflict(format!("{e:#}")))?;
-        inbox::mark_merged(&board, &mut t)?;
+        let _g = self.lock.lock().unwrap();
+        let (p, board, mut t) = self.task(id)?;
+        complete_via_pr(&p, &board, &mut t)?;
+        close_epics(&board);
         Ok(json!(t))
     }
 
@@ -2212,6 +3699,8 @@ impl App {
             #[serde(default)]
             kind: Kind,
             parent: Option<String>,
+            #[serde(default, rename = "dependsOn")]
+            depends_on: Vec<String>,
             #[serde(default)]
             source: Source,
         }
@@ -2243,6 +3732,11 @@ impl App {
             check_parent(&board, &t.id, &parent)?;
             t.parent = Some(parent);
         }
+        if !b.depends_on.is_empty() {
+            check_depends_on(&self.group_tasks(&t.project)?, &t.id, &b.depends_on)?;
+            t.depends_on = b.depends_on;
+        }
+        fill_touches(&p.path, &mut t);
         board.save(&mut t)?;
         board.post(&t.id, &ChatEntry::new("you", "message", t.prompt()))?;
         Ok(json!(t))
@@ -2287,7 +3781,7 @@ impl App {
                     "a running or done card's dependencies cannot be edited",
                 ));
             }
-            check_depends_on(&board, &t.id, &deps)?;
+            check_depends_on(&self.group_tasks(&t.project)?, &t.id, &deps)?;
             t.depends_on = deps;
         }
         if let Some(kind) = b.kind.filter(|k| *k != t.kind) {
@@ -2347,6 +3841,7 @@ impl App {
         if let Some(o) = b.order {
             t.order = o;
         }
+        fill_touches(&p.path, &mut t);
         board.save(&mut t)?;
         close_epics(&board);
         Ok(json!(board.get(id)?.unwrap_or(t)))
@@ -2359,6 +3854,9 @@ impl App {
             return Err(conflict("the task is running"));
         }
         if t.column != Column::Done {
+            if let Some(b) = &t.branch {
+                release_card_of(&p, b);
+            }
             clear_branch(&p, &mut t)?;
         }
         board.delete(id)?;
@@ -2394,7 +3892,7 @@ impl App {
 
     /// Pushes in the background; one push per project at a time. The board
     /// polls `push_state` for the outcome.
-    fn start_push(&self, p: &Project) -> std::result::Result<(), Fail> {
+    fn start_push(&self, p: &Project, card: Option<&str>) -> std::result::Result<(), Fail> {
         let cfg = Config::load(&p.path).map_err(|e| bad(format!("{e:#}")))?;
         if cfg.autopilot.push == config::Push::Off {
             return Err(conflict(
@@ -2421,24 +3919,148 @@ impl App {
             .and_then(|w| w.upgrade())
             .ok_or_else(|| Fail(500, "server not ready".into()))?;
         let p = p.clone();
+        let card = card.map(str::to_string);
         std::thread::spawn(move || {
             let res = remote::push(&p.path, remote::REMOTE, &cfg.checks);
-            let mut all = app.pushes.lock().unwrap();
-            let run = all.entry(p.id.clone()).or_default();
-            run.pushing = false;
-            run.at = Some(crate::runlog::now_ms() as u64);
-            match res {
-                Ok(m) => {
-                    run.message = Some(m);
-                    run.error = None;
+            let pushed = res.is_ok();
+            {
+                let mut all = app.pushes.lock().unwrap();
+                let run = all.entry(p.id.clone()).or_default();
+                run.pushing = false;
+                run.at = Some(crate::runlog::now_ms() as u64);
+                match res {
+                    Ok(m) => {
+                        run.message = Some(m);
+                        run.error = None;
+                    }
+                    Err(e) => {
+                        run.message = None;
+                        run.error = Some(format!("{e:#}"));
+                    }
                 }
-                Err(e) => {
-                    run.message = None;
-                    run.error = Some(format!("{e:#}"));
-                }
+            }
+            // The deploy starts only after a push that went through.
+            if pushed && cfg.deploy.when == config::DeployWhen::Auto {
+                let _ = app.start_deploy(&p, card.as_deref(), false);
             }
         });
         Ok(())
+    }
+
+    /// Runs the project's deploy command in the background; one deploy per
+    /// project at a time, and none while the project is held after a failure
+    /// (unless `retry`, which lifts the hold first).
+    fn start_deploy(
+        &self,
+        p: &Project,
+        card: Option<&str>,
+        retry: bool,
+    ) -> std::result::Result<(), Fail> {
+        let cfg = Config::load(&p.path).map_err(|e| bad(format!("{e:#}")))?;
+        if cfg.deploy.command.is_none() {
+            return Err(conflict(
+                "no deploy command is configured ([deploy] command)",
+            ));
+        }
+        let app = self
+            .this
+            .get()
+            .and_then(|w| w.upgrade())
+            .ok_or_else(|| Fail(500, "server not ready".into()))?;
+        {
+            let mut running = self.deploying.lock().unwrap();
+            if running.contains(&p.id) {
+                return Err(conflict("already deploying"));
+            }
+            let mut state = deploy::load_state(&p.path);
+            if state.held {
+                if !retry {
+                    return Err(conflict("deploys are held after a failure"));
+                }
+                state.held = false;
+                deploy::save_state(&p.path, &state)?;
+            }
+            running.insert(p.id.clone());
+        }
+        let p = p.clone();
+        let card = card.map(str::to_string);
+        std::thread::spawn(move || {
+            let timeout = Duration::from_secs(cfg.deploy.timeout_minutes * 60);
+            let env = match cfg.deploy.environment.as_deref() {
+                Some(name) => app.reg.stage_secrets(&p.path, name),
+                None => Ok(Default::default()),
+            };
+            let last = deploy::execute(
+                &p.path,
+                &cfg.deploy,
+                timeout,
+                Duration::from_secs(3),
+                card.as_deref(),
+                env,
+            );
+            let mut state = deploy::load_state(&p.path);
+            state.held = !last.ok;
+            state.last = Some(last.clone());
+            let _ = deploy::save_state(&p.path, &state);
+            let line = if last.ok {
+                format!("Deployed {}", last.sha.as_deref().unwrap_or("HEAD"))
+            } else {
+                let rolled = if last.rolled_back {
+                    " (rolled back)"
+                } else {
+                    ""
+                };
+                format!(
+                    "Deploy failed: {}{rolled}",
+                    last.reason.as_deref().unwrap_or("unknown")
+                )
+            };
+            if let Some(id) = &card {
+                let _g = app.lock.lock().unwrap();
+                let _ =
+                    Board::open(&p.path).post(id, &ChatEntry::new("harn", "status", line.clone()));
+            }
+            if !last.ok {
+                app.reg
+                    .notify_push(&format!("{} deploy failed", p.name), &line);
+            }
+            if let (true, Some(url)) = (last.ok, cfg.deploy.health_url.as_deref()) {
+                let (note, cost) = smoke_after_deploy(&p.path, &cfg, url, card.as_deref());
+                let _ = app.reg.spend(&p.id, "run", cost);
+                if let Some(id) = &card {
+                    let _g = app.lock.lock().unwrap();
+                    let _ = Board::open(&p.path).post(id, &ChatEntry::new("harn", "status", note));
+                }
+            }
+            app.deploying.lock().unwrap().remove(&p.id);
+        });
+        Ok(())
+    }
+
+    /// The deploy state and the latest log, for the API and the overview.
+    fn deploy_state(&self, p: &Project, with_log: bool) -> Value {
+        let cfg = Config::load(&p.path).map(|c| c.deploy).unwrap_or_default();
+        let state = deploy::load_state(&p.path);
+        // A running deploy's log is scrubbed only when it ends; hide the
+        // values from what the API shows meanwhile.
+        let hidden: Vec<String> = cfg
+            .environment
+            .as_deref()
+            .and_then(|e| self.reg.stage_secrets(&p.path, e).ok())
+            .map(|m| m.into_values().collect())
+            .unwrap_or_default();
+        let log = match (&state.last, with_log) {
+            (Some(l), true) => Some(secrets::redact(&deploy::read_log(&p.path, &l.log), &hidden)),
+            _ => None,
+        };
+        json!({
+            "configured": cfg.command.is_some(),
+            "when": cfg.when,
+            "running": self.deploying.lock().unwrap().contains(&p.id),
+            "held": state.held,
+            "last": state.last,
+            "log": log,
+        })
     }
 
     fn merge_task(&self, id: &str) -> Reply {
@@ -2455,16 +4077,60 @@ impl App {
     /// can tell a [`land::LandError::Conflict`] apart from anything else and
     /// react differently; [`merge_task`] just reports it as a 409.
     fn try_land(&self, id: &str) -> Result<Value> {
-        let _g = self.lock.lock().unwrap();
-        let (p, board, mut t) = self.find(id)?.ok_or_else(not_found_err)?;
-        anyhow::ensure!(
-            t.column == Column::Review,
-            "only tasks in review can be merged"
-        );
-        let branch = t.branch.clone().ok_or_else(|| anyhow!("no branch"))?;
-        let cfg = Config::load(&p.path)?;
+        // Which project, without keeping the lock.
+        let project_id = {
+            let _g = self.lock.lock().unwrap();
+            self.find(id)?.ok_or_else(not_found_err)?.0.id
+        };
+        let gate = self
+            .landing
+            .lock()
+            .unwrap()
+            .entry(project_id)
+            .or_default()
+            .clone();
+        let _landing = gate.lock().unwrap();
+
+        // Snapshot under the global lock; the slow work runs without it.
+        let (p, branch, cfg) = {
+            let _g = self.lock.lock().unwrap();
+            let (p, _, t) = self.find(id)?.ok_or_else(not_found_err)?;
+            anyhow::ensure!(
+                t.column == Column::Review,
+                "only tasks in review can be merged"
+            );
+            let branch = t.branch.clone().ok_or_else(|| anyhow!("no branch"))?;
+            let cfg = Config::load(&p.path)?;
+            (p, branch, cfg)
+        };
         let landed = land::land(&p.path, &branch, &cfg.checks)?;
+        release_card(&p, &cfg, &branch);
         let head = landed.head.clone();
+        let short = head[..head.len().min(10)].to_string();
+
+        // Back under the lock, the card may have changed: re-read it.
+        let g = self.lock.lock().unwrap();
+        let board = Board::open(&p.path);
+        let Some(mut t) = board.get(id)? else {
+            // Deleted meanwhile: the merge stands, only the branch is left.
+            let _ = git::git(&p.path, &["branch", "-D", &branch]);
+            return Ok(json!({ "task": null, "head": head, "checkout": landed.checkout_note() }));
+        };
+        if t.column != Column::Review || t.branch.as_deref() != Some(branch.as_str()) {
+            // Moved or sent back while landing: leave it where it is.
+            board.post(
+                id,
+                &ChatEntry::new(
+                    "harn",
+                    "status",
+                    format!(
+                        "{branch} was merged ({short}) while this card was being changed; \
+                         it stays where it is."
+                    ),
+                ),
+            )?;
+            return Ok(json!({ "task": t, "head": head, "checkout": landed.checkout_note() }));
+        }
         if let Some(wt) = t.worktree.take() {
             let _ = git::git(
                 &p.path,
@@ -2474,8 +4140,9 @@ impl App {
         let _ = git::git(&p.path, &["branch", "-D", &branch]);
         t.column = Column::Done;
         t.order = board.next_order(Column::Done)?;
+        t.landed_sha = Some(head.clone());
+        t.landed_at = Some(crate::runlog::now_ms() as u64);
         board.save(&mut t)?;
-        let short = &head[..head.len().min(10)];
         board.post(
             id,
             &ChatEntry::new("harn", "status", format!("Merged {branch} ({short}).")),
@@ -2485,10 +4152,58 @@ impl App {
         }
         close_epics(&board);
         notify_unblocked(&board, id, &t.title);
-        if cfg.autopilot.push == config::Push::Auto {
-            let _ = self.start_push(&p);
+        drop(g);
+        // Deploy after the push when there is one; without a push, right here.
+        let mut deploy_now =
+            cfg.deploy.when == config::DeployWhen::Auto && cfg.deploy.command.is_some();
+        match cfg.autopilot.push {
+            config::Push::Auto => {
+                if self.start_push(&p, Some(id)).is_ok() {
+                    deploy_now = false;
+                }
+            }
+            config::Push::Manual => deploy_now = false,
+            config::Push::Off => {}
+        }
+        if deploy_now {
+            let _ = self.start_deploy(&p, Some(id), false);
         }
         Ok(json!({ "task": t, "head": head, "checkout": landed.checkout_note() }))
+    }
+
+    /// Pushes the card's branch and opens a pull request for it, instead of
+    /// merging locally.
+    fn open_pr(&self, id: &str) -> Reply {
+        // Push and `gh` are network calls: run them without the lock.
+        let (p, branch, title, body) = {
+            let _g = self.lock.lock().unwrap();
+            let (p, _board, t) = self.task(id)?;
+            if t.column != Column::Review {
+                return Err(conflict("only tasks in review can get a pull request"));
+            }
+            if t.pr_url.is_some() {
+                return Err(conflict("this task already has a pull request"));
+            }
+            let branch = t.branch.clone().ok_or_else(|| conflict("no branch"))?;
+            (p, branch, t.title.clone(), t.body.clone())
+        };
+        git::push(&p.path, &branch).map_err(|e| conflict(format!("{e:#}")))?;
+        let url = gh::create_pr(&p.path, &branch, &title, &body)
+            .map_err(|e| conflict(format!("{e:#}")))?;
+        let _g = self.lock.lock().unwrap();
+        let (_p, board, mut t) = self.task(id)?;
+        if t.column != Column::Review || t.pr_url.is_some() {
+            return Err(conflict(
+                "the task changed while its pull request was opened",
+            ));
+        }
+        t.pr_url = Some(url.clone());
+        board.save(&mut t)?;
+        board.post(
+            id,
+            &ChatEntry::new("harn", "status", format!("Opened a pull request: {url}")),
+        )?;
+        Ok(json!({ "task": t, "url": url }))
     }
 
     /// Autopilot's attempt to land an approved card: merges it, and on
@@ -2702,16 +4417,35 @@ impl App {
                 let _g = self.lock.lock().unwrap();
                 let (_, board, mut t) = self.task(id)?;
                 board.post(id, &ChatEntry::new("you", "message", &text))?;
-                t.pending = Some(join_notes(t.pending.take(), &text));
-                board.save(&mut t)?;
-                board.post(
-                    id,
-                    &ChatEntry::new(
-                        "harn",
-                        "status",
-                        "Saved; it goes to the agent when this run reaches Review.",
-                    ),
-                )?;
+                let steer = self
+                    .steers
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .filter(|s| s.steerable() && s.session().is_some())
+                    .cloned();
+                if let Some(s) = steer {
+                    s.send(&text);
+                    board.post(
+                        id,
+                        &ChatEntry::new(
+                            "harn",
+                            "status",
+                            "Queued; it goes to the agent at its next turn.",
+                        ),
+                    )?;
+                } else {
+                    t.pending = Some(join_notes(t.pending.take(), &text));
+                    board.save(&mut t)?;
+                    board.post(
+                        id,
+                        &ChatEntry::new(
+                            "harn",
+                            "status",
+                            "Saved; it goes to the agent when this run reaches Review.",
+                        ),
+                    )?;
+                }
             }
             Column::Done => return Err(conflict("this card is done; open a new one")),
         }
@@ -2749,22 +4483,33 @@ impl App {
                 .unwrap_or_else(|_| cfg.agent.allowed_tools.clone()),
             None => cfg.agent.allowed_tools.clone(),
         };
-        let attempts: Vec<Value> = t
+        let events: Vec<Value> = t
             .runs
             .iter()
             .rev()
             .filter_map(|log| runs::detail(&p.path, log).ok().flatten())
-            .map(|d| {
-                d["events"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|e| e["event"] == "attempt")
-                    .cloned()
-                    .collect::<Vec<Value>>()
-            })
-            .find(|a| !a.is_empty())
+            .map(|d| d["events"].as_array().cloned().unwrap_or_default())
+            .find(|a| a.iter().any(|e| e["event"] == "attempt"))
             .unwrap_or_default();
+        let attempts: Vec<Value> = events
+            .iter()
+            .filter(|e| e["event"] == "attempt")
+            .cloned()
+            .collect();
+        // What the approver decided on each shell command of the run.
+        let decisions: Vec<&Value> = events.iter().filter(|e| e["event"] == "approver").collect();
+        let decision_for = |command: &str| {
+            decisions
+                .iter()
+                .rev()
+                .find(|d| d["command"].as_str() == Some(command))
+                .map(|d| {
+                    json!({
+                        "verdict": d["verdict"], "scores": d["scores"],
+                        "reason": d["reason"],
+                    })
+                })
+        };
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for e in &attempts {
@@ -2781,12 +4526,36 @@ impl App {
                 }
                 let rule = config::suggest_rule(tool, input);
                 let has = rule.as_ref().is_some_and(|r| allowed.contains(r));
+                let jev = input["command"].as_str().and_then(decision_for);
                 out.push(json!({
                     "tool": tool, "what": what, "rule": rule, "allowed": has,
-                    "reason": d["reason"],
+                    "reason": d["reason"], "approver": jev,
                 }));
             }
         }
+        // A call the approver refused is listed even when the agent's own
+        // report of refusals does not have it.
+        for d in decisions.iter().filter(|d| d["verdict"] != "approved") {
+            let Some(command) = d["command"].as_str() else {
+                continue;
+            };
+            let input = json!({ "command": command });
+            let what = crate::feed::tool_detail(&json!({ "name": "Bash", "input": input }));
+            if !seen.insert(what.clone()) {
+                continue;
+            }
+            let rule = config::suggest_rule("Bash", &input);
+            let has = rule.as_ref().is_some_and(|r| allowed.contains(r));
+            out.push(json!({
+                "tool": "Bash", "what": what, "rule": rule, "allowed": has,
+                "reason": null, "approver": decision_for(command),
+            }));
+        }
+        let approved: Vec<Value> = decisions
+            .iter()
+            .filter(|d| d["verdict"] == "approved")
+            .map(|d| json!({ "command": d["command"], "scores": d["scores"] }))
+            .collect();
         // A missing program explains the failure better than the refusals,
         // which are usually the agent looking for it.
         let missing = attempts.iter().rev().find_map(|e| {
@@ -2811,6 +4580,7 @@ impl App {
         };
         Ok(json!({
             "agent": t.agent, "denials": out, "missing": missing, "fallback": fallback,
+            "approved": approved,
         }))
     }
 
@@ -2828,7 +4598,179 @@ impl App {
         let (p, _, t) = self.task(id)?;
         config::allow_local(&p.path, t.agent.as_deref(), &rule)
             .map_err(|e| bad(format!("{e:#}")))?;
-        Ok(json!({ "rule": rule, "agent": t.agent, "file": config::LOCAL_ALLOW }))
+        // Was the last run blocked? Only then does the card resume.
+        let blocked = matches!(t.column, Column::Review | Column::Failed)
+            && self
+                .denials(id)
+                .map(|d| d["denials"].as_array().is_some_and(|a| !a.is_empty()))
+                .unwrap_or(false);
+        let _g = self.lock.lock().unwrap();
+        let (_, board, mut t) = self.task(id)?;
+        if blocked && matches!(t.column, Column::Review | Column::Failed) {
+            let note = format!("{rule} is now allowed; continue where you stopped.");
+            t.feedback = Some(note.clone());
+            board.post(id, &ChatEntry::new("harn", "status", &note))?;
+            t.column = Column::Ready;
+            t.order = board.front_order(t.priority, &t.id)?;
+            board.save(&mut t)?;
+        } else if t.column == Column::Running {
+            board.post(
+                id,
+                &ChatEntry::new(
+                    "harn",
+                    "status",
+                    format!("{rule} is now allowed; it applies to the next run."),
+                ),
+            )?;
+        }
+        Ok(json!({
+            "rule": rule, "agent": t.agent, "file": config::LOCAL_ALLOW, "task": t,
+        }))
+    }
+
+    /// Ends a running card's agent and checks; `run_task` then moves it to
+    /// Failed with its work kept.
+    fn stop_task(&self, id: &str) -> Reply {
+        let (_, _, t) = self.task(id)?;
+        let cancel = self.cancels.lock().unwrap().get(id).cloned();
+        match cancel {
+            Some(c) if t.column == Column::Running => {
+                c.cancel();
+                Ok(json!(t))
+            }
+            _ => Err(conflict("this card is not running")),
+        }
+    }
+
+    /// Like stop, but the card goes back to Ready, paused, with its session,
+    /// branch and worktree kept.
+    fn pause_task(&self, id: &str) -> Reply {
+        let _g = self.lock.lock().unwrap();
+        let (_, board, mut t) = self.task(id)?;
+        let cancel = self.cancels.lock().unwrap().get(id).cloned();
+        match cancel {
+            Some(c) if t.column == Column::Running && !t.paused => {
+                if let Some(s) = self
+                    .steers
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .and_then(|s| s.session())
+                {
+                    t.session = Some(s);
+                }
+                t.paused = true;
+                board.save(&mut t)?;
+                c.cancel();
+                Ok(json!(t))
+            }
+            _ => Err(conflict("this card is not running")),
+        }
+    }
+
+    /// Queues a paused card first in its priority; the next run resumes its
+    /// session.
+    fn resume_task(&self, id: &str) -> Reply {
+        let _g = self.lock.lock().unwrap();
+        let (_, board, mut t) = self.task(id)?;
+        if !t.paused || t.column != Column::Ready {
+            return Err(conflict("this card is not paused"));
+        }
+        t.paused = false;
+        if let Some(notes) = t.pending.take() {
+            t.feedback = Some(join_notes(t.feedback.take(), &notes));
+        }
+        t.order = board.front_order(t.priority, &t.id)?;
+        board.save(&mut t)?;
+        board.post(
+            id,
+            &ChatEntry::new("harn", "status", "Resumed. First in line for its priority."),
+        )?;
+        Ok(json!(t))
+    }
+
+    /// Opens the card's worktree in an editor or a terminal on this machine.
+    fn open_task(&self, id: &str, body: &str, auth: &Auth) -> Reply {
+        #[derive(Deserialize)]
+        struct B {
+            target: crate::takeover::Target,
+        }
+        if !crate::takeover::is_local(auth.peer, &auth.headers) {
+            return Err(Fail(
+                403,
+                "only a request from this machine can open it".into(),
+            ));
+        }
+        let target = parse::<B>(body)?.target;
+        let (p, _, t) = self.task(id)?;
+        if t.column == Column::Running {
+            return Err(conflict("stop or pause the card first"));
+        }
+        let path = match &t.worktree {
+            Some(w) if w.exists() => w.clone(),
+            _ => return Err(conflict("this card has no worktree")),
+        };
+        let cfg = Config::load(&p.path).unwrap_or_default();
+        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        let spec = crate::takeover::spec(
+            target,
+            &path,
+            cfg.editor.as_deref(),
+            cfg.terminal.as_deref(),
+            env("VISUAL").as_deref(),
+            env("EDITOR").as_deref(),
+            std::env::consts::OS,
+        )
+        .map_err(|e| conflict(format!("{e:#}")))?;
+        crate::takeover::launch(&spec).map_err(|e| conflict(format!("{e:#}")))?;
+        Ok(json!({ "ok": true }))
+    }
+
+    /// Takes the person's edits into the card's branch and queues the card
+    /// first in its priority, so the next run builds on them.
+    fn handback_task(&self, id: &str) -> Reply {
+        let _g = self.lock.lock().unwrap();
+        let (_, board, mut t) = self.task(id)?;
+        let stopped = matches!(t.column, Column::Review | Column::Failed)
+            || (t.column == Column::Ready && t.paused);
+        if !stopped {
+            return Err(conflict(
+                "only a stopped, failed, review or paused card can be handed back",
+            ));
+        }
+        let path = match &t.worktree {
+            Some(w) if w.exists() => w.clone(),
+            _ => return Err(conflict("this card has no worktree")),
+        };
+        let committed = if git::has_changes(&path)? {
+            git::commit_all(&path, "harn: changes by hand")?;
+            true
+        } else {
+            false
+        };
+        t.paused = false;
+        t.by_hand = true;
+        t.error = None;
+        if let Some(notes) = t.pending.take() {
+            t.feedback = Some(join_notes(t.feedback.take(), &notes));
+        }
+        t.column = Column::Ready;
+        t.order = board.front_order(t.priority, &t.id)?;
+        board.save(&mut t)?;
+        board.post(
+            id,
+            &ChatEntry::new(
+                "harn",
+                "status",
+                if committed {
+                    "Took your changes by hand (committed as \"harn: changes by hand\"). \
+                     Back in Ready, first in line; the agent continues from them."
+                } else {
+                    "Handed back with no uncommitted changes. Back in Ready, first in line."
+                },
+            ),
+        )?;
+        Ok(json!(t))
     }
 
     fn discard_task(&self, id: &str) -> Reply {
@@ -2836,6 +4778,9 @@ impl App {
         let (p, board, mut t) = self.task(id)?;
         if !matches!(t.column, Column::Review | Column::Failed) {
             return Err(conflict("only tasks in review or failed can be discarded"));
+        }
+        if let Some(b) = &t.branch {
+            release_card_of(&p, b);
         }
         clear_branch(&p, &mut t)?;
         t.column = Column::Backlog;
@@ -2913,6 +4858,50 @@ fn post_run(board: &Board, id: &str, author: &str, log_path: &Path, log: Option<
     }
 }
 
+/// Removes the card's container and compose project when the project uses
+/// `[env]`. A failure is logged, never raised.
+fn release_card(p: &Project, cfg: &Config, branch: &str) {
+    if cfg.env.is_some() {
+        container::remove_card(&container::project_key(&p.path), branch);
+    }
+}
+
+fn release_card_of(p: &Project, branch: &str) {
+    match Config::load(&p.path) {
+        Ok(cfg) => release_card(p, &cfg, branch),
+        Err(e) => errlog::error("container", "cleanup failed", &format!("{branch}: {e:#}")),
+    }
+}
+
+/// Removes containers labelled as a card's whose card no longer exists or
+/// is Done.
+fn remove_orphan_containers(projects: &[Project]) {
+    if !projects
+        .iter()
+        .any(|p| Config::load(&p.path).is_ok_and(|c| c.env.is_some()))
+    {
+        return;
+    }
+    let mut live: HashSet<String> = HashSet::new();
+    for p in projects {
+        let Ok(tasks) = Board::open(&p.path).list() else {
+            return;
+        };
+        for t in tasks {
+            if t.column != Column::Done {
+                if let Some(b) = &t.branch {
+                    live.insert(container::name_for(b));
+                }
+            }
+        }
+    }
+    for (name, compose) in container::labelled() {
+        if !live.contains(&name) {
+            container::remove_labelled(&name, &compose);
+        }
+    }
+}
+
 /// Removes the task's worktree and branch, if any, keeping its run history.
 fn clear_branch(p: &Project, t: &mut Task) -> Result<()> {
     if let Some(wt) = t.worktree.take() {
@@ -2928,12 +4917,46 @@ fn clear_branch(p: &Project, t: &mut Task) -> Result<()> {
     }
     t.base = None;
     t.error = None;
+    t.session = None;
+    t.paused = false;
+    Ok(())
+}
+
+/// Lands a card whose pull request GitHub has merged: clears the branch and
+/// worktree, moves it to Done, and tells the conversation.
+fn complete_via_pr(p: &Project, board: &Board, t: &mut Task) -> Result<()> {
+    let url = t.pr_url.clone().unwrap_or_default();
+    if let Some(b) = &t.branch {
+        release_card_of(p, b);
+    }
+    clear_branch(p, t)?;
+    t.column = Column::Done;
+    t.order = board.next_order(Column::Done)?;
+    board.save(t)?;
+    board.post(
+        &t.id,
+        &ChatEntry::new("harn", "status", format!("Merged on GitHub: {url}")),
+    )?;
     Ok(())
 }
 
 #[derive(Deserialize)]
 struct TextBody {
     text: String,
+}
+
+const BRIEF_CARD_TITLE: &str = "Update the project brief";
+
+/// The spec of the card that writes the confirmed brief to `path`.
+fn brief_card_body(path: &str, content: &str) -> String {
+    format!(
+        "## Goal\nSave the confirmed project scope as the brief at `{path}`, so later chats, plans and cards read it.\n\n\
+         ## Context\nThe person confirmed this scope in the project chat. The brief below is complete and replaces the current file.\n\n\
+         ## Acceptance criteria\n- [ ] `{path}` contains exactly the text between the markers below, verbatim; create the folders as needed.\n- [ ] No other file changes.\n\n\
+         ## Out of scope\nRewording, reformatting or extending the brief; any other file.\n\n\
+         <!-- brief:start -->\n{}\n<!-- brief:end -->",
+        content.trim()
+    )
 }
 
 fn col_label(c: Column) -> &'static str {
@@ -2955,6 +4978,19 @@ fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// What follows registering a project: keep `.harn/` out of git, number old
+/// cards, and build the repository map agents get so the first card doesn't
+/// wait for it.
+fn finish_add(p: &Project, wrote_toml: bool) -> Reply {
+    crate::git::exclude_harn_dir(&p.path)?;
+    Board::open(&p.path).backfill()?;
+    let (_, stats) = crate::index::update(&p.path)?;
+    let mut v = json!(p);
+    v["wroteToml"] = json!(wrote_toml);
+    v["indexed"] = json!({ "files": stats.files, "symbols": stats.symbols });
+    Ok(v)
 }
 
 fn expand_home(p: &str) -> PathBuf {
@@ -2999,6 +5035,7 @@ fn content_type(path: &Path) -> &'static str {
         Some("png") => "image/png",
         Some("json") => "application/json",
         Some("woff2") => "font/woff2",
+        Some("webmanifest") => "application/manifest+json",
         _ => "application/octet-stream",
     }
 }
@@ -3007,11 +5044,74 @@ fn header(k: &str, v: &str) -> Header {
     Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap()
 }
 
+/// Splits a `Host` or `Origin` host[:port] value into its host and port.
+/// Handles IPv6 literals in brackets (`[::1]:7778`).
+fn split_host_port(s: &str) -> (&str, Option<u16>) {
+    if let Some(rest) = s.strip_prefix('[') {
+        return match rest.split_once(']') {
+            Some((host, rest)) => (host, rest.strip_prefix(':').and_then(|p| p.parse().ok())),
+            None => (s, None),
+        };
+    }
+    match s.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            (host, port.parse().ok())
+        }
+        _ => (s, None),
+    }
+}
+
+/// Whether a `Host` header value names this server: the exact bound address,
+/// or `localhost`/`127.0.0.1`/`[::1]` with the bound port when the server is
+/// bound to loopback. Rejects everything else, including a DNS-rebinding
+/// host like `evil.com`.
+fn host_allowed(host: &str, bound: &SocketAddr) -> bool {
+    if host.eq_ignore_ascii_case(&bound.to_string()) {
+        return true;
+    }
+    if !bound.ip().is_loopback() {
+        return false;
+    }
+    let (h, port) = split_host_port(host);
+    port == Some(bound.port()) && matches!(h, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// The same host check applied to an `Origin: http://host[:port]` value.
+fn origin_allowed(origin: &str, bound: &SocketAddr) -> bool {
+    let host_port = origin.split_once("://").map_or(origin, |(_, rest)| rest);
+    host_allowed(host_port, bound)
+}
+
+/// Refuses a non-loopback bind unless `insecure_no_auth` opts out (the caller
+/// also passes true when a login is on): with no authentication, binding
+/// beyond loopback is remote code execution for anyone who can reach this host.
+fn check_bindable(addr: &str, insecure_no_auth: bool) -> Result<()> {
+    if crate::auth::is_loopback(addr) || insecure_no_auth {
+        return Ok(());
+    }
+    Err(anyhow!(
+        "refusing to bind {addr}: harn serve has authentication off, so a non-loopback \
+         bind exposes it (and the Claude login, git push keys and API keys it uses) to \
+         anyone who can reach this host. Bind to 127.0.0.1 behind an authenticated proxy \
+         (Tailscale, Cloudflare Access, or Caddy with auth), or pass --insecure-no-auth to \
+         bind anyway."
+    ))
+}
+
 fn req_header<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
     req.headers()
         .iter()
         .find(|h| h.field.equiv(name))
         .map(|h| h.value.as_str())
+}
+
+/// The GitHub OAuth callback URL registered for this app, built from the
+/// configured `base_url`.
+fn github_redirect_uri(cfg: &crate::projects::GithubAuthSettings) -> String {
+    format!(
+        "{}/api/auth/github/callback",
+        cfg.base_url.trim_end_matches('/')
+    )
 }
 
 /// The value of one cookie (e.g. `name`) out of a `Cookie` header's
@@ -3062,7 +5162,29 @@ fn ip_in_cidr(ip: std::net::IpAddr, entry: &str) -> bool {
     }
 }
 
-fn respond(app: &App, web: Option<&Path>, mut req: Request) {
+fn respond(app: &App, bound: &SocketAddr, web: Option<&Path>, mut req: Request) {
+    // With a login on, its session and CSRF token (or the trusted proxy) are
+    // the guard, and the Host may be a public name.
+    let guard = app
+        .reg
+        .settings()
+        .map(|s| s.auth.mode == AuthMode::Off)
+        .unwrap_or(true);
+    if guard && !req_header(&req, "Host").is_some_and(|h| host_allowed(h, bound)) {
+        let _ =
+            req.respond(Response::from_string("forbidden: bad Host header").with_status_code(403));
+        return;
+    }
+    if matches!(
+        req.method(),
+        Method::Post | Method::Put | Method::Patch | Method::Delete
+    ) && guard
+        && req_header(&req, "Origin").is_some_and(|o| !origin_allowed(o, bound))
+    {
+        let _ = req
+            .respond(Response::from_string("forbidden: bad Origin header").with_status_code(403));
+        return;
+    }
     let url = req.url().to_string();
     if url.starts_with("/api/") {
         let mut body = String::new();
@@ -3084,6 +5206,29 @@ fn respond(app: &App, web: Option<&Path>, mut req: Request) {
             peer: req.remote_addr().map(|a| a.ip()),
         };
         let (code, value, extra) = app.handle_authed(req.method(), &url, &body, auth);
+        // GitHub lands the browser here with a real top-level navigation
+        // (the end of a redirect chain it started, not a fetch from the
+        // app), so the reply must be a redirect back into the app, not a
+        // JSON body: a 302 to "/" carrying the session cookie on success,
+        // or to "/" with an error message to show on failure.
+        if url.starts_with("/api/auth/github/callback")
+            || url.starts_with("/api/auth/oidc/callback")
+        {
+            let location = if code == 200 || code == 302 {
+                "/".to_string()
+            } else {
+                let msg = value["error"].as_str().unwrap_or("sign-in failed");
+                format!("/?loginError={}", github::urlencode(msg))
+            };
+            let mut res = Response::empty(302)
+                .with_header(header("Location", &location))
+                .with_header(header("Cache-Control", "no-store"));
+            for (k, v) in &extra {
+                res = res.with_header(header(k, v));
+            }
+            let _ = req.respond(res);
+            return;
+        }
         let mut res = Response::from_string(value.to_string())
             .with_status_code(code)
             .with_header(header("Content-Type", "application/json"))
@@ -3188,22 +5333,22 @@ fn check_parent(board: &Board, id: &str, parent: &str) -> std::result::Result<()
     Ok(())
 }
 
-/// `deps` must be other cards on the same board, not `id` itself, not an
-/// epic, and must not create a cycle once set.
-fn check_depends_on(board: &Board, id: &str, deps: &[String]) -> std::result::Result<(), Fail> {
+/// `deps` must be other cards in `all` (the card's group), not `id`
+/// itself, not an epic, and must not create a cycle once set.
+fn check_depends_on(all: &[Task], id: &str, deps: &[String]) -> std::result::Result<(), Fail> {
     for d in deps {
         if d == id {
             return Err(bad("a card cannot depend on itself"));
         }
-        let dep = board
-            .get(d)?
-            .ok_or_else(|| bad("a dependency is not on this board"))?;
+        let dep = all
+            .iter()
+            .find(|t| t.id == *d)
+            .ok_or_else(|| bad("a dependency is not in this project or its group"))?;
         if dep.is_epic() {
             return Err(bad("a card cannot depend on an epic"));
         }
     }
-    let all = board.list()?;
-    if let Some(cycle) = board::depends_on_cycle(&all, id, deps) {
+    if let Some(cycle) = board::depends_on_cycle(all, id, deps) {
         let path = cycle
             .iter()
             .map(|t| format!("#{} {}", t.number, t.title))
@@ -3240,6 +5385,14 @@ fn join_notes(old: Option<String>, new: &str) -> String {
     }
 }
 
+/// A card in Ready with no `touches` gets the files `predict::touches` finds
+/// in its text. Touches set by the planner or a person are never replaced.
+fn fill_touches(root: &Path, t: &mut Task) {
+    if t.column == Column::Ready && !t.is_epic() && t.touches.is_empty() {
+        t.touches = crate::predict::touches(root, &t.title, &t.body);
+    }
+}
+
 /// Back to Ready, first among its priority, with `notes` for the agent: as
 /// feedback when its branch is still there to continue on, else added to the
 /// task's details for a fresh start.
@@ -3270,15 +5423,23 @@ fn resend(board: &Board, t: &mut Task, notes: String) {
 /// next call; it does not consume a free slot, and later non-overlapping
 /// Ready cards still get picked. `running_touches` accumulates every picked
 /// card's `touches` as it goes, so a second overlapping card is held too.
+///
+/// While `finish_active(p)` is true for a card's project, cards with no
+/// branch are dropped entirely (nothing fresh starts), and within a project
+/// cards with a branch and pending feedback (tier 1, finishing a change
+/// request) come before cards with a branch and none (tier 2); `queue_cmp`
+/// still orders cards within each tier.
 fn pick_ready<P: PartialEq>(
     ready: Vec<(P, Task)>,
     done: &HashSet<String>,
     free: usize,
     running_touches: &mut Vec<Vec<String>>,
+    finish_active: impl Fn(&P) -> bool,
 ) -> Vec<(P, Task)> {
     let eligible: Vec<(P, Task)> = ready
         .into_iter()
         .filter(|(_, t)| t.depends_on.iter().all(|d| done.contains(d)))
+        .filter(|(p, t)| !finish_active(p) || t.branch.is_some())
         .collect();
     let mut groups: Vec<Vec<(P, Task)>> = Vec::new();
     for item in eligible {
@@ -3288,7 +5449,15 @@ fn pick_ready<P: PartialEq>(
         }
     }
     for g in &mut groups {
-        g.sort_by(|a, b| board::queue_cmp(&a.1, &b.1));
+        if finish_active(&g[0].0) {
+            g.sort_by(|a, b| {
+                finish_tier(&a.1)
+                    .cmp(&finish_tier(&b.1))
+                    .then(board::queue_cmp(&a.1, &b.1))
+            });
+        } else {
+            g.sort_by(|a, b| board::queue_cmp(&a.1, &b.1));
+        }
     }
     let mut iters: Vec<_> = groups.into_iter().map(|g| g.into_iter()).collect();
     let mut picked = Vec::new();
@@ -3317,10 +5486,76 @@ fn pick_ready<P: PartialEq>(
     }
 }
 
+/// In finish mode, tier 1 (0) is a card with a branch and feedback to apply;
+/// tier 2 (1) is a card with a branch and none. Only called on cards that
+/// already passed `pick_ready`'s no-branch filter.
+fn finish_tier(t: &Task) -> u8 {
+    if t.feedback.is_some() {
+        0
+    } else {
+        1
+    }
+}
+
 /// Work on a card that already ran: sent back from Review with changes, or
 /// retried after a failure. Review-only mode runs only these.
 fn is_rework(t: &Task) -> bool {
     t.branch.is_some()
+}
+
+const DAY_MS: u64 = 24 * 3600 * 1000;
+
+/// Local calendar date ("YYYY-MM-DD") and hour (0-23), from the OS clock.
+fn local_now() -> Result<(String, u8)> {
+    let out = Command::new("date").arg("+%Y-%m-%d %H").output()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let (date, hour) = s
+        .split_once(' ')
+        .ok_or_else(|| anyhow!("unexpected `date` output: {s}"))?;
+    Ok((date.to_string(), hour.parse()?))
+}
+
+/// Whether a digest should go out now: local time has crossed `digest_hour`
+/// and today's has not already been sent.
+fn digest_due(last_sent: Option<&str>, today: &str, hour: u8, digest_hour: u8) -> bool {
+    hour >= digest_hour && last_sent != Some(today)
+}
+
+/// The overnight summary across every project: cards that reached Review or
+/// Failed in the last 24h, the day's spend, and why the worker is held, if
+/// it is.
+fn compose_digest(reg: &Registry, now: u64, hold: Option<Hold>) -> Result<String> {
+    let mut review = 0usize;
+    let mut failed = 0usize;
+    let mut lines = Vec::new();
+    for p in reg.list()? {
+        let tasks = Board::open(&p.path).list()?;
+        let r = tasks
+            .iter()
+            .filter(|t| t.column == Column::Review && t.updated_at + DAY_MS > now)
+            .count();
+        let f = tasks
+            .iter()
+            .filter(|t| t.column == Column::Failed && t.updated_at + DAY_MS > now)
+            .count();
+        if r > 0 || f > 0 {
+            lines.push(format!("- {}: {r} in review, {f} failed", p.name));
+        }
+        review += r;
+        failed += f;
+    }
+    let spent = reg.spent_since_day_before(now)?;
+    let mut text = format!(
+        "Overnight: {review} in review, {failed} failed, ${spent:.2} spent in the last 24h"
+    );
+    if let Some(h) = hold {
+        text.push_str(&format!("\nHeld: {}", h.reason));
+    }
+    if !lines.is_empty() {
+        text.push('\n');
+        text.push_str(&lines.join("\n"));
+    }
+    Ok(text)
 }
 
 fn unplanned(t: &Task, epics: &HashSet<&str>) -> bool {
@@ -3332,21 +5567,43 @@ fn unplanned(t: &Task, epics: &HashSet<&str>) -> bool {
         && t.parent.as_deref().is_none_or(|p| epics.contains(p))
 }
 
-/// Runs the server until the process is stopped.
-pub fn serve(addr: &str, home: PathBuf, web: Option<PathBuf>) -> Result<()> {
+/// Runs the server until the process is stopped. Refuses to bind beyond
+/// loopback while authentication is off, unless `insecure_no_auth` is set
+/// (see `check_bindable`).
+pub fn serve(
+    addr: &str,
+    home: PathBuf,
+    web: Option<PathBuf>,
+    insecure_no_auth: bool,
+) -> Result<()> {
+    let auth_off = Registry::new(home.clone()).settings()?.auth.mode == AuthMode::Off;
+    check_bindable(addr, insecure_no_auth || !auth_off)?;
     // Listen first: a second server on a taken port must not "recover" the
     // work the first one is doing.
     let server = Server::http(addr).map_err(|e| anyhow!("cannot listen on {addr}: {e}"))?;
+    let bound = server
+        .server_addr()
+        .to_ip()
+        .ok_or_else(|| anyhow!("{addr} is not a TCP address"))?;
     errlog::init(&home);
     errlog::hook_panics();
     let app = App::new(home);
+    let exposed = insecure_no_auth && auth_off && !bound.ip().is_loopback();
+    let _ = app.insecure.set(insecure_no_auth);
     if let Some(w) = &web {
         let _ = app.web.set(w.clone());
     }
     app.recover()?;
     errlog::info(format!("http://{addr}"));
-    if app.reg.settings()?.auth.mode == AuthMode::Password
-        && crate::auth::load_admin(app.reg.home())?.is_none()
+    if exposed {
+        eprintln!(
+            "harn serve: ** INSECURE: no authentication, listening on {bound} (not loopback) **"
+        );
+    }
+    if matches!(
+        app.reg.settings()?.auth.mode,
+        AuthMode::Password | AuthMode::Oidc
+    ) && crate::auth::load_admin(app.reg.home())?.is_none()
     {
         let token = crate::auth::create_setup_token(app.reg.home())?;
         eprintln!(
@@ -3355,19 +5612,31 @@ pub fn serve(addr: &str, home: PathBuf, web: Option<PathBuf>) -> Result<()> {
     }
     {
         let app = Arc::clone(&app);
-        std::thread::spawn(move || loop {
-            if let Err(e) = app.tick() {
-                errlog::error_of("worker", &e);
+        std::thread::spawn(move || {
+            let mut tick = 0u64;
+            loop {
+                // Every minute, not just once at startup: output scrolls.
+                if exposed && tick.is_multiple_of(60) {
+                    eprintln!(
+                        "harn serve: ** INSECURE: no authentication, reachable at {bound} **"
+                    );
+                }
+                if let Err(e) = app.tick() {
+                    errlog::error_of("worker", &e);
+                }
+                app.power_tick();
+                tick += 1;
+                std::thread::sleep(Duration::from_secs(1));
             }
-            app.power_tick();
-            std::thread::sleep(Duration::from_secs(1));
         });
     }
     let web = web.map(Arc::new);
     for req in server.incoming_requests() {
         let app = Arc::clone(&app);
         let web = web.clone();
-        std::thread::spawn(move || respond(&app, web.as_deref().map(PathBuf::as_path), req));
+        std::thread::spawn(move || {
+            respond(&app, &bound, web.as_deref().map(PathBuf::as_path), req)
+        });
     }
     Ok(())
 }
@@ -3375,6 +5644,68 @@ pub fn serve(addr: &str, home: PathBuf, web: Option<PathBuf>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn loopback(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    #[test]
+    fn host_allowed_accepts_the_exact_bound_address() {
+        let bound = loopback(7778);
+        assert!(host_allowed("127.0.0.1:7778", &bound));
+    }
+
+    #[test]
+    fn host_allowed_accepts_loopback_aliases_with_the_bound_port() {
+        let bound = loopback(7778);
+        assert!(host_allowed("localhost:7778", &bound));
+        assert!(host_allowed("127.0.0.1:7778", &bound));
+        let bound6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 7778));
+        assert!(host_allowed("[::1]:7778", &bound6));
+    }
+
+    #[test]
+    fn host_allowed_rejects_wrong_port_and_rebinding_hosts() {
+        let bound = loopback(7778);
+        assert!(!host_allowed("localhost:1234", &bound));
+        assert!(!host_allowed("evil.com", &bound));
+        assert!(!host_allowed("evil.com:7778", &bound));
+        assert!(!host_allowed("", &bound));
+    }
+
+    #[test]
+    fn host_allowed_rejects_loopback_aliases_when_bound_elsewhere() {
+        let bound = SocketAddr::from(([0, 0, 0, 0], 7778));
+        assert!(!host_allowed("localhost:7778", &bound));
+        assert!(host_allowed("0.0.0.0:7778", &bound));
+    }
+
+    #[test]
+    fn origin_allowed_strips_the_scheme_before_checking_the_host() {
+        let bound = loopback(7778);
+        assert!(origin_allowed("http://127.0.0.1:7778", &bound));
+        assert!(origin_allowed("http://localhost:7778", &bound));
+        assert!(!origin_allowed("http://evil.com:7778", &bound));
+        assert!(!origin_allowed("http://localhost:1234", &bound));
+    }
+
+    #[test]
+    fn check_bindable_allows_loopback_and_opted_in_non_loopback() {
+        assert!(check_bindable("127.0.0.1:7778", false).is_ok());
+        assert!(check_bindable("localhost:7778", false).is_ok());
+        assert!(check_bindable("0.0.0.0:7778", false).is_err());
+        assert!(check_bindable("myhost.example.com:7778", false).is_err());
+        assert!(check_bindable("0.0.0.0:7778", true).is_ok());
+    }
+
+    #[test]
+    fn serve_refuses_a_non_loopback_address_without_auth_before_binding() {
+        let home = tempfile::tempdir().unwrap();
+        for addr in ["0.0.0.0:0", "myhost.example.com:0"] {
+            let err = serve(addr, home.path().to_path_buf(), None, false).unwrap_err();
+            assert!(err.to_string().contains("--insecure-no-auth"), "{err}");
+        }
+    }
 
     #[test]
     fn trusted_proxy_matches_single_ips_and_cidrs() {
@@ -3404,6 +5735,14 @@ mod tests {
     }
 
     #[test]
+    fn webmanifest_files_get_the_manifest_mime_type() {
+        assert_eq!(
+            content_type(Path::new("manifest.webmanifest")),
+            "application/manifest+json"
+        );
+    }
+
+    #[test]
     fn pick_ready_waits_on_unmet_dependencies() {
         let dep = Task::new("p", "dep", "", Column::Review, 1.0);
         let mut blocked = Task::new("p", "blocked", "", Column::Ready, 2.0);
@@ -3411,7 +5750,7 @@ mod tests {
         let free_task = Task::new("p", "free", "", Column::Ready, 3.0);
         let ready = vec![((), blocked.clone()), ((), free_task.clone())];
         let done = HashSet::new();
-        let picked = pick_ready(ready, &done, 2, &mut Vec::new());
+        let picked = pick_ready(ready, &done, 2, &mut Vec::new(), |_| false);
         assert_eq!(picked.len(), 1);
         assert_eq!(picked[0].1.id, free_task.id);
     }
@@ -3422,7 +5761,7 @@ mod tests {
         let b = Task::new("p", "b", "", Column::Ready, 2.0);
         let ready = vec![((), a.clone()), ((), b.clone())];
         let done = HashSet::new();
-        let picked = pick_ready(ready, &done, 2, &mut Vec::new());
+        let picked = pick_ready(ready, &done, 2, &mut Vec::new(), |_| false);
         assert_eq!(picked.len(), 2);
     }
 
@@ -3433,7 +5772,7 @@ mod tests {
         t.depends_on = vec![dep.id.clone()];
         let mut done = HashSet::new();
         done.insert(dep.id.clone());
-        let picked = pick_ready(vec![((), t.clone())], &done, 1, &mut Vec::new());
+        let picked = pick_ready(vec![((), t.clone())], &done, 1, &mut Vec::new(), |_| false);
         assert_eq!(picked.len(), 1);
     }
 
@@ -3446,7 +5785,7 @@ mod tests {
                 ready.push((proj, Task::new("p", proj, "", Column::Ready, i as f64)));
             }
         }
-        let picked = pick_ready(ready, &done, 2, &mut Vec::new());
+        let picked = pick_ready(ready, &done, 2, &mut Vec::new(), |_| false);
         assert_eq!(picked.len(), 2);
         assert_ne!(picked[0].0, picked[1].0);
     }
@@ -3456,7 +5795,13 @@ mod tests {
         let mut t = Task::new("p", "t", "", Column::Ready, 1.0);
         t.touches = vec!["src/x.rs".into()];
         let mut running = vec![vec!["src/x.rs".to_string()]];
-        let picked = pick_ready(vec![((), t.clone())], &HashSet::new(), 1, &mut running);
+        let picked = pick_ready(
+            vec![((), t.clone())],
+            &HashSet::new(),
+            1,
+            &mut running,
+            |_| false,
+        );
         assert!(picked.is_empty(), "the running task touches the same file");
     }
 
@@ -3465,7 +5810,13 @@ mod tests {
         let mut t = Task::new("p", "t", "", Column::Ready, 1.0);
         t.touches = vec!["web/src/Board.tsx".into()];
         let mut running = vec![vec!["web/src".to_string()]];
-        let picked = pick_ready(vec![((), t.clone())], &HashSet::new(), 1, &mut running);
+        let picked = pick_ready(
+            vec![((), t.clone())],
+            &HashSet::new(),
+            1,
+            &mut running,
+            |_| false,
+        );
         assert!(picked.is_empty(), "web/src contains web/src/Board.tsx");
     }
 
@@ -3481,16 +5832,56 @@ mod tests {
             &HashSet::new(),
             2,
             &mut running,
+            |_| false,
         );
         assert_eq!(picked.len(), 1);
         assert_eq!(picked[0].1.id, free_task.id);
     }
 
     #[test]
+    fn a_ready_card_naming_a_file_gets_touches_and_two_are_not_picked_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("crates/harn/src");
+        std::fs::create_dir_all(&f).unwrap();
+        std::fs::write(f.join("serve.rs"), "x\n").unwrap();
+        let mk = |n: &str, o: f64| {
+            let mut t = Task::new(
+                "p",
+                n,
+                "Change crates/harn/src/serve.rs to do it",
+                Column::Ready,
+                o,
+            );
+            fill_touches(dir.path(), &mut t);
+            t
+        };
+        let (a, b) = (mk("a", 1.0), mk("b", 2.0));
+        assert_eq!(a.touches, vec!["crates/harn/src/serve.rs"]);
+        let mut preset = Task::new("p", "c", "crates/harn/src/serve.rs", Column::Ready, 3.0);
+        preset.touches = vec!["web".into()];
+        fill_touches(dir.path(), &mut preset);
+        assert_eq!(preset.touches, vec!["web"]);
+        let picked = pick_ready(
+            vec![((), a), ((), b)],
+            &HashSet::new(),
+            2,
+            &mut Vec::new(),
+            |_| false,
+        );
+        assert_eq!(picked.len(), 1);
+    }
+
+    #[test]
     fn pick_ready_runs_an_empty_touches_card_even_while_others_run() {
         let t = Task::new("p", "t", "", Column::Ready, 1.0);
         let mut running = vec![vec!["src/x.rs".to_string()]];
-        let picked = pick_ready(vec![((), t.clone())], &HashSet::new(), 1, &mut running);
+        let picked = pick_ready(
+            vec![((), t.clone())],
+            &HashSet::new(),
+            1,
+            &mut running,
+            |_| false,
+        );
         assert_eq!(picked.len(), 1);
     }
 
@@ -3499,14 +5890,125 @@ mod tests {
         let mut t = Task::new("p", "t", "", Column::Ready, 1.0);
         t.touches = vec!["src/x.rs".into()];
         let mut running = vec![vec!["src/x.rs".to_string()]];
-        let picked = pick_ready(vec![((), t.clone())], &HashSet::new(), 1, &mut running);
+        let picked = pick_ready(
+            vec![((), t.clone())],
+            &HashSet::new(),
+            1,
+            &mut running,
+            |_| false,
+        );
         assert!(picked.is_empty(), "held while src/x.rs is running");
 
         // The blocking task's column changed away from Running: the next
         // tick's running_touches no longer includes it.
         let mut running = Vec::new();
-        let picked = pick_ready(vec![((), t.clone())], &HashSet::new(), 1, &mut running);
+        let picked = pick_ready(
+            vec![((), t.clone())],
+            &HashSet::new(),
+            1,
+            &mut running,
+            |_| false,
+        );
         assert_eq!(picked.len(), 1);
+    }
+
+    #[test]
+    fn finish_mode_excludes_branchless_cards_entirely() {
+        let fresh = Task::new("p", "fresh", "", Column::Ready, 1.0);
+        let picked = pick_ready(
+            vec![((), fresh)],
+            &HashSet::new(),
+            1,
+            &mut Vec::new(),
+            |_| true,
+        );
+        assert!(picked.is_empty(), "no branch: excluded while finishing");
+    }
+
+    #[test]
+    fn finish_mode_runs_feedback_cards_before_branch_only_cards() {
+        let mut no_feedback = Task::new("p", "a", "", Column::Ready, 1.0);
+        no_feedback.branch = Some("a".into());
+        let mut feedback = Task::new("p", "b", "", Column::Ready, 2.0);
+        feedback.branch = Some("b".into());
+        feedback.feedback = Some("fix it".into());
+        let picked = pick_ready(
+            vec![((), no_feedback), ((), feedback.clone())],
+            &HashSet::new(),
+            2,
+            &mut Vec::new(),
+            |_| true,
+        );
+        assert_eq!(picked.len(), 2);
+        assert_eq!(picked[0].1.id, feedback.id, "feedback tier runs first");
+    }
+
+    #[test]
+    fn finish_mode_is_not_applied_when_the_project_is_not_finishing() {
+        let mut a = Task::new("p", "a", "", Column::Ready, 1.0);
+        let mut b = Task::new("q", "b", "", Column::Ready, 2.0);
+        a.branch = Some("a".into());
+        b.branch = None;
+        let picked = pick_ready(
+            vec![("p", a), ("q", b)],
+            &HashSet::new(),
+            2,
+            &mut Vec::new(),
+            |p: &&str| *p == "p",
+        );
+        assert_eq!(
+            picked.len(),
+            2,
+            "q is not in finish mode, so its branchless card still runs"
+        );
+    }
+
+    #[test]
+    fn a_failed_gate_is_named_and_leaves_the_installed_version_alone() {
+        use crate::versions::Outcome;
+        let (home, app) = test_app();
+        let bin = home.path().join("bin");
+        std::fs::create_dir_all(bin.join("v1")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(bin.join("v1"), bin.join("current")).unwrap();
+        for reason in [
+            "build failed: cargo exit 101",
+            "check failed: cargo test",
+            "eval case failed: add-feature",
+        ] {
+            app.set_update("building", "Building");
+            app.finish_update(Ok(Outcome::Skipped {
+                reason: reason.into(),
+            }));
+            let info = app.server_info().unwrap();
+            assert_eq!(info["update"]["step"], "failed");
+            assert_eq!(info["update"]["message"], reason);
+            #[cfg(unix)]
+            assert_eq!(
+                crate::versions::current_version(home.path()),
+                Some("v1".into())
+            );
+        }
+        app.finish_update(Ok(Outcome::UpToDate {
+            version: "v1".into(),
+        }));
+        let info = app.server_info().unwrap();
+        assert_eq!(info["update"]["step"], "idle");
+        assert_eq!(info["update"]["message"], "Already up to date.");
+        app.finish_update(Ok(Outcome::Swapped {
+            version: "v2".into(),
+        }));
+        assert_eq!(app.server_info().unwrap()["update"]["step"], "waiting");
+    }
+
+    #[test]
+    fn updating_without_a_known_checkout_is_refused() {
+        let (_home, app) = test_app();
+        if app.source().is_none() {
+            assert_eq!(app.check_update().unwrap_err().0, 409);
+            assert_eq!(app.start_update(true).unwrap_err().0, 409);
+            assert_eq!(app.server_info().unwrap()["update"]["step"], "idle");
+        }
     }
 
     /// A server with one project (`p`) backed by a fresh board, under a
@@ -3543,6 +6045,142 @@ mod tests {
             },
             ..crate::projects::Settings::default()
         }
+    }
+
+    /// An app in `Oidc` mode against a fake provider, plus the provider.
+    fn oidc_app(emails: &[&str]) -> (tempfile::TempDir, Arc<App>, crate::oidc::support::Fake) {
+        let (home, app) = test_app();
+        let fake = crate::oidc::support::fake();
+        let secret = home.path().join("secret");
+        std::fs::write(&secret, "s3cret\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        app.reg
+            .save_settings(&crate::projects::Settings {
+                auth: crate::projects::AuthSettings {
+                    mode: AuthMode::Oidc,
+                    oidc: crate::projects::OidcSettings {
+                        issuer: fake.base.clone(),
+                        client_id: "cid".into(),
+                        client_secret_file: Some(secret.display().to_string()),
+                        redirect_url: "http://harn.test/api/auth/oidc/callback".into(),
+                        allowed_emails: emails.iter().map(|s| s.to_string()).collect(),
+                        ..Default::default()
+                    },
+                    ..crate::projects::AuthSettings::default()
+                },
+                ..crate::projects::Settings::default()
+            })
+            .unwrap();
+        (home, app, fake)
+    }
+
+    /// Runs login then callback; the fake signs `claims` (with the real
+    /// nonce filled in unless `claims` already has one).
+    fn oidc_round(
+        app: &App,
+        fake: &crate::oidc::support::Fake,
+        mut claims: Value,
+    ) -> (u16, Value, Vec<(String, String)>) {
+        let (code, _, headers) =
+            app.handle_authed(&Method::Get, "/api/auth/oidc/login", "", Auth::default());
+        assert_eq!(code, 302);
+        let loc = &headers.iter().find(|(k, _)| k == "Location").unwrap().1;
+        let query = loc.split_once('?').unwrap().1;
+        let nonce = query_param(query, "nonce").unwrap();
+        let state = query_param(query, "state").unwrap();
+        assert_eq!(query_param(query, "code_challenge_method").unwrap(), "S256");
+        if claims.get("nonce").is_none() {
+            claims["nonce"] = json!(nonce);
+        }
+        *fake.claims.lock().unwrap() = claims;
+        let (code, v, h) = app.handle_authed(
+            &Method::Get,
+            &format!("/api/auth/oidc/callback?code=abc&state={state}"),
+            "",
+            Auth::default(),
+        );
+        assert_eq!(
+            crate::oidc::pkce_challenge(&fake.verifier.lock().unwrap()),
+            query_param(query, "code_challenge").unwrap()
+        );
+        (code, v, h)
+    }
+
+    fn id_claims(fake: &crate::oidc::support::Fake, email: &str) -> Value {
+        json!({ "iss": fake.base, "aud": "cid", "exp": 9_999_999_999u64, "email": email })
+    }
+
+    #[test]
+    fn providers_lists_only_what_is_configured_without_a_login() {
+        let (_home, app, _fake) = oidc_app(&["alice@example.com"]);
+        let (code, v, _) =
+            app.handle_authed(&Method::Get, "/api/auth/providers", "", Auth::default());
+        assert_eq!(code, 200);
+        assert_eq!(v["password"], true);
+        assert_eq!(v["oidc"], true);
+        assert_eq!(v["github"], false);
+    }
+
+    #[test]
+    fn oidc_login_with_an_allowed_email_issues_a_session() {
+        let (_home, app, fake) = oidc_app(&["alice@example.com"]);
+        let (code, v, headers) = oidc_round(&app, &fake, id_claims(&fake, "alice@example.com"));
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["username"], "alice@example.com");
+        assert!(headers.iter().any(|(k, _)| k == "Set-Cookie"));
+        assert_eq!(app.sessions.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn oidc_login_outside_the_allowlist_is_a_403_without_a_session() {
+        let (_home, app, fake) = oidc_app(&["alice@example.com"]);
+        let (code, v, headers) = oidc_round(&app, &fake, id_claims(&fake, "mallory@evil.com"));
+        assert_eq!(code, 403);
+        assert!(v["error"].as_str().unwrap().contains("mallory@evil.com"));
+        assert!(!headers.iter().any(|(k, _)| k == "Set-Cookie"));
+        assert!(app.sessions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn oidc_rejects_the_wrong_issuer_or_audience() {
+        let (_home, app, fake) = oidc_app(&["alice@example.com"]);
+        let mut bad_iss = id_claims(&fake, "alice@example.com");
+        bad_iss["iss"] = json!("http://evil.example");
+        assert_eq!(oidc_round(&app, &fake, bad_iss).0, 401);
+        let mut bad_aud = id_claims(&fake, "alice@example.com");
+        bad_aud["aud"] = json!("someone-else");
+        assert_eq!(oidc_round(&app, &fake, bad_aud).0, 401);
+        assert!(app.sessions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn oidc_callback_needs_a_state_from_a_login_and_uses_it_once() {
+        let (_home, app, _fake) = oidc_app(&["alice@example.com"]);
+        let (code, _, _) = app.handle_authed(
+            &Method::Get,
+            "/api/auth/oidc/callback?code=abc&state=forged",
+            "",
+            Auth::default(),
+        );
+        assert_eq!(code, 401);
+    }
+
+    #[test]
+    fn oidc_mode_still_gates_the_api_and_keeps_password_login_open() {
+        let (_home, app, _fake) = oidc_app(&[]);
+        let (code, _, _) = app.handle_authed(&Method::Get, "/api/projects", "", Auth::default());
+        assert_eq!(code, 401);
+        let (code, _, _) = app.handle_authed(
+            &Method::Post,
+            "/api/auth/login",
+            r#"{"username":"x","password":"y"}"#,
+            Auth::default(),
+        );
+        assert_eq!(code, 401, "reaches the password check, not the gate");
     }
 
     #[test]
@@ -3705,6 +6343,31 @@ mod tests {
     }
 
     #[test]
+    fn finish_status_lists_only_the_projects_that_enable_it() {
+        let (_home, app) = test_app();
+        let a = crate::git::tests::temp_repo();
+        let b = crate::git::tests::temp_repo();
+        let pa = app.reg.add(a.path(), Some("alpha")).unwrap();
+        let pb = app.reg.add(b.path(), Some("beta")).unwrap();
+        std::fs::write(
+            pb.path.join(config::FILE_NAME),
+            "[limits]\nfinish_mode = false\n",
+        )
+        .unwrap();
+        let v = app.finish_status_with(|l| l.finish_mode).unwrap().unwrap();
+        assert_eq!(v["kind"], "finish_mode");
+        let ids: Vec<&str> = v["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap())
+            .collect();
+        assert!(ids.contains(&pa.id.as_str()), "{ids:?}");
+        assert!(!ids.contains(&pb.id.as_str()), "{ids:?}");
+        assert!(app.finish_status_with(|_| false).unwrap().is_none());
+    }
+
+    #[test]
     fn merging_a_missing_task_is_a_404_not_a_409() {
         let (_home, app) = test_app();
         let Fail(code, _) = fail(app.merge_task("nope"));
@@ -3842,5 +6505,257 @@ mod tests {
         assert_eq!(pos(&a.id), json!(1));
         assert_eq!(pos(&b.id), json!(2));
         assert_eq!(pos(&c.id), json!(3));
+    }
+
+    /// Projects "a" and "b" in group "g", and "c" outside it.
+    fn grouped_app() -> (tempfile::TempDir, Arc<App>) {
+        let home = tempfile::tempdir().unwrap();
+        let mut projects = Vec::new();
+        for (id, group) in [("a", Some("g")), ("b", Some("g")), ("c", None)] {
+            let path = home.path().join(id);
+            std::fs::create_dir_all(&path).unwrap();
+            projects.push(Project {
+                id: id.into(),
+                name: id.into(),
+                path,
+                group_id: group.map(String::from),
+            });
+        }
+        std::fs::write(
+            home.path().join("projects.json"),
+            serde_json::to_vec(&projects).unwrap(),
+        )
+        .unwrap();
+        let app = App::new(home.path().to_path_buf());
+        (home, app)
+    }
+
+    fn card(app: &App, project: &str, title: &str, col: Column) -> Task {
+        let board = Board::open(&app.reg.get(project).unwrap().unwrap().path);
+        let mut t = Task::new(project, title, "", col, 1.0);
+        board.save(&mut t).unwrap();
+        t
+    }
+
+    fn create_action(title: &str, extra: Value) -> Action {
+        let mut v = json!({ "do": "create", "title": title });
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn chat_actions_resolve_titles_made_in_the_same_answer() {
+        let (_home, app) = grouped_app();
+        let p = app.reg.get("a").unwrap().unwrap();
+        let mut made = HashMap::new();
+        let mut run = |a| app.apply(&p, a, &mut made);
+        let (_, epic) = run(create_action("Landing", json!({ "kind": "epic" }))).unwrap();
+        let epic = epic.unwrap()["id"].as_str().unwrap().to_string();
+        let (_, one) = run(create_action("Design", json!({ "parent": "landing" }))).unwrap();
+        let one = one.unwrap()["id"].as_str().unwrap().to_string();
+        let (_, two) = run(create_action(
+            "Build",
+            json!({ "parent": epic, "dependsOn": ["Design"] }),
+        ))
+        .unwrap();
+        let two = two.unwrap()["id"].as_str().unwrap().to_string();
+        let board = Board::open(&p.path);
+        let t = board.get(&two).unwrap().unwrap();
+        assert_eq!(t.parent.as_deref(), Some(epic.as_str()));
+        assert_eq!(t.depends_on, vec![one.clone()]);
+        assert_eq!(board.get(&one).unwrap().unwrap().parent, Some(epic.clone()));
+        assert!(board.get(&epic).unwrap().unwrap().is_epic());
+    }
+
+    #[test]
+    fn chat_actions_reject_bad_references_without_half_creating() {
+        let (_home, app) = grouped_app();
+        let p = app.reg.get("a").unwrap().unwrap();
+        let mut made = HashMap::new();
+        let mut run = |a| app.apply(&p, a, &mut made);
+        let before = || Board::open(&p.path).list().unwrap().len();
+        let epic = run(create_action("E", json!({ "kind": "epic" }))).unwrap();
+        let epic_id = epic.1.unwrap()["id"].as_str().unwrap().to_string();
+        let n = before();
+        let Fail(_, msg) = run(create_action("X", json!({ "parent": "nope" }))).unwrap_err();
+        assert!(msg.contains("nope"), "{msg}");
+        assert!(run(create_action("X", json!({ "dependsOn": ["nope"] }))).is_err());
+        // Depending on itself is an unknown title: it does not exist yet.
+        assert!(run(create_action("X", json!({ "dependsOn": ["X"] }))).is_err());
+        // An epic cannot be depended on.
+        let Fail(code, msg) = run(create_action("X", json!({ "dependsOn": ["E"] }))).unwrap_err();
+        assert_eq!(code, 400, "{msg}");
+        // An epic never goes to Ready.
+        let r = run(create_action(
+            "Y",
+            json!({ "kind": "epic", "column": "ready" }),
+        ));
+        assert!(r.is_err());
+        assert_eq!(before(), n);
+        let _ = epic_id;
+    }
+
+    #[test]
+    fn depends_on_crosses_projects_in_a_group_only() {
+        let (_home, app) = grouped_app();
+        let a = card(&app, "a", "app", Column::Ready);
+        let b = card(&app, "b", "relay", Column::Review);
+        let c = card(&app, "c", "outside", Column::Ready);
+
+        let out = app
+            .patch_task(&a.id, &json!({ "dependsOn": [b.id] }).to_string())
+            .unwrap();
+        assert_eq!(out["dependsOn"], json!([b.id]));
+        let err = fail(app.patch_task(&a.id, &json!({ "dependsOn": [c.id] }).to_string()));
+        assert_eq!(err.0, 400);
+
+        // Held until B's card is done, then picked.
+        let ready = |t: &Task| vec![((), t.clone())];
+        let a = app.task(&a.id).unwrap().2;
+        let picked = pick_ready(ready(&a), &HashSet::new(), 1, &mut Vec::new(), |_| false);
+        assert!(picked.is_empty());
+        let done: HashSet<String> = [b.id.clone()].into();
+        let picked = pick_ready(ready(&a), &done, 1, &mut Vec::new(), |_| false);
+        assert_eq!(picked.len(), 1);
+    }
+
+    #[test]
+    fn a_cross_project_cycle_is_rejected() {
+        let (_home, app) = grouped_app();
+        let a = card(&app, "a", "app", Column::Backlog);
+        let b = card(&app, "b", "relay", Column::Backlog);
+        app.patch_task(&a.id, &json!({ "dependsOn": [b.id] }).to_string())
+            .unwrap();
+        let err = fail(app.patch_task(&b.id, &json!({ "dependsOn": [a.id] }).to_string()));
+        assert_eq!(err.0, 400);
+        assert!(err.1.contains("cycle"), "{}", err.1);
+    }
+
+    #[test]
+    fn completing_via_pr_moves_the_card_to_done_and_clears_its_branch() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Project {
+            id: "p".into(),
+            name: "p".into(),
+            path: d.path().to_path_buf(),
+            group_id: None,
+        };
+        let board = Board::open(&p.path);
+        let mut t = Task::new(&p.id, "ship it", "", Column::Review, 1.0);
+        t.branch = Some("harn/ship-it".into());
+        t.pr_url = Some("https://github.com/acme/widgets/pull/1".into());
+        board.save(&mut t).unwrap();
+
+        complete_via_pr(&p, &board, &mut t).unwrap();
+
+        assert_eq!(t.column, Column::Done);
+        assert_eq!(t.branch, None);
+        let saved = board.get(&t.id).unwrap().unwrap();
+        assert_eq!(saved.column, Column::Done);
+        let chat = board.chat(&t.id).unwrap();
+        assert!(chat.last().unwrap().text.contains("pull/1"));
+    }
+
+    #[test]
+    fn check_prs_lands_a_card_whose_pull_request_was_merged_on_github() {
+        use std::os::unix::fs::PermissionsExt;
+        // A fake `gh` that reports every PR as merged, so `check_prs` (which
+        // calls `gh::pr_state` by its bare name) finds it without a network.
+        let bin = tempfile::tempdir().unwrap();
+        std::fs::write(
+            bin.path().join("gh"),
+            "#!/bin/sh\necho '{\"state\":\"MERGED\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            bin.path().join("gh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        unsafe { std::env::set_var("PATH", format!("{}:{old_path}", bin.path().display())) };
+
+        let repo = crate::git::tests::temp_repo();
+        let home = tempfile::tempdir().unwrap();
+        let app = App::new(home.path().to_path_buf());
+        let p = app.reg.add(repo.path(), Some("p")).unwrap();
+        let board = Board::open(&p.path);
+        let mut t = Task::new(&p.id, "ship it", "", Column::Review, 1.0);
+        t.branch = Some("harn/ship-it".into());
+        t.pr_url = Some("https://github.com/acme/widgets/pull/1".into());
+        board.save(&mut t).unwrap();
+
+        let result = app.check_prs();
+        unsafe { std::env::set_var("PATH", old_path) };
+        result.unwrap();
+
+        let saved = board.get(&t.id).unwrap().unwrap();
+        assert_eq!(saved.column, Column::Done);
+        assert!(saved.branch.is_none());
+        let chat = board.chat(&t.id).unwrap();
+        assert!(chat.last().unwrap().text.contains("pull/1"));
+    }
+
+    #[test]
+    fn digest_is_due_only_once_past_the_hour() {
+        assert!(!digest_due(None, "2026-12-01", 7, 8), "before digest_hour");
+        assert!(digest_due(None, "2026-12-01", 8, 8), "at digest_hour");
+        assert!(digest_due(None, "2026-12-01", 20, 8), "well past it");
+        assert!(
+            !digest_due(Some("2026-12-01"), "2026-12-01", 20, 8),
+            "already sent today"
+        );
+        assert!(
+            digest_due(Some("2026-11-30"), "2026-12-01", 8, 8),
+            "sent, but on a previous day"
+        );
+    }
+
+    #[test]
+    fn digest_text_counts_review_and_failed_cards_and_spend() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Registry::new(home.path().to_path_buf());
+        let repo = git::tests::temp_repo();
+        let p = reg.add(repo.path(), Some("demo")).unwrap();
+        let board = Board::open(&p.path);
+
+        let mut in_review = Task::new(&p.id, "ships", "", Column::Review, 1.0);
+        board.save(&mut in_review).unwrap();
+        let mut failed = Task::new(&p.id, "broke", "", Column::Failed, 2.0);
+        board.save(&mut failed).unwrap();
+        let mut old_failed = Task::new(&p.id, "stale", "", Column::Failed, 3.0);
+        board.save(&mut old_failed).unwrap();
+        old_failed.updated_at -= DAY_MS + 1000;
+        let path = p
+            .path
+            .join(git::HARN_DIR)
+            .join("board")
+            .join(format!("{}.json", old_failed.id));
+        std::fs::write(&path, serde_json::to_vec_pretty(&old_failed).unwrap()).unwrap();
+        let mut still_running = Task::new(&p.id, "running", "", Column::Running, 4.0);
+        board.save(&mut still_running).unwrap();
+
+        reg.spend(&p.id, "run", 3.5).unwrap();
+
+        let now = crate::runlog::now_ms() as u64;
+        let text = compose_digest(&reg, now, None).unwrap();
+        assert!(text.contains("1 in review"), "{text}");
+        assert!(text.contains("1 failed"), "{text}");
+        assert!(text.contains("$3.50"), "{text}");
+        assert!(text.contains("demo"), "{text}");
+
+        let held = compose_digest(
+            &reg,
+            now,
+            Some(Hold {
+                kind: "budget",
+                reason: "over budget".into(),
+                until: None,
+            }),
+        )
+        .unwrap();
+        assert!(held.contains("Held: over budget"), "{held}");
     }
 }

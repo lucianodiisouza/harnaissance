@@ -24,6 +24,8 @@ pub struct Config {
     pub agents: BTreeMap<String, Profile>,
     /// A reviewer agent that reads the diff after the checks pass.
     pub review: ReviewConfig,
+    /// Start the app and check the card's acceptance criteria against it.
+    pub verify: VerifyConfig,
     /// Stop a card once its runs cost this much (USD), counting every
     /// attempt and review. 0 means no cap.
     pub max_cost_usd: f64,
@@ -31,6 +33,33 @@ pub struct Config {
     pub autopilot: Autopilot,
     /// How the board shows this project's cards.
     pub board: BoardConfig,
+    /// Overrides for the agent catalog (`[catalog.claude] models = [...]`).
+    pub catalog: CatalogConfig,
+    /// Related code put in the context pack.
+    pub retrieval: RetrievalConfig,
+    /// Model tiers, picked per role and per card (see `models.rs`).
+    pub models: ModelsConfig,
+    /// Ordered routes that pick an agent CLI, provider, model and effort
+    /// (see `routing.rs`). Empty: the built-in default routes.
+    pub routing: RoutingConfig,
+    /// Near the Claude plan's usage limit, hold new work and finish what is
+    /// already running.
+    pub limits: Limits,
+    /// The project's own deploy command, run after a push.
+    pub deploy: Deploy,
+    /// When set, each card's agent and checks run in a container from this
+    /// image (`[env]`). Unset: they run on the host.
+    pub env: Option<EnvConfig>,
+    /// Where the project brief lives, relative to the repository.
+    pub brief: String,
+    /// The editor "Open in editor" starts (a program and optional
+    /// arguments); unset: `$VISUAL`, then `$EDITOR`.
+    pub editor: Option<String>,
+    /// The terminal "Open terminal here" starts, in the worktree; unset:
+    /// Terminal on macOS, `x-terminal-emulator` elsewhere.
+    pub terminal: Option<String>,
+    /// An issue tracker to import cards from. Absent means disabled.
+    pub tracker: Option<Tracker>,
     /// The role this run plays, set by [`Config::for_agent`]; not read from the file.
     #[serde(skip)]
     pub role: Option<Role>,
@@ -38,6 +67,62 @@ pub struct Config {
     /// own list by [`Config::for_agent`]; not read from harn.toml.
     #[serde(skip)]
     pub local_allow: BTreeMap<String, Vec<String>>,
+}
+
+/// `[catalog]`: per-kind overrides of what the catalog lists.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CatalogConfig {
+    pub claude: KindCatalog,
+    pub codex: KindCatalog,
+    pub agy: KindCatalog,
+}
+
+/// One kind's `[catalog.<kind>]` table.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct KindCatalog {
+    /// Replaces the built-in model list when set.
+    pub models: Option<Vec<String>>,
+}
+
+impl CatalogConfig {
+    /// The configured model list for `kind`, if any.
+    pub fn models(&self, kind: AgentKind) -> Option<&[String]> {
+        match kind {
+            AgentKind::Claude => self.claude.models.as_deref(),
+            AgentKind::Codex => self.codex.models.as_deref(),
+            AgentKind::Agy => self.agy.models.as_deref(),
+        }
+    }
+}
+
+/// The effort levels `effort` accepts.
+pub const EFFORT_LEVELS: [&str; 3] = ["low", "medium", "high"];
+
+fn check_effort(field: &str, v: &Option<String>) -> Result<()> {
+    match v {
+        Some(e) if !EFFORT_LEVELS.contains(&e.as_str()) => {
+            anyhow::bail!("{field} must be one of low, medium, high (got \"{e}\")")
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `[env]`: the container a card's agent and checks run in.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvConfig {
+    /// The docker image.
+    pub image: String,
+    /// A compose file (relative to the repo) with service containers
+    /// (postgres, redis...), brought up per card on its own network.
+    #[serde(default)]
+    pub services: Option<String>,
+    /// Absolute container dirs (dependency caches) backed by a volume shared
+    /// by the project's cards.
+    #[serde(default)]
+    pub cache: Vec<String>,
 }
 
 /// Tool rules allowed from the board, kept out of the versioned harn.toml:
@@ -75,6 +160,8 @@ pub struct Profile {
     /// Instructions added to the agent's system prompt.
     pub prompt: String,
     pub model: Option<String>,
+    /// Overrides `[agent] effort`: `low`, `medium` or `high`.
+    pub effort: Option<String>,
     pub permission_mode: Option<String>,
     pub allowed_tools: Option<Vec<String>>,
     /// Repo-relative files (guides, conventions) added to the context.
@@ -83,9 +170,15 @@ pub struct Profile {
     /// Overrides `[agent] sandbox`. The built-in reviewer and planner turn it
     /// off: a sandboxed shell runs without asking, and they only read.
     pub sandbox: Option<bool>,
+    /// Overrides `[agent] approver`.
+    pub approver: Option<Approver>,
+    /// Overrides `[agent] approver_threshold`.
+    pub approver_threshold: Option<f64>,
     /// Extra environment variables for this profile's `claude` call;
     /// merged onto `[agent.env]`, overriding same-named keys.
     pub env: Option<BTreeMap<String, String>>,
+    /// Overrides `[agent] provider`.
+    pub provider: Option<String>,
     /// Glob-like patterns (`*` within a segment, `**` for any number of
     /// segments, e.g. `web/**`) matched against a card's mentioned files to
     /// auto-pick this profile. Empty means never matched by file.
@@ -119,12 +212,265 @@ impl Default for ReviewConfig {
     }
 }
 
+/// Runs the app in the card's worktree and has a read-only agent walk the
+/// card's acceptance criteria against it. Off without `start` or `url`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VerifyConfig {
+    /// Shell command that starts the app. `{port}` and `$PORT` are a free port.
+    pub start: Option<String>,
+    /// Where the app answers; `{port}` is replaced. Defaults to
+    /// `http://127.0.0.1:{port}/` when only `start` is set.
+    pub url: Option<String>,
+    /// How long to wait for the URL to answer after `start`.
+    pub ready_timeout_seconds: u64,
+    /// The profile that verifies. `verifier` is built in.
+    pub agent: String,
+    /// A stored environment whose secrets `start` gets as env vars.
+    pub environment: Option<String>,
+}
+
+impl Default for VerifyConfig {
+    fn default() -> Self {
+        Self {
+            start: None,
+            url: None,
+            ready_timeout_seconds: 60,
+            agent: "verifier".into(),
+            environment: None,
+        }
+    }
+}
+
+impl VerifyConfig {
+    pub fn enabled(&self) -> bool {
+        self.start.is_some() || self.url.is_some()
+    }
+}
+
+/// `[retrieval]`: the code most related to a card's text is put in the
+/// context pack, ranked from the repository index.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetrievalConfig {
+    pub enabled: bool,
+    /// Total size of the retrieved slices, in bytes.
+    pub max_bytes: usize,
+    /// At most this many files are retrieved.
+    pub max_files: usize,
+}
+
+impl Default for RetrievalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_bytes: 24 * 1024,
+            max_files: 8,
+        }
+    }
+}
+
+/// `[models]`: model names by tier. A tier left unset falls back to the next
+/// one up (light, standard, heavy), then to `[agent] model`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelsConfig {
+    pub light: Option<String>,
+    pub standard: Option<String>,
+    pub heavy: Option<String>,
+}
+
+/// `[routing]`: `[[routing.routes]]`, tried in order.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoutingConfig {
+    pub routes: Vec<Route>,
+}
+
+/// What the agent is doing, as a route condition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RouteRole {
+    Planner,
+    Implementer,
+    Reviewer,
+    Chat,
+}
+
+impl RouteRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RouteRole::Planner => "planner",
+            RouteRole::Implementer => "implementer",
+            RouteRole::Reviewer => "reviewer",
+            RouteRole::Chat => "chat",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CardSize {
+    Small,
+    Medium,
+    Large,
+}
+
+impl CardSize {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CardSize::Small => "small",
+            CardSize::Medium => "medium",
+            CardSize::Large => "large",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CardKind {
+    Docs,
+    Tests,
+    Frontend,
+    Research,
+    Code,
+}
+
+impl CardKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CardKind::Docs => "docs",
+            CardKind::Tests => "tests",
+            CardKind::Frontend => "frontend",
+            CardKind::Research => "research",
+            CardKind::Code => "code",
+        }
+    }
+}
+
+/// One route: what to run, and when. Unset conditions match anything.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    pub name: String,
+    /// The agent CLI kind.
+    pub agent: AgentKind,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    /// `low`, `medium` or `high`.
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub when: RouteWhen,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RouteWhen {
+    pub role: Option<RouteRole>,
+    pub size: Option<CardSize>,
+    pub kind: Option<CardKind>,
+    /// Globs (as in a profile's `paths`) matched against the files the card touches.
+    pub touches: Vec<String>,
+    /// Matches from this attempt on (1-based).
+    pub attempt: Option<u32>,
+}
+
 /// How the board shows this project's cards.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BoardConfig {
     /// Shown before a card's number: `HARN` makes `HARN-12`. Empty shows `#12`.
     pub prefix: String,
+}
+
+/// Near the Claude plan's usage limit, hold new work and finish what is
+/// already running instead.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    /// Whether the worker enters finish mode near the usage limit at all.
+    pub finish_mode: bool,
+    /// A window counts as "near the limit" once its utilization reaches this
+    /// fraction (0-1), or the CLI itself says `allowed_warning`.
+    pub finish_threshold: f64,
+    /// Finish mode only kicks in if the window has at least this many
+    /// minutes left before it resets; a reset moments away is not worth
+    /// holding new work back for.
+    pub finish_min_minutes_to_reset: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            finish_mode: true,
+            finish_threshold: 0.8,
+            finish_min_minutes_to_reset: 60,
+        }
+    }
+}
+
+/// When the deploy starts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeployWhen {
+    /// After a successful push (or the merge, when pushing is off).
+    Auto,
+    /// Only from the board.
+    #[default]
+    Manual,
+}
+
+/// `[deploy]`: the project's own command to put the merged code live.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Deploy {
+    /// Shell command, run in the repository root. Without it nothing deploys.
+    pub command: Option<String>,
+    pub when: DeployWhen,
+    /// The command (and then the health check) is given this long in total.
+    pub timeout_minutes: u64,
+    /// Polled with `curl -fsS` after the command until it answers 2xx.
+    pub health_url: Option<String>,
+    /// Shell command run when the deploy fails.
+    pub rollback: Option<String>,
+    /// A stored environment whose secrets the command, rollback and health
+    /// check get as env vars.
+    pub environment: Option<String>,
+}
+
+impl Default for Deploy {
+    fn default() -> Self {
+        Self {
+            command: None,
+            when: DeployWhen::Manual,
+            timeout_minutes: 10,
+            health_url: None,
+            rollback: None,
+            environment: None,
+        }
+    }
+}
+
+/// `[tracker]`: import issues from an existing tracker into Backlog and
+/// report back when a card lands. Linear is the only kind so far.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tracker {
+    pub kind: String,
+    /// The team key, such as `ENG`.
+    pub team: String,
+    /// Only issues in this project (by name).
+    #[serde(default)]
+    pub project: Option<String>,
+    /// Only issues with this label.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Move the issue to the done state when its card lands.
+    #[serde(default)]
+    pub done: bool,
+    /// The name of the done state; the team's first completed state if unset.
+    #[serde(default)]
+    pub done_state: Option<String>,
 }
 
 /// A card prefix: empty, or up to 10 letters and digits starting with a letter.
@@ -144,8 +490,8 @@ pub struct Autopilot {
     /// The worker plans Backlog cards itself, one at a time and only when the
     /// queue runs dry, top of the Backlog first. Needs `queue`.
     pub plan: bool,
-    /// What happens when a card passes: wait in Review for a person, or
-    /// merge on its own when the reviewer approved.
+    /// What happens when a card passes: wait in Review for a person, merge
+    /// on its own when the reviewer approved, or open a GitHub pull request.
     pub land: Land,
     /// After a merge, push the branch to the remote (`auto`), only when
     /// someone presses Push (`manual`), or never show it (`off`).
@@ -172,6 +518,13 @@ pub enum Land {
     #[default]
     Review,
     Merge,
+    /// Pushes the branch and opens a pull request with `gh`, instead of
+    /// merging locally.
+    Pr,
+}
+
+fn valid_threshold(t: f64) -> bool {
+    (0.0..=1.0).contains(&t)
 }
 
 /// Read-only tools for roles that look but do not edit.
@@ -216,13 +569,34 @@ pub fn builtin_profile(name: &str) -> Option<Profile> {
             sandbox: Some(false),
             ..Profile::default()
         }),
+        "verifier" => {
+            let mut tools: Vec<String> = READ_ONLY_TOOLS.iter().map(|s| s.to_string()).collect();
+            tools.extend([
+                "Bash(curl *)".to_string(),
+                "Bash(chromium --headless *)".to_string(),
+                "Bash(google-chrome --headless *)".to_string(),
+            ]);
+            Some(Profile {
+                description: "Walks the acceptance criteria against the running app".into(),
+                prompt: "You are the verifier. The app is running and you check it against the \
+                         card's acceptance criteria. You cannot edit files. Use curl or a \
+                         headless browser to look at the app. Walk each criterion in turn, with \
+                         evidence for each. End with one line: `VERIFY: ` followed by JSON \
+                         {\"results\": [{\"criterion\": \"...\", \"pass\": true, \"evidence\": \"...\"}]}."
+                    .into(),
+                permission_mode: Some("default".into()),
+                allowed_tools: Some(tools),
+                sandbox: Some(false),
+                ..Profile::default()
+            })
+        }
         _ => None,
     }
 }
 
 /// Which agent CLI protocol `command` speaks: picks the [`crate::agent::Adapter`]
 /// that builds its arguments and parses its output.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentKind {
     #[default]
@@ -240,6 +614,9 @@ pub struct AgentConfig {
     pub kind: AgentKind,
     /// Passed as `--model` when set.
     pub model: Option<String>,
+    /// Reasoning effort: `low`, `medium` or `high`. Passed in the CLI's own
+    /// way; ignored (with a note in the run log) where it has none.
+    pub effort: Option<String>,
     /// Passed as `--permission-mode`.
     pub permission_mode: String,
     /// Passed as `--allowedTools`.
@@ -264,6 +641,70 @@ pub struct AgentConfig {
     /// When the sandbox cannot start, the agent runs with `allowed_tools`
     /// alone and the card says so.
     pub sandbox: bool,
+    /// Who judges tool calls no allow rule covers: `"off"` (they are denied)
+    /// or `"jev"` (TypeSafe AI's classifier via OpenRouter; the commands,
+    /// project path and task text leave the machine). The API key is not
+    /// read from harn.toml: use `OPENROUTER_API_KEY` or a file in harn's home.
+    pub approver: Approver,
+    /// The approver approves only when every score is at least this (0 to 1).
+    pub approver_threshold: f64,
+    /// A provider id (see `providers.rs`). When set and its key is stored in
+    /// Settings, the agent process gets that provider's env vars, and no
+    /// other provider's. Unset: no stored key is passed.
+    pub provider: Option<String>,
+    /// The env vars of `provider`, filled by the run from the stored key;
+    /// not read from the file, and never printed.
+    #[serde(skip)]
+    pub provider_env: SecretEnv,
+    /// The card's container, set by the run when `[env]` is configured; not
+    /// read from the file. The agent then runs through `docker exec`.
+    #[serde(skip)]
+    pub container: Option<crate::container::Container>,
+}
+
+/// Environment variables holding a secret: `Debug` never shows the values.
+#[derive(Clone, Default, PartialEq)]
+pub struct SecretEnv(pub BTreeMap<String, String>);
+
+impl std::fmt::Debug for SecretEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&String> = self.0.keys().collect();
+        write!(f, "SecretEnv({names:?})")
+    }
+}
+
+impl AgentConfig {
+    /// Sets `provider_env` from the stored key of `self.provider`; with no
+    /// provider, or no key, it stays empty.
+    pub fn load_provider_key(&mut self, reg: Option<&crate::projects::Registry>) {
+        let key = self
+            .provider
+            .as_deref()
+            .zip(reg)
+            .and_then(|(id, r)| r.provider_key(id));
+        self.provider_env = SecretEnv(crate::providers::env_for(
+            self.provider.as_deref(),
+            key.as_deref(),
+        ));
+    }
+}
+
+/// Which approver judges tool calls that no allow rule covers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Approver {
+    #[default]
+    Off,
+    Jev,
+}
+
+impl Approver {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Approver::Off => "off",
+            Approver::Jev => "jev",
+        }
+    }
 }
 
 impl Default for Config {
@@ -279,9 +720,21 @@ impl Default for Config {
             agent: AgentConfig::default(),
             agents: BTreeMap::new(),
             review: ReviewConfig::default(),
+            verify: VerifyConfig::default(),
             max_cost_usd: 0.0,
             autopilot: Autopilot::default(),
             board: BoardConfig::default(),
+            catalog: CatalogConfig::default(),
+            retrieval: RetrievalConfig::default(),
+            models: ModelsConfig::default(),
+            routing: RoutingConfig::default(),
+            limits: Limits::default(),
+            deploy: Deploy::default(),
+            env: None,
+            brief: "docs/brief.md".into(),
+            editor: None,
+            terminal: None,
+            tracker: None,
             role: None,
             local_allow: BTreeMap::new(),
         }
@@ -294,11 +747,19 @@ impl Default for AgentConfig {
             command: "claude".into(),
             kind: AgentKind::default(),
             model: None,
+            effort: None,
             permission_mode: "acceptEdits".into(),
             allowed_tools: vec![
                 "Bash(cargo *)".into(),
                 "Bash(git status *)".into(),
                 "Bash(git diff *)".into(),
+                "Bash(git log *)".into(),
+                "Bash(git show *)".into(),
+                "Bash(git merge-tree *)".into(),
+                "Bash(git rev-list *)".into(),
+                "Bash(git merge-base *)".into(),
+                "Bash(git branch --list *)".into(),
+                "Bash(git ls-files *)".into(),
             ],
             extra_args: Vec::new(),
             env: BTreeMap::new(),
@@ -306,6 +767,11 @@ impl Default for AgentConfig {
             timeout_minutes: 45,
             idle_minutes: 10,
             sandbox: false,
+            approver: Approver::Off,
+            approver_threshold: 0.9,
+            provider: None,
+            provider_env: SecretEnv::default(),
+            container: None,
         }
     }
 }
@@ -321,6 +787,43 @@ impl Config {
             }
         }
         anyhow::ensure!(config.max_attempts >= 1, "max_attempts must be at least 1");
+        check_effort("agent.effort", &config.agent.effort)?;
+        for (name, p) in &config.agents {
+            check_effort(&format!("agents.{name}.effort"), &p.effort)?;
+        }
+        for (i, r) in config.routing.routes.iter().enumerate() {
+            anyhow::ensure!(
+                !r.name.trim().is_empty(),
+                "routing.routes[{i}].name cannot be empty"
+            );
+            anyhow::ensure!(
+                !config.routing.routes[..i].iter().any(|p| p.name == r.name),
+                "routing.routes: duplicate route name \"{}\"",
+                r.name
+            );
+            check_effort(&format!("routing.routes.{}.effort", r.name), &r.effort)?;
+            anyhow::ensure!(
+                r.when.attempt != Some(0),
+                "routing.routes.{}.when.attempt must be at least 1",
+                r.name
+            );
+        }
+        anyhow::ensure!(
+            valid_threshold(config.agent.approver_threshold),
+            "agent.approver_threshold must be between 0 and 1"
+        );
+        anyhow::ensure!(
+            config.deploy.timeout_minutes >= 1,
+            "deploy.timeout_minutes must be at least 1"
+        );
+        if let Some(t) = &config.tracker {
+            anyhow::ensure!(
+                t.kind == "linear",
+                "tracker.kind \"{}\" is not supported; only \"linear\" is",
+                t.kind
+            );
+            anyhow::ensure!(!t.team.trim().is_empty(), "tracker.team cannot be empty");
+        }
         anyhow::ensure!(
             config.max_cost_usd >= 0.0,
             "max_cost_usd cannot be negative"
@@ -330,8 +833,8 @@ impl Config {
             "autopilot.plan = true needs autopilot.queue = true: planned cards would pile up in Backlog"
         );
         anyhow::ensure!(
-            config.autopilot.land != Land::Merge || config.review.enabled,
-            "autopilot.land = \"merge\" needs [review] enabled: harn merges only what the reviewer approved"
+            !matches!(config.autopilot.land, Land::Merge | Land::Pr) || config.review.enabled,
+            "autopilot.land = \"merge\" or \"pr\" needs [review] enabled: harn lands only what the reviewer approved"
         );
         anyhow::ensure!(
             valid_prefix(&config.board.prefix),
@@ -373,11 +876,24 @@ impl Config {
         if p.model.is_some() {
             c.agent.model = p.model;
         }
+        if p.effort.is_some() {
+            c.agent.effort = p.effort;
+        }
         if let Some(m) = p.permission_mode {
             c.agent.permission_mode = m;
         }
         if let Some(sb) = p.sandbox {
             c.agent.sandbox = sb;
+        }
+        if let Some(a) = p.approver {
+            c.agent.approver = a;
+        }
+        if let Some(t) = p.approver_threshold {
+            anyhow::ensure!(
+                valid_threshold(t),
+                "approver_threshold of profile {name} must be between 0 and 1"
+            );
+            c.agent.approver_threshold = t;
         }
         if let Some(t) = p.allowed_tools {
             c.agent.allowed_tools = t;
@@ -390,6 +906,13 @@ impl Config {
         }
         if let Some(env) = p.env {
             c.agent.env.extend(env);
+        }
+        if let Some(id) = p.provider {
+            anyhow::ensure!(
+                crate::providers::get(&id).is_some(),
+                "unknown provider {id} in profile {name}"
+            );
+            c.agent.provider = Some(id);
         }
         c.role = Some(Role {
             name: name.into(),
@@ -522,6 +1045,7 @@ pub fn set_knobs(text: &str, k: &Knobs) -> Result<String> {
     let land = match k.land {
         Land::Review => "review",
         Land::Merge => "merge",
+        Land::Pr => "pr",
     };
     put(
         &mut doc,
@@ -750,7 +1274,135 @@ pub fn allow_local(root: &Path, agent: Option<&str>, rule: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn routing_routes_parse_in_order() {
+        let c = Config::parse(
+            r#"
+[[routing.routes]]
+name = "cheap"
+agent = "claude"
+model = "haiku"
+effort = "low"
+when = { role = "planner", size = "small", kind = "docs", touches = ["docs/**"], attempt = 2 }
+
+[[routing.routes]]
+name = "other"
+agent = "codex"
+provider = "openai"
+"#,
+        )
+        .unwrap();
+        let r = &c.routing.routes;
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].name, "cheap");
+        assert_eq!(r[0].when.role, Some(RouteRole::Planner));
+        assert_eq!(r[0].when.size, Some(CardSize::Small));
+        assert_eq!(r[0].when.kind, Some(CardKind::Docs));
+        assert_eq!(r[0].when.touches, vec!["docs/**".to_string()]);
+        assert_eq!(r[0].when.attempt, Some(2));
+        assert_eq!(r[1].agent, AgentKind::Codex);
+        assert_eq!(r[1].provider.as_deref(), Some("openai"));
+        assert_eq!(r[1].when, RouteWhen::default());
+        assert!(Config::parse("").unwrap().routing.routes.is_empty());
+    }
+
+    #[test]
+    fn routing_rejects_bad_values_and_names_them() {
+        let route =
+            |extra: &str| format!("[[routing.routes]]\nname = \"r\"\nagent = \"claude\"\n{extra}");
+        for (extra, needle) in [
+            ("bogus = 1", "bogus"),
+            ("when = { role = \"boss\" }", "boss"),
+            ("when = { size = \"huge\" }", "huge"),
+            ("when = { kind = \"art\" }", "art"),
+            ("when = { color = \"red\" }", "color"),
+            ("when = { attempt = 0 }", "attempt"),
+            ("effort = \"max\"", "effort"),
+        ] {
+            let err = format!("{:#}", Config::parse(&route(extra)).unwrap_err());
+            assert!(err.contains(needle), "{extra}: {err}");
+        }
+        let err =
+            Config::parse("[[routing.routes]]\nname = \"r\"\nagent = \"gemini\"\n").unwrap_err();
+        assert!(format!("{err:#}").contains("gemini"));
+        let err = Config::parse("[[routing.routes]]\nagent = \"claude\"\n").unwrap_err();
+        assert!(format!("{err:#}").contains("name"));
+        let dup = format!("{}{}", route(""), route(""));
+        assert!(format!("{:#}", Config::parse(&dup).unwrap_err()).contains("duplicate"));
+    }
+
+    #[test]
+    fn retrieval_defaults_and_parses() {
+        let d = Config::parse("").unwrap().retrieval;
+        assert!(d.enabled);
+        assert_eq!((d.max_bytes, d.max_files), (24 * 1024, 8));
+        let c = Config::parse("[retrieval]\nenabled = false\nmax_bytes = 100\nmax_files = 2\n")
+            .unwrap()
+            .retrieval;
+        assert!(!c.enabled);
+        assert_eq!((c.max_bytes, c.max_files), (100, 2));
+    }
+
+    #[test]
+    fn default_allow_list_has_read_only_git_and_nothing_that_writes() {
+        let tools = AgentConfig::default().allowed_tools;
+        for r in [
+            "Bash(git log *)",
+            "Bash(git show *)",
+            "Bash(git merge-tree *)",
+            "Bash(git rev-list *)",
+            "Bash(git merge-base *)",
+            "Bash(git branch --list *)",
+            "Bash(git ls-files *)",
+        ] {
+            assert!(tools.contains(&r.to_string()), "{r}");
+        }
+        for r in &tools {
+            for bad in [
+                "Bash(git *)",
+                "git push",
+                "git commit",
+                "git reset",
+                "git rebase",
+            ] {
+                assert!(!r.contains(bad), "{r}");
+            }
+        }
+    }
+
     use super::*;
+
+    #[test]
+    fn approver_defaults_off_with_threshold_point_nine() {
+        let c = Config::parse("").unwrap();
+        assert_eq!(c.agent.approver, Approver::Off);
+        assert_eq!(c.agent.approver_threshold, 0.9);
+    }
+
+    #[test]
+    fn approver_profile_overrides_the_base() {
+        let c = Config::parse(
+            "[agent]\napprover = \"jev\"\napprover_threshold = 0.8\n\
+             [agents.a]\napprover = \"off\"\n[agents.b]\napprover_threshold = 0.95\n",
+        )
+        .unwrap();
+        assert_eq!(c.agent.approver, Approver::Jev);
+        let a = c.for_agent("a").unwrap();
+        assert_eq!(a.agent.approver, Approver::Off);
+        assert_eq!(a.agent.approver_threshold, 0.8);
+        let b = c.for_agent("b").unwrap();
+        assert_eq!(b.agent.approver, Approver::Jev);
+        assert_eq!(b.agent.approver_threshold, 0.95);
+    }
+
+    #[test]
+    fn approver_rejects_invalid_values() {
+        assert!(Config::parse("[agent]\napprover = \"maybe\"\n").is_err());
+        assert!(Config::parse("[agent]\napprover_threshold = 1.5\n").is_err());
+        assert!(Config::parse("[agent]\napprover_key = \"x\"\n").is_err());
+        let c = Config::parse("[agents.a]\napprover_threshold = -1.0\n").unwrap();
+        assert!(c.for_agent("a").is_err());
+    }
 
     #[test]
     fn local_allow_rules_add_to_harn_toml() {
@@ -783,6 +1435,44 @@ mod tests {
     #[test]
     fn empty_file_gives_defaults() {
         assert_eq!(Config::parse("").unwrap(), Config::default());
+    }
+
+    #[test]
+    fn effort_is_checked_and_a_profile_overrides_the_agent() {
+        let c = Config::parse(
+            "[agent]\neffort = \"low\"\n[agents.a]\neffort = \"high\"\n[agents.b]\ndescription = \"x\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.agent.effort.as_deref(), Some("low"));
+        assert_eq!(
+            c.for_agent("a").unwrap().agent.effort.as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            c.for_agent("b").unwrap().agent.effort.as_deref(),
+            Some("low")
+        );
+        let e = Config::parse("[agent]\neffort = \"max\"\n").unwrap_err();
+        assert!(format!("{e:#}").contains("agent.effort"));
+        let e = Config::parse("[agents.a]\neffort = \"x\"\n").unwrap_err();
+        assert!(format!("{e:#}").contains("agents.a.effort"));
+    }
+
+    #[test]
+    fn catalog_overrides_models_per_kind_and_rejects_unknown_keys() {
+        let c = Config::parse("[catalog.codex]\nmodels = [\"m1\", \"m2\"]\n").unwrap();
+        assert_eq!(
+            c.catalog.models(AgentKind::Codex),
+            Some(&["m1".to_string(), "m2".to_string()][..])
+        );
+        assert_eq!(c.catalog.models(AgentKind::Claude), None);
+        assert!(Config::parse("[catalog.codex]\nmodel = [\"m\"]\n").is_err());
+        let c = Config::parse("[catalog.agy]\nmodels = [\"m\"]\n").unwrap();
+        assert_eq!(
+            c.catalog.models(AgentKind::Agy),
+            Some(&["m".to_string()][..])
+        );
+        assert!(Config::parse("[catalog.gemini]\nmodels = [\"m\"]\n").is_err());
     }
 
     #[test]
@@ -823,6 +1513,25 @@ mod tests {
     fn rejects_unknown_keys_and_zero_attempts() {
         assert!(Config::parse("chekcs = []").is_err());
         assert!(Config::parse("max_attempts = 0").is_err());
+    }
+
+    #[test]
+    fn limits_default_to_finish_mode_on_at_80_percent_with_an_hour_floor() {
+        let c = Config::default();
+        assert!(c.limits.finish_mode);
+        assert_eq!(c.limits.finish_threshold, 0.8);
+        assert_eq!(c.limits.finish_min_minutes_to_reset, 60);
+    }
+
+    #[test]
+    fn limits_section_overrides_the_defaults() {
+        let c = Config::parse(
+            "[limits]\nfinish_mode = false\nfinish_threshold = 0.5\nfinish_min_minutes_to_reset = 15\n",
+        )
+        .unwrap();
+        assert!(!c.limits.finish_mode);
+        assert_eq!(c.limits.finish_threshold, 0.5);
+        assert_eq!(c.limits.finish_min_minutes_to_reset, 15);
     }
 
     #[test]
@@ -932,11 +1641,79 @@ mod tests {
     }
 
     #[test]
+    fn deploy_defaults_and_parsing() {
+        let d = Config::default().deploy;
+        assert_eq!(d.command, None);
+        assert_eq!(d.when, DeployWhen::Manual);
+        assert_eq!(d.timeout_minutes, 10);
+        let c = Config::parse(
+            "[deploy]\ncommand = \"./ship.sh\"\nwhen = \"auto\"\ntimeout_minutes = 3\n\
+             health_url = \"http://localhost:1/up\"\nrollback = \"./back.sh\"",
+        )
+        .unwrap();
+        assert_eq!(c.deploy.command.as_deref(), Some("./ship.sh"));
+        assert_eq!(c.deploy.when, DeployWhen::Auto);
+        assert_eq!(c.deploy.timeout_minutes, 3);
+        assert_eq!(
+            c.deploy.health_url.as_deref(),
+            Some("http://localhost:1/up")
+        );
+        assert_eq!(c.deploy.rollback.as_deref(), Some("./back.sh"));
+        let c = Config::parse("[deploy]\ncommand = \"x\"").unwrap();
+        assert_eq!(c.deploy.when, DeployWhen::Manual);
+    }
+
+    #[test]
+    fn deploy_rejects_bad_when_unknown_keys_and_zero_timeout() {
+        assert!(Config::parse("[deploy]\nwhen = \"sometimes\"").is_err());
+        assert!(Config::parse("[deploy]\nbogus = 1").is_err());
+        assert!(Config::parse("[models]\nbogus = \"x\"").is_err());
+        assert_eq!(Config::parse("").unwrap().models, ModelsConfig::default());
+        let m = Config::parse("[models]\nlight = \"haiku\"\nheavy = \"opus\"")
+            .unwrap()
+            .models;
+        assert_eq!(m.light.as_deref(), Some("haiku"));
+        assert_eq!(m.standard, None);
+        assert_eq!(m.heavy.as_deref(), Some("opus"));
+        let all =
+            Config::parse("[models]\nlight = \"a\"\nstandard = \"b\"\nheavy = \"c\"").unwrap();
+        assert_eq!(all.models.standard.as_deref(), Some("b"));
+        assert!(Config::parse("[deploy]\ntimeout_minutes = 0").is_err());
+    }
+
+    #[test]
     fn autopilot_plan_needs_queue() {
         assert!(Config::parse("[autopilot]\nplan = true").is_err());
         let c = Config::parse("[autopilot]\nqueue = true\nplan = true").unwrap();
         assert!(c.autopilot.plan);
         assert!(!Config::default().autopilot.plan);
+    }
+
+    #[test]
+    fn verify_is_off_by_default_and_parses() {
+        let c = Config::parse("").unwrap();
+        assert!(!c.verify.enabled());
+        assert_eq!(c.verify.ready_timeout_seconds, 60);
+        assert_eq!(c.verify.agent, "verifier");
+        let c =
+            Config::parse("[verify]\nstart = \"npm start\"\nready_timeout_seconds = 5\n").unwrap();
+        assert!(c.verify.enabled());
+        assert_eq!(c.verify.start.as_deref(), Some("npm start"));
+        assert_eq!(c.verify.ready_timeout_seconds, 5);
+        let c = Config::parse("[verify]\nurl = \"http://x/\"\nagent = \"qa\"").unwrap();
+        assert!(c.verify.enabled() && c.verify.agent == "qa");
+        assert!(Config::parse("[verify]\nbogus = 1").is_err());
+    }
+
+    #[test]
+    fn the_verifier_profile_cannot_edit() {
+        let c = Config::parse("").unwrap().for_agent("verifier").unwrap();
+        let t = &c.agent.allowed_tools;
+        assert!(t.iter().any(|x| x == "Bash(curl *)"));
+        assert!(!t
+            .iter()
+            .any(|x| x.starts_with("Edit") || x.starts_with("Write")));
+        assert!(c.role.unwrap().prompt.contains("VERIFY:"));
     }
 
     #[test]
@@ -949,6 +1726,15 @@ mod tests {
         assert_eq!(c.autopilot.land, Land::Merge);
         assert_eq!(Config::default().autopilot.land, Land::Review);
         assert_eq!(Config::default().agent.idle_minutes, 10);
+    }
+
+    #[test]
+    fn autopilot_opens_a_pull_request_only_with_review() {
+        assert!(Config::parse("[autopilot]\nland = \"pr\"").is_err());
+        let c = Config::parse("[autopilot]\nqueue = true\nland = \"pr\"\n[review]\nenabled = true")
+            .unwrap();
+        assert!(c.autopilot.queue);
+        assert_eq!(c.autopilot.land, Land::Pr);
     }
 
     #[test]

@@ -1,5 +1,6 @@
-//! Updating a `harn serve` that runs from its own source checkout: pull,
-//! build, then restart in place once no agent is working.
+//! Updating `harn serve` from its source checkout: pull here, then the
+//! gated build-and-swap in `versions` decides whether the result is
+//! installed. Also the restart onto a binary.
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -33,7 +34,11 @@ impl Source {
         if target.file_name()? != "target" {
             return None;
         }
-        let repo = target.parent()?;
+        Self::at(target.parent()?, release)
+    }
+
+    /// `repo`, when it is a harn source checkout.
+    pub fn at(repo: &Path, release: bool) -> Option<Self> {
         (repo.join("crates/harn/Cargo.toml").is_file() && repo.join(".git").exists()).then(|| {
             Self {
                 repo: repo.to_path_buf(),
@@ -72,42 +77,9 @@ pub fn behind(repo: &Path) -> Result<u32> {
     n.parse().context("rev-list --count")
 }
 
-/// Pulls (fast-forward only) and builds harn, and the web app when `web` is
-/// the checkout's own `web/dist`. `step` reports progress.
-pub fn pull_and_build(
-    src: &Source,
-    web: Option<&Path>,
-    step: &mut dyn FnMut(&str, &str),
-) -> Result<()> {
-    let repo = &src.repo;
-    step("pulling", "Pulling the latest commits");
-    let before = git(repo, &["rev-parse", "HEAD"])?;
-    git(repo, &["pull", "--ff-only", "--quiet"])?;
-    let after = git(repo, &["rev-parse", "HEAD"])?;
-
-    build_cargo(repo, src.release, step)?;
-
-    let own_web = web
-        .and_then(|w| w.canonicalize().ok())
-        .is_some_and(|w| repo.join("web/dist").canonicalize().ok().as_deref() == Some(w.as_path()));
-    if own_web {
-        let deps_changed = before != after
-            && !git(
-                repo,
-                &[
-                    "diff",
-                    "--name-only",
-                    &before,
-                    &after,
-                    "--",
-                    "web/package.json",
-                    "web/package-lock.json",
-                ],
-            )?
-            .is_empty();
-        build_web_app(repo, deps_changed, step)?;
-    }
-    Ok(())
+/// Pulls the checkout's upstream branch, fast-forward only.
+pub fn pull(repo: &Path) -> Result<()> {
+    git(repo, &["pull", "--ff-only", "--quiet"]).map(|_| ())
 }
 
 /// Builds the `harn` package in `repo` at whatever revision is checked out
@@ -155,11 +127,10 @@ pub fn build_web_app(
     Ok(web_dir.join("dist"))
 }
 
-/// Replaces this process with a fresh run of the same binary and arguments.
+/// Replaces this process with a fresh run of `exe` with the same arguments.
 #[cfg(unix)]
-pub fn restart() -> Result<()> {
+pub fn restart_at(exe: &Path) -> Result<()> {
     use std::os::unix::process::CommandExt;
-    let exe = std::env::current_exe()?;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     // Only returns on failure.
     let e = Command::new(exe).args(args).exec();
@@ -168,8 +139,7 @@ pub fn restart() -> Result<()> {
 
 /// No `exec` outside Unix: run the new binary, wait for it, exit with its code.
 #[cfg(not(unix))]
-pub fn restart() -> Result<()> {
-    let exe = std::env::current_exe()?;
+pub fn restart_at(exe: &Path) -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let status = Command::new(exe).args(args).status().context("restart")?;
     std::process::exit(status.code().unwrap_or(1));

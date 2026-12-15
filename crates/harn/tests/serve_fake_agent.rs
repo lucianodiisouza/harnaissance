@@ -43,6 +43,311 @@ fn call(app: &App, method: Method, url: &str, body: Value) -> Value {
     v
 }
 
+/// A push subscription with real P-256 subscriber keys, so `push::notify`
+/// really encrypts a payload for it, pointed at a fake push service the
+/// test runs itself.
+fn fake_push_subscription(port: u16) -> Value {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    let secret = p256::SecretKey::random(&mut rand::rngs::OsRng);
+    let p256dh = URL_SAFE_NO_PAD.encode(secret.public_key().to_sec1_bytes());
+    let mut auth = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut auth);
+    json!({
+        "endpoint": format!("http://127.0.0.1:{port}/push"),
+        "p256dh": p256dh,
+        "auth": URL_SAFE_NO_PAD.encode(auth),
+    })
+}
+
+/// A fake push service: every `notify()` sent to its endpoint (`port`)
+/// bumps the count the returned handle gives once stopped.
+fn push_counter() -> (
+    u16,
+    std::sync::mpsc::Sender<()>,
+    std::thread::JoinHandle<usize>,
+) {
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let handle = std::thread::spawn(move || {
+        let mut count = 0usize;
+        while stop_rx.try_recv().is_err() {
+            if let Ok(Some(req)) = server.recv_timeout(Duration::from_millis(50)) {
+                let _ = req.respond(tiny_http::Response::empty(201));
+                count += 1;
+            }
+        }
+        count
+    });
+    (port, stop_tx, handle)
+}
+
+#[test]
+fn a_card_reaching_review_sends_exactly_one_push() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let agent = d.path().join("fake-agent");
+    std::fs::write(
+        &agent,
+        format!("#!/bin/sh\necho fixed > done.txt\necho '{RESULT}'\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = [\"grep -q fixed done.txt\"]\nfixes = []\n[agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+
+    let app = App::new(d.path().join("home"));
+    let (port, stop_tx, received) = push_counter();
+
+    call(
+        &app,
+        Method::Post,
+        "/api/push/subscribe",
+        fake_push_subscription(port),
+    );
+
+    let p = call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    assert_eq!(p["id"], "demo");
+    let t = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "demo", "title": "make done.txt say fixed" }),
+    );
+    let id = t["id"].as_str().unwrap().to_string();
+    let url = format!("/api/tasks/{id}");
+    call(&app, Method::Patch, &url, json!({ "column": "ready" }));
+    assert_eq!(app.tick().unwrap(), 1);
+
+    let task = wait_until(&app, &url, |t| t["column"] != "running");
+    assert_eq!(task["column"], "review", "{task}");
+
+    // Give the (local, synchronous) push send a moment to land, then a
+    // moment more to make sure no second one follows.
+    std::thread::sleep(Duration::from_millis(500));
+    stop_tx.send(()).unwrap();
+    assert_eq!(received.join().unwrap(), 1);
+}
+
+#[test]
+fn a_card_reaching_failed_sends_exactly_one_push() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let agent = d.path().join("fake-agent");
+    std::fs::write(
+        &agent,
+        "#!/bin/sh\necho '{\"type\":\"result\",\"is_error\":false,\"result\":\"ok\",\"session_id\":\"s1\",\"usage\":{}}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = [\"harn-no-such-tool --check\"]\nfixes = []\n[review]\nenabled = false\n\
+             [agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+
+    let app = App::new(d.path().join("home"));
+    let (port, stop_tx, received) = push_counter();
+
+    call(
+        &app,
+        Method::Post,
+        "/api/push/subscribe",
+        fake_push_subscription(port),
+    );
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    let t = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "demo", "title": "anything" }),
+    );
+    let url = format!("/api/tasks/{}", t["id"].as_str().unwrap());
+    call(&app, Method::Patch, &url, json!({ "column": "ready" }));
+    assert_eq!(app.tick().unwrap(), 1);
+
+    let task = wait_until(&app, &url, |t| t["column"] != "running");
+    assert_eq!(task["column"], "failed", "{task}");
+
+    std::thread::sleep(Duration::from_millis(500));
+    stop_tx.send(()).unwrap();
+    assert_eq!(received.join().unwrap(), 1);
+}
+
+#[test]
+fn push_is_skipped_when_notifications_are_disabled() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let agent = d.path().join("fake-agent");
+    std::fs::write(
+        &agent,
+        format!("#!/bin/sh\necho fixed > done.txt\necho '{RESULT}'\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = [\"grep -q fixed done.txt\"]\nfixes = []\n[agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Put,
+        "/api/settings",
+        json!({ "notificationsEnabled": false }),
+    );
+    let (port, stop_tx, received) = push_counter();
+
+    call(
+        &app,
+        Method::Post,
+        "/api/push/subscribe",
+        fake_push_subscription(port),
+    );
+    let p = call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    assert_eq!(p["id"], "demo");
+    let t = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "demo", "title": "make done.txt say fixed" }),
+    );
+    let id = t["id"].as_str().unwrap().to_string();
+    let url = format!("/api/tasks/{id}");
+    call(&app, Method::Patch, &url, json!({ "column": "ready" }));
+    assert_eq!(app.tick().unwrap(), 1);
+
+    let task = wait_until(&app, &url, |t| t["column"] != "running");
+    assert_eq!(task["column"], "review", "{task}");
+
+    std::thread::sleep(Duration::from_millis(500));
+    stop_tx.send(()).unwrap();
+    assert_eq!(
+        received.join().unwrap(),
+        0,
+        "notificationsEnabled: false must suppress the push"
+    );
+}
+
+#[test]
+fn push_is_skipped_for_a_failed_card_when_notifications_are_disabled() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let agent = d.path().join("fake-agent");
+    std::fs::write(
+        &agent,
+        "#!/bin/sh\necho '{\"type\":\"result\",\"is_error\":false,\"result\":\"ok\",\"session_id\":\"s1\",\"usage\":{}}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = [\"harn-no-such-tool --check\"]\nfixes = []\n[review]\nenabled = false\n\
+             [agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Put,
+        "/api/settings",
+        json!({ "notificationsEnabled": false }),
+    );
+    let (port, stop_tx, received) = push_counter();
+
+    call(
+        &app,
+        Method::Post,
+        "/api/push/subscribe",
+        fake_push_subscription(port),
+    );
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    let t = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "demo", "title": "anything" }),
+    );
+    let url = format!("/api/tasks/{}", t["id"].as_str().unwrap());
+    call(&app, Method::Patch, &url, json!({ "column": "ready" }));
+    assert_eq!(app.tick().unwrap(), 1);
+
+    let task = wait_until(&app, &url, |t| t["column"] != "running");
+    assert_eq!(task["column"], "failed", "{task}");
+
+    std::thread::sleep(Duration::from_millis(500));
+    stop_tx.send(()).unwrap();
+    assert_eq!(
+        received.join().unwrap(),
+        0,
+        "notificationsEnabled: false must suppress the push even for a Failed card"
+    );
+}
+
 #[test]
 fn ready_task_runs_lands_in_review_and_merges() {
     let d = tempfile::tempdir().unwrap();
@@ -135,6 +440,8 @@ fn ready_task_runs_lands_in_review_and_merges() {
     );
     let done = call(&app, Method::Get, &url, json!(null));
     assert_eq!(done["column"], "done");
+    assert_eq!(done["landedSha"], sh(&repo, "git rev-parse HEAD"), "{done}");
+    assert!(done["landedAt"].as_u64().unwrap() > 0, "{done}");
     assert!(
         sh(&repo, "git branch --list 'harn/*'").is_empty(),
         "branch removed"
@@ -423,6 +730,65 @@ fn planner_resolves_cross_card_dependencies_by_number_and_drops_the_rest() {
         &vec![Value::String(dep_id)],
         "{planned}"
     );
+}
+
+const PLAN_SELF_DEP_AGENT: &str = r#"#!/bin/sh
+emit() { printf '{"type":"result","is_error":false,"result":"%s","session_id":"s1","num_turns":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5}}\n' "$1"; }
+case "$*" in
+  *"Plan this request"*)
+    emit 'PLAN: {\"title\": \"Main\", \"body\": \"spec\", \"subtasks\": [{\"title\": \"Sub\", \"depends_on\": [0]}]}' ;;
+esac
+"#;
+
+/// A subtask that lists its own index meant the main card: it depends on
+/// the parent's id, never on itself.
+#[test]
+fn a_planned_subtask_never_depends_on_itself() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let agent = d.path().join("fake-agent");
+    std::fs::write(&agent, PLAN_SELF_DEP_AGENT).unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = []\nfixes = []\n[agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "demo" }),
+    );
+    let main = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "demo", "title": "main card" }),
+    );
+    let main_id = main["id"].as_str().unwrap().to_string();
+    let url = format!("/api/tasks/{main_id}");
+    call(&app, Method::Post, &format!("{url}/plan"), json!(null));
+    wait_until(&app, &url, |t| t["planning"] == false);
+    let board = harn::board::Board::open(&repo);
+    let sub = board
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.title == "Sub")
+        .expect("subtask created");
+    assert_ne!(sub.depends_on, vec![sub.id.clone()]);
+    assert_eq!(sub.depends_on, vec![main_id]);
 }
 
 #[test]
@@ -859,6 +1225,216 @@ fn a_comment_while_running_is_the_retry_when_the_run_fails() {
     assert!(t["error"].is_null());
 }
 
+#[test]
+fn stopping_a_running_card_ends_its_process_tree_and_keeps_the_work() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let agent = d.path().join("fake-agent");
+    let pidfile = d.path().join("child.pid");
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\necho wip > wip.txt\nsleep 300 &\necho $! > '{}'\nwait\n",
+            pidfile.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = []\nfixes = []\nmax_attempts = 1\n[review]\nenabled = false\n\
+             [agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    let card = new_card(&app, "the card", "backlog");
+    let (code, v) = app.handle(&Method::Post, &format!("{card}/stop"), "{}");
+    assert_eq!(code, 409, "{v}");
+    call(&app, Method::Patch, &card, json!({ "column": "ready" }));
+    app.tick().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::read_to_string(&pidfile).is_err() {
+        assert!(Instant::now() < deadline, "the agent never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let child = std::fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .to_string();
+    let alive = |pid: &str| {
+        Command::new("sh")
+            .arg("-c")
+            .arg(format!("kill -0 {pid} 2>/dev/null"))
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(alive(&child));
+    call(&app, Method::Post, &format!("{card}/stop"), json!({}));
+    let t = wait_until(&app, &card, |t| t["column"] != "running");
+    assert_eq!(t["column"], "failed", "{t}");
+    assert_eq!(t["error"], "stopped by you");
+    let chat = call(&app, Method::Get, &format!("{card}/chat"), json!(null)).to_string();
+    assert!(chat.contains("Stopped by you."), "{chat}");
+    let branch = t["branch"].as_str().unwrap();
+    sh(&repo, &format!("git rev-parse --verify {branch}"));
+    let wt = t["worktree"].as_str().unwrap();
+    assert!(Path::new(wt).join("wip.txt").exists());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while alive(&child) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!alive(&child), "the agent's child survived the stop");
+    let (code, v) = app.handle(&Method::Post, &format!("{card}/stop"), "{}");
+    assert_eq!(code, 409, "{v}");
+}
+
+/// A project whose agent is a Claude-like script that logs its arguments to
+/// `args.log`: a first call prints the init event with session `sess-1`, then
+/// waits for `go` (after `started`) and prints a tool result before hanging;
+/// a call with `--resume` writes a file and finishes.
+fn steer_repo(stop_after_tool: bool) -> (tempfile::TempDir, std::sync::Arc<App>, String) {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let dir = d.path().display();
+    let result = r#"{"type":"result","is_error":false,"result":"ok","session_id":"sess-1","num_turns":1,"total_cost_usd":0.01,"usage":{"input_tokens":1,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}"#;
+    let tool = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"x"}]}}"#;
+    let first = if stop_after_tool {
+        format!("while [ ! -f '{dir}/go' ]; do sleep 0.05; done\necho '{tool}'\n")
+    } else {
+        String::new()
+    };
+    let agent = d.path().join("fake-agent");
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{dir}/args.log'\n\
+             case \"$*\" in *--resume*) echo fixed > done.txt; echo '{result}'; exit 0;; esac\n\
+             echo '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-1\"}}'\n\
+             sleep 1\ntouch '{dir}/started'\n{first}sleep 300\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = []\nfixes = []\nmax_attempts = 2\n[review]\nenabled = false\n\
+             [agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    let card = new_card(&app, "the card", "ready");
+    (d, app, card)
+}
+
+fn wait_for_file(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_message_to_a_running_card_reaches_the_agent_at_its_next_turn() {
+    let (d, app, card) = steer_repo(true);
+    app.tick().unwrap();
+    wait_for_file(&d.path().join("started"));
+    let r = chat(&app, &card, "also use tabs");
+    assert!(
+        r["chat"]
+            .to_string()
+            .contains("Queued; it goes to the agent at its next turn."),
+        "{r}"
+    );
+    std::fs::write(d.path().join("go"), "").unwrap();
+    let t = wait_until(&app, &card, |t| t["column"] != "running");
+    assert_eq!(t["column"], "review", "{t}");
+    assert_eq!(t["session"], "sess-1");
+    assert!(t.get("pending").is_none_or(|p| p.is_null()), "{t}");
+    let args = std::fs::read_to_string(d.path().join("args.log")).unwrap();
+    assert_eq!(args.matches("--resume").count(), 1, "{args}");
+    assert_eq!(args.matches("-p the card").count(), 1, "{args}");
+    assert!(
+        args.trim().ends_with("--resume sess-1 -p also use tabs"),
+        "{args}"
+    );
+    let chat = call(&app, Method::Get, &format!("{card}/chat"), json!(null));
+    let delivered = chat
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["text"] == "Delivered to the agent at its next turn.")
+        .unwrap_or_else(|| panic!("{chat}"));
+    assert!(delivered["meta"]["deliveredAt"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn pausing_a_card_keeps_its_session_and_resume_continues_it() {
+    let (d, app, card) = steer_repo(false);
+    let backlog = new_card(&app, "idle", "backlog");
+    let (code, v) = app.handle(&Method::Post, &format!("{backlog}/pause"), "{}");
+    assert_eq!(code, 409, "{v}");
+    app.tick().unwrap();
+    wait_for_file(&d.path().join("started"));
+    call(&app, Method::Post, &format!("{card}/pause"), json!({}));
+    let t = wait_until(&app, &card, |t| t["column"] != "running");
+    assert_eq!(t["column"], "ready", "{t}");
+    assert_eq!(t["paused"], true);
+    assert_eq!(t["session"], "sess-1");
+    assert!(t["branch"].is_string() && t["worktree"].is_string());
+    let (code, v) = app.handle(&Method::Post, &format!("{card}/pause"), "{}");
+    assert_eq!(code, 409, "{v}");
+    // The worker leaves a paused card alone.
+    assert_eq!(app.tick().unwrap(), 0);
+    let r = call(&app, Method::Post, &format!("{card}/resume"), json!({}));
+    assert!(r.get("paused").is_none_or(|p| p == false), "{r}");
+    assert_eq!(app.tick().unwrap(), 1);
+    let t = wait_until(&app, &card, |t| t["column"] != "running");
+    assert_eq!(t["column"], "review", "{t}");
+    let args = std::fs::read_to_string(d.path().join("args.log")).unwrap();
+    assert_eq!(args.matches("-p ").count(), 2, "{args}");
+    assert!(
+        args.trim()
+            .ends_with("--resume sess-1 -p Continue where you left off."),
+        "{args}"
+    );
+}
+
 /// A project (no agent needed: these tests call `recover` directly) with
 /// `autopilot.queue` on or off, for the restart-recovery tests below.
 fn recover_repo(
@@ -1108,4 +1684,756 @@ fn a_task_carries_its_source_set_only_at_creation() {
         json!({ "kind": "linear", "externalId": "LIN-42", "url": "https://linear.app/x/LIN-42" }),
         "a PATCH body's source is ignored"
     );
+}
+
+// ---- landing does not hold the global lock ----
+
+/// A project whose checks log `start`/`end` around a 2 s sleep once `mark`
+/// exists, so the agent's own runs stay fast. Returns the repo.
+fn slow_project(d: &Path, app: &App, name: &str, log: &Path, mark: &Path) -> std::path::PathBuf {
+    let repo = d.join(name);
+    std::fs::create_dir(&repo).unwrap();
+    let agent = d.join(format!("{name}-agent"));
+    std::fs::write(
+        &agent,
+        format!("#!/bin/sh\necho fixed > done.txt\necho '{RESULT}'\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = ['[ ! -f {m} ] || {{ echo start >> {l}; sleep 2; echo end >> {l}; }}', \
+             'grep -q fixed done.txt']\nfixes = []\n[review]\nenabled = false\n\
+             [agent]\ncommand = \"{a}\"\n",
+            m = mark.display(),
+            l = log.display(),
+            a = agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+         && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    call(
+        app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": name }),
+    );
+    repo
+}
+
+/// Runs a card of `project` to Review; returns its merge url.
+fn card_in_review(app: &std::sync::Arc<App>, project: &str) -> String {
+    let t = call(
+        app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": project, "title": "fix it" }),
+    );
+    let url = format!("/api/tasks/{}", t["id"].as_str().unwrap());
+    call(app, Method::Patch, &url, json!({ "column": "ready" }));
+    app.tick().unwrap();
+    let t = wait_until(app, &url, |t| t["column"] != "running");
+    assert_eq!(t["column"], "review", "{t}");
+    url
+}
+
+/// Moves `main` so the card needs a real merge, with checks.
+fn move_main(repo: &Path) {
+    sh(repo, "git commit -q --allow-empty -m moved");
+}
+
+fn lines(p: &Path) -> Vec<String> {
+    std::fs::read_to_string(p)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+fn merge_in_thread(app: &std::sync::Arc<App>, url: &str) -> std::thread::JoinHandle<(u16, Value)> {
+    let (app, url) = (app.clone(), format!("{url}/merge"));
+    std::thread::spawn(move || app.handle(&Method::Post, &url, "null"))
+}
+
+#[test]
+fn reads_do_not_wait_for_a_landing_and_its_checks() {
+    let d = tempfile::tempdir().unwrap();
+    let (log, mark) = (d.path().join("log"), d.path().join("mark"));
+    let app = App::new(d.path().join("home"));
+    let repo = slow_project(d.path(), &app, "demo", &log, &mark);
+    let url = card_in_review(&app, "demo");
+    move_main(&repo);
+    std::fs::write(&mark, "").unwrap();
+
+    let h = merge_in_thread(&app, &url);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while lines(&log).is_empty() {
+        assert!(Instant::now() < deadline, "checks never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let t0 = Instant::now();
+    call(&app, Method::Get, "/api/tasks?project=demo", json!(null));
+    call(&app, Method::Get, &url, json!(null));
+    assert!(
+        t0.elapsed() < Duration::from_millis(900),
+        "{:?}",
+        t0.elapsed()
+    );
+    assert_eq!(lines(&log), ["start"], "checks should still be running");
+
+    let (code, v) = h.join().unwrap();
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["task"]["column"], "done");
+}
+
+#[test]
+fn cards_of_one_project_land_one_at_a_time_but_projects_in_parallel() {
+    let d = tempfile::tempdir().unwrap();
+    let (log, mark) = (d.path().join("log"), d.path().join("mark"));
+    let app = App::new(d.path().join("home"));
+    let repo = slow_project(d.path(), &app, "demo", &log, &mark);
+    let (log2, mark2) = (d.path().join("log2"), d.path().join("mark2"));
+    let other = slow_project(d.path(), &app, "other", &log2, &mark2);
+    let (a, b) = (card_in_review(&app, "demo"), card_in_review(&app, "demo"));
+    let c = card_in_review(&app, "other");
+    for r in [&repo, &other] {
+        move_main(r);
+    }
+    std::fs::write(&mark, "").unwrap();
+    std::fs::write(&mark2, "").unwrap();
+
+    // Same project: never overlapping.
+    let hs = [merge_in_thread(&app, &a), merge_in_thread(&app, &b)];
+    // Another project meanwhile: its checks run at the same time.
+    let hc = merge_in_thread(&app, &c);
+    for h in hs {
+        let (code, v) = h.join().unwrap();
+        assert_eq!(code, 200, "{v}");
+    }
+    assert_eq!(hc.join().unwrap().0, 200);
+    assert_eq!(lines(&log), ["start", "end", "start", "end"]);
+    assert_eq!(lines(&log2), ["start", "end"]);
+}
+
+#[test]
+fn a_card_commented_while_it_lands_is_not_marked_done() {
+    let d = tempfile::tempdir().unwrap();
+    let (log, mark) = (d.path().join("log"), d.path().join("mark"));
+    let app = App::new(d.path().join("home"));
+    let repo = slow_project(d.path(), &app, "demo", &log, &mark);
+    let url = card_in_review(&app, "demo");
+    move_main(&repo);
+    std::fs::write(&mark, "").unwrap();
+
+    let h = merge_in_thread(&app, &url);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while lines(&log).is_empty() {
+        assert!(Instant::now() < deadline, "checks never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    chat(&app, &url, "one more thing");
+    let (code, v) = h.join().unwrap();
+    assert_eq!(code, 200, "{v}");
+
+    let t = call(&app, Method::Get, &url, json!(null));
+    assert_ne!(t["column"], "done", "{t}");
+    assert_ne!(t["column"], "review", "{t}");
+    let chat = call(&app, Method::Get, &format!("{url}/chat"), json!(null));
+    assert!(chat.to_string().contains("was merged"), "{chat}");
+}
+
+/// A repo registered as project `demo`, with a fake agent that logs its
+/// argv (including `--append-system-prompt`) to a log path baked into the
+/// script itself, so parallel tests don't race over a shared env var.
+fn group_test_repo(d: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let repo = d.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let log = d.join("agent.log");
+    let agent = d.join("fake-agent");
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{}'\n\
+             echo fixed > done.txt\necho '{RESULT}'\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = [\"grep -q fixed done.txt\"]\nfixes = []\n[agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    (repo, log)
+}
+
+/// Runs a single card to completion (out of the `running` column) and
+/// returns its run log name.
+fn run_one_card(app: &std::sync::Arc<App>, title: &str) -> String {
+    let t = call(
+        app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "demo", "title": title }),
+    );
+    let id = t["id"].as_str().unwrap().to_string();
+    let url = format!("/api/tasks/{id}");
+    call(app, Method::Patch, &url, json!({ "column": "ready" }));
+    app.tick().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let task = loop {
+        let t = call(app, Method::Get, &url, json!(null));
+        if t["column"] != "running" {
+            break t;
+        }
+        assert!(Instant::now() < deadline, "task never finished");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(task["column"], "review", "{task}");
+    task["runs"][0].as_str().unwrap().to_string()
+}
+
+#[test]
+fn a_group_s_shared_context_file_reaches_the_agent_and_the_run_log() {
+    let d = tempfile::tempdir().unwrap();
+    let group_root = d.path().join("group");
+    std::fs::create_dir(&group_root).unwrap();
+    std::fs::write(group_root.join("HANDOFF.md"), "shared handoff notes").unwrap();
+
+    let (repo, log) = group_test_repo(d.path());
+    let app = App::new(d.path().join("home"));
+    let p = call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    assert_eq!(p["id"], "demo");
+
+    app.reg
+        .add_group("Team", Some(&group_root), &["demo".to_string()])
+        .unwrap();
+
+    let log_name = run_one_card(&app, "make done.txt say fixed");
+
+    let argv = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        argv.contains("shared handoff notes"),
+        "the shared file's content should reach the agent: {argv}"
+    );
+
+    let p = call(&app, Method::Get, "/api/projects", json!(null));
+    let path = p[0]["path"].as_str().unwrap();
+    let detail = harn::runs::detail(Path::new(path), &log_name)
+        .unwrap()
+        .unwrap();
+    let start = detail["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["event"] == "run_start")
+        .unwrap();
+    assert_eq!(start["shared_context_files"], json!(["HANDOFF.md"]));
+}
+
+#[test]
+fn a_project_outside_any_group_sees_no_shared_context() {
+    let d = tempfile::tempdir().unwrap();
+    let (repo, log) = group_test_repo(d.path());
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    // A group exists, but this project was never assigned to it.
+    let group_root = d.path().join("group");
+    std::fs::create_dir(&group_root).unwrap();
+    std::fs::write(group_root.join("HANDOFF.md"), "shared handoff notes").unwrap();
+    app.reg.add_group("Team", Some(&group_root), &[]).unwrap();
+
+    let log_name = run_one_card(&app, "make done.txt say fixed");
+
+    let argv = std::fs::read_to_string(&log).unwrap();
+    assert!(!argv.contains("shared handoff notes"), "{argv}");
+
+    let p = call(&app, Method::Get, "/api/projects", json!(null));
+    let path = p[0]["path"].as_str().unwrap();
+    let detail = harn::runs::detail(Path::new(path), &log_name)
+        .unwrap()
+        .unwrap();
+    let start = detail["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["event"] == "run_start")
+        .unwrap();
+    assert_eq!(start["shared_context_files"], json!([]));
+}
+
+const GROUP_PLAN_AGENT: &str = r#"#!/bin/sh
+emit() { printf '{"type":"result","is_error":false,"result":"%s","session_id":"s1","num_turns":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5}}\n' "$1"; }
+case "$*" in
+  *"Plan this request"*)
+    emit 'PLAN: {\"title\": \"Plan the feature\", \"body\": \"spec\", \"subtasks\": [{\"title\": \"Relay endpoint\", \"project\": \"relay\"}, {\"title\": \"App calls relay\", \"project\": \"app\", \"depends_on\": [0]}, {\"title\": \"Bogus project\", \"project\": \"nope\"}]}' ;;
+  *)
+    echo fixed > done.txt; emit ok ;;
+esac
+"#;
+
+/// A card in one repo of a group is planned into per-repo subtasks: each
+/// lands on its project's board, the app's waits for the relay's, and an
+/// unknown project falls back to the planning card's own.
+#[test]
+fn planner_splits_a_group_card_into_per_repo_cards_in_dependency_order() {
+    let d = tempfile::tempdir().unwrap();
+    let agent = d.path().join("fake-agent");
+    std::fs::write(&agent, GROUP_PLAN_AGENT).unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let app = App::new(d.path().join("home"));
+    let mut repos = Vec::new();
+    for name in ["app", "relay"] {
+        let repo = d.path().join(name);
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::write(
+            repo.join("harn.toml"),
+            format!(
+                "checks = [\"grep -q fixed done.txt\"]\nfixes = []\n[review]\nenabled = false\n\
+                 [agent]\ncommand = \"{}\"\n",
+                agent.display()
+            ),
+        )
+        .unwrap();
+        sh(
+            &repo,
+            "git init -q -b main && git config user.email t@e.com && git config user.name t \
+             && git config commit.gpgsign false && git add -A && git commit -qm init",
+        );
+        call(
+            &app,
+            Method::Post,
+            "/api/projects",
+            json!({ "path": repo, "name": name }),
+        );
+        repos.push(repo);
+    }
+    app.reg
+        .add_group("Team", None, &["app".to_string(), "relay".to_string()])
+        .unwrap();
+
+    let main = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "app", "title": "relay endpoint and app call" }),
+    );
+    let url = format!("/api/tasks/{}", main["id"].as_str().unwrap());
+    call(&app, Method::Post, &format!("{url}/plan"), json!(null));
+    wait_until(&app, &url, |t| t["planning"] == false);
+
+    let app_cards = Board::open(&repos[0]).list().unwrap();
+    let relay_cards = Board::open(&repos[1]).list().unwrap();
+    let find = |cards: &[Task], title: &str| cards.iter().find(|t| t.title == title).cloned();
+    let relay = find(&relay_cards, "Relay endpoint").expect("relay card on relay's board");
+    let calls = find(&app_cards, "App calls relay").expect("app card on app's board");
+    let bogus = find(&app_cards, "Bogus project").expect("unknown project falls back");
+    assert_eq!(relay.project, "relay");
+    assert_eq!(calls.project, "app");
+    assert_eq!(bogus.project, "app");
+    assert_eq!(calls.depends_on, vec![relay.id.clone()]);
+    assert!(find(&relay_cards, "App calls relay").is_none());
+
+    for id in [&relay.id, &calls.id] {
+        call(
+            &app,
+            Method::Patch,
+            &format!("/api/tasks/{id}"),
+            json!({ "column": "ready" }),
+        );
+    }
+    // Only the relay card can run first.
+    assert_eq!(app.tick().unwrap(), 1);
+    let relay_url = format!("/api/tasks/{}", relay.id);
+    wait_until(&app, &relay_url, |t| t["column"] == "review");
+    let calls_url = format!("/api/tasks/{}", calls.id);
+    assert_eq!(
+        call(&app, Method::Get, &calls_url, json!(null))["column"],
+        "ready"
+    );
+    call(
+        &app,
+        Method::Post,
+        &format!("{relay_url}/merge"),
+        json!(null),
+    );
+    assert_eq!(app.tick().unwrap(), 1);
+    wait_until(&app, &calls_url, |t| t["column"] == "review");
+    call(
+        &app,
+        Method::Post,
+        &format!("{calls_url}/merge"),
+        json!(null),
+    );
+    assert!(repos[0].join("done.txt").is_file());
+    assert!(repos[1].join("done.txt").is_file());
+}
+
+/// Two seeded eval runs of one suite under different harn versions: the
+/// newer one's API entry names the case that went from passed to failed.
+#[test]
+fn evals_flag_a_regression_against_the_previous_version() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git commit -q --allow-empty -m init",
+    );
+    let evals = repo.join(".harn/evals");
+    std::fs::create_dir_all(&evals).unwrap();
+    let case = |status: &str, ver: &str| {
+        format!(
+            "{{\"event\":\"case\",\"name\":\"c1\",\"status\":\"{status}\",\"suite\":\"bench\",\"harn_version\":\"{ver}\",\"cost_usd\":0.1,\"duration_ms\":1000}}\n"
+        )
+    };
+    std::fs::write(evals.join("100.jsonl"), case("passed", "0.1.0")).unwrap();
+    std::fs::write(evals.join("200.jsonl"), case("failed", "0.2.0")).unwrap();
+
+    let app = App::new(d.path().join("home"));
+    let p = call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    let id = p["id"].as_str().unwrap();
+    let runs = call(
+        &app,
+        Method::Get,
+        &format!("/api/projects/{id}/evals"),
+        json!({}),
+    );
+    assert_eq!(runs[0]["id"], "200.jsonl");
+    assert_eq!(runs[0]["harnVersion"], "0.2.0");
+    assert_eq!(runs[0]["regressions"][0]["name"], "c1");
+    assert!(runs[1]["regressions"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn allow_resumes_a_blocked_card_on_its_branch_and_the_next_run_finishes() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let agent = d.path().join("fake-agent");
+    // The first call is refused a command and writes the wrong word; after
+    // that the agent gets through.
+    std::fs::write(
+        &agent,
+        "#!/bin/sh\nmarker=\"$(dirname \"$0\")/calls\"\n\
+         if [ -f \"$marker\" ]; then echo fixed > done.txt; echo '{\"type\":\"result\",\"is_error\":false,\"result\":\"ok\",\"session_id\":\"s2\",\"usage\":{}}'; \
+         else echo x > \"$marker\"; echo broken > done.txt; \
+         echo '{\"type\":\"result\",\"is_error\":false,\"result\":\"blocked\",\"session_id\":\"s1\",\"usage\":{},\
+         \"permission_denials\":[{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git log -1\"}}]}'; fi\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = [\"grep -q fixed done.txt\"]\nfixes = []\nmax_attempts = 1\n\
+             [review]\nenabled = false\n[agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    let card = new_card(&app, "the card", "ready");
+    assert_eq!(app.tick().unwrap(), 1);
+    let failed = wait_until(&app, &card, |t| t["column"] != "running");
+    assert_eq!(failed["column"], "failed", "{failed}");
+    let branch = failed["branch"].clone();
+    assert!(branch.is_string());
+
+    let r = call(
+        &app,
+        Method::Post,
+        &format!("{card}/allow"),
+        json!({ "rule": "Bash(git log *)" }),
+    );
+    assert_eq!(r["rule"], "Bash(git log *)");
+    assert_eq!(r["task"]["column"], "ready");
+    assert_eq!(r["task"]["branch"], branch);
+    let note = "Bash(git log *) is now allowed; continue where you stopped.";
+    assert_eq!(r["task"]["feedback"], note);
+    let chat = call(&app, Method::Get, &format!("{card}/chat"), json!(null)).to_string();
+    assert!(chat.contains(note), "{chat}");
+
+    // A second Allow on a card already in Ready neither moves nor repeats it.
+    let r = call(
+        &app,
+        Method::Post,
+        &format!("{card}/allow"),
+        json!({ "rule": "Bash(git show *)" }),
+    );
+    assert_eq!(r["task"]["feedback"], note);
+    assert_eq!(r["task"]["column"], "ready");
+
+    assert_eq!(app.tick().unwrap(), 1);
+    let t = wait_until(&app, &card, |t| t["column"] != "running");
+    assert_eq!(t["column"], "review", "{t}");
+    assert_eq!(t["branch"], branch);
+}
+
+#[test]
+fn allow_on_a_running_card_saves_the_rule_and_leaves_it_running() {
+    let (d, app) = gated_repo("fixed");
+    let card = new_card(&app, "the card", "ready");
+    app.tick().unwrap();
+    let r = call(
+        &app,
+        Method::Post,
+        &format!("{card}/allow"),
+        json!({ "rule": "Bash(git log *)" }),
+    );
+    assert_eq!(r["task"]["column"], "running");
+    assert!(r["task"]["pending"].is_null());
+    assert!(r["task"]["feedback"].is_null());
+    let chat = call(&app, Method::Get, &format!("{card}/chat"), json!(null)).to_string();
+    assert!(chat.contains("applies to the next run"), "{chat}");
+    let saved = std::fs::read_to_string(d.path().join("repo/.harn/allow.toml")).unwrap();
+    assert!(saved.contains("Bash(git log *)"), "{saved}");
+    assert_eq!(
+        call(&app, Method::Get, &card, json!(null))["column"],
+        "running"
+    );
+    std::fs::write(d.path().join("go"), "").unwrap();
+    wait_until(&app, &card, |t| t["column"] != "running");
+}
+
+/// A repo with `[env]` (services + cache) and a fake `docker` that runs
+/// `exec`s on the host and logs every other call (all its arguments).
+fn docker_repo() -> (tempfile::TempDir, std::path::PathBuf, std::sync::Arc<App>) {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let agent = d.path().join("fake-agent");
+    std::fs::write(
+        &agent,
+        format!("#!/bin/sh\necho fixed > done.txt\necho '{RESULT}'\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let log = d.path().join("docker.log");
+    let bin = d.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(
+        bin.join("docker"),
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = exec ]; then\n  shift\n  while [ $# -gt 0 ]; do\n    \
+             case \"$1\" in\n      -w) cd \"$2\" || exit 1; shift 2 ;;\n      -e) export \"$2\"; shift 2 ;;\n      \
+             *) break ;;\n    esac\n  done\n  shift\n  exec \"$@\"\nfi\necho \"$*\" >> '{}'\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("docker"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    // SAFETY: only these docker tests read a fake docker from PATH.
+    unsafe {
+        std::env::set_var(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        )
+    };
+    std::fs::write(repo.join("compose.yml"), "services: {}\n").unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = [\"grep -q fixed done.txt\"]\nfixes = []\n[review]\nenabled = false\n\
+             [agent]\ncommand = \"{}\"\n[env]\nimage = \"img:1\"\nservices = \"compose.yml\"\n\
+             cache = [\"/cache\"]\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    (d, log, app)
+}
+
+#[test]
+fn landing_or_discarding_a_card_removes_its_container_and_compose_project() {
+    let (d, log, app) = docker_repo();
+    let _keep = &d;
+    let first = new_card(&app, "first card", "ready");
+    app.tick().unwrap();
+    wait_until(&app, &first, |t| t["column"] == "review");
+    let started = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        started.contains("compose -p harn-repo-first-card -f"),
+        "{started}"
+    );
+    assert!(started.contains("up -d --wait"), "{started}");
+    assert!(
+        started.contains("--network harn-repo-first-card_default"),
+        "{started}"
+    );
+    assert!(
+        started.contains("harn-cache-repo-cache:/cache"),
+        "{started}"
+    );
+
+    // The run's own teardown is behind us: what follows is the land's.
+    std::fs::write(&log, "").unwrap();
+    call(&app, Method::Post, &format!("{first}/merge"), json!(null));
+    let landed = std::fs::read_to_string(&log).unwrap();
+    assert!(landed.contains("rm -f harn-harn-first-card"), "{landed}");
+    assert!(
+        landed.contains("compose -p harn-repo-first-card down -v"),
+        "{landed}"
+    );
+    assert!(!landed.contains("volume rm"), "{landed}");
+
+    let second = new_card(&app, "second card", "ready");
+    app.tick().unwrap();
+    wait_until(&app, &second, |t| t["column"] == "review");
+    std::fs::write(&log, "").unwrap();
+    call(
+        &app,
+        Method::Post,
+        &format!("{second}/discard"),
+        json!(null),
+    );
+    let discarded = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        discarded.contains("rm -f harn-harn-second-card"),
+        "{discarded}"
+    );
+    assert!(
+        discarded.contains("compose -p harn-repo-second-card down -v"),
+        "{discarded}"
+    );
+    assert!(!discarded.contains("volume rm"), "{discarded}");
+}
+
+#[test]
+fn taking_over_a_stopped_card_and_handing_it_back_continues_from_the_hand_edit() {
+    let (d, app, card) = steer_repo(false);
+    let editor = d.path().join("fake-editor");
+    std::fs::write(
+        &editor,
+        format!("#!/bin/sh\necho \"$1\" > '{}/opened'\n", d.path().display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let toml = d.path().join("repo/harn.toml");
+    let mut text = std::fs::read_to_string(&toml).unwrap();
+    text.insert_str(0, &format!("editor = \"{}\"\n", editor.display()));
+    std::fs::write(&toml, text).unwrap();
+
+    app.tick().unwrap();
+    wait_for_file(&d.path().join("started"));
+    let open = |a: harn::serve::Auth| {
+        app.handle_authed(
+            &Method::Post,
+            &format!("{card}/open"),
+            r#"{"target":"editor"}"#,
+            a,
+        )
+        .0
+    };
+    // Running: refused until the card is stopped.
+    assert_eq!(open(harn::serve::Auth::default()), 409);
+    let (code, v) = app.handle(&Method::Post, &format!("{card}/handback"), "{}");
+    assert_eq!(code, 409, "{v}");
+    call(&app, Method::Post, &format!("{card}/stop"), json!({}));
+    let t = wait_until(&app, &card, |t| t["column"] != "running");
+    assert_eq!(t["column"], "failed", "{t}");
+    let worktree = std::path::PathBuf::from(t["worktree"].as_str().unwrap());
+
+    // Not from this machine: refused even with no login in the way.
+    let remote = harn::serve::Auth {
+        peer: Some("10.0.0.5".parse().unwrap()),
+        ..Default::default()
+    };
+    assert_eq!(open(remote), 403);
+    assert_eq!(open(harn::serve::Auth::default()), 200);
+    wait_for_file(&d.path().join("opened"));
+    let opened = std::fs::read_to_string(d.path().join("opened")).unwrap();
+    assert_eq!(opened.trim(), worktree.display().to_string());
+
+    let info = call(&app, Method::Get, "/api/server", json!(null));
+    assert_eq!(info["local"], true, "{info}");
+
+    // The next run finishes at once and records its prompt.
+    let result = r#"{"type":"result","is_error":false,"result":"ok","session_id":"sess-2","num_turns":1,"total_cost_usd":0.01,"usage":{"input_tokens":1,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}"#;
+    let agent = d.path().join("fake-agent");
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{}/args.log'\necho '{result}'\n",
+            d.path().display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(worktree.join("by-hand.txt"), "mine\n").unwrap();
+    let t = call(&app, Method::Post, &format!("{card}/handback"), json!({}));
+    assert_eq!(t["column"], "ready", "{t}");
+    let last = sh(&worktree, "git log -1 --format=%s");
+    assert_eq!(last, "harn: changes by hand");
+    assert_eq!(sh(&worktree, "git status --porcelain"), "");
+    let chat = call(&app, Method::Get, &format!("{card}/chat"), json!(null));
+    assert!(chat.to_string().contains("changes by hand"), "{chat}");
+
+    assert_eq!(app.tick().unwrap(), 1);
+    let t = wait_until(&app, &card, |t| t["column"] != "running");
+    assert_eq!(t["column"], "review", "{t}");
+    let args = std::fs::read_to_string(d.path().join("args.log")).unwrap();
+    assert!(
+        args.lines()
+            .last()
+            .unwrap()
+            .contains("changed files by hand"),
+        "{args}"
+    );
+    // Handing back a card in Review with nothing to commit adds no commit.
+    let before = sh(&worktree, "git rev-parse HEAD");
+    call(&app, Method::Post, &format!("{card}/handback"), json!({}));
+    assert_eq!(sh(&worktree, "git rev-parse HEAD"), before);
 }

@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { useReveal } from "./reveal";
-import { api, useAgents, usePoll, type RunDetail, type Task } from "./api";
+import { api, useAgents, usePoll, type RunDetail, type ServerInfo, type Task } from "./api";
 import { AgentPicker, EpicPicker, PriorityChoice } from "./Dialogs";
-import { cardHref, cardRef, descendants, epicOf, progress } from "./cards";
+import { cardHref, cardRef, descendants, epicOf, landNote, progress } from "./cards";
 import { ago, clock, tokens, usd } from "./format";
 import { COLUMNS } from "./Board";
 import { Markdown } from "./Markdown";
+import { CardDeploy } from "./Deploy";
 import {
   Actions,
   BoardActions,
@@ -50,15 +51,19 @@ type Diff = { stat: string; patch: string };
 export type ChatEntry = {
   ts: number;
   author: string;
-  kind: "message" | "spec" | "summary" | "review" | "status" | "error";
+  kind: "message" | "spec" | "summary" | "review" | "status" | "error" | "questions";
   text: string;
   meta?: {
+    /** Raw `questions` of a questions entry; read with `parseQuestions`. */
+    questions?: unknown;
     run?: string | null;
     verdict?: string;
     comments?: string[];
     round?: number;
     subtasks?: { id: string; title: string }[];
     cards?: { id: string; title: string }[];
+    /** Epoch ms when a message sent mid-run reached the agent. */
+    deliveredAt?: number;
   };
 };
 
@@ -119,6 +124,7 @@ function Body({
   const [error, setError] = useState<string | null>(null);
   const agents = useAgents(t.project);
   const chat = usePoll<ChatEntry[]>(`/api/tasks/${t.id}/chat`, 1500);
+  const server = usePoll<ServerInfo>("/api/server", 30000);
   const col = COLUMNS.find((c) => c.id === t.column)!;
   const hasBranch = !!t.branch && t.column !== "done";
   const shown: Tab = tab === "changes" && !hasBranch ? "conversation" : tab;
@@ -218,7 +224,45 @@ function Body({
               Discard to backlog
             </Button>
           )}
+          {t.column === "ready" && t.paused && (
+            <Button variant="primary" disabled={busy} onClick={() => act("POST", "/resume")}>
+              Resume
+            </Button>
+          )}
+          {(t.column === "review" || t.column === "failed" || (t.column === "ready" && t.paused)) &&
+            t.worktree && (
+              <>
+                {server.data?.local && (
+                  <>
+                    <Button disabled={busy} onClick={() => act("POST", "/open", { target: "editor" })}>
+                      Open in editor
+                    </Button>
+                    <Button disabled={busy} onClick={() => act("POST", "/open", { target: "terminal" })}>
+                      Open terminal here
+                    </Button>
+                  </>
+                )}
+                <Hint text="Commits what you changed by hand and queues the card, so the agent continues from it.">
+                  <Button disabled={busy} onClick={() => act("POST", "/handback", undefined, true)}>
+                    Hand back
+                  </Button>
+                </Hint>
+              </>
+            )}
           <span className="spacer" />
+          {t.column === "running" && !t.paused && (
+            <Button disabled={busy} onClick={() => act("POST", "/pause", undefined, true)}>
+              Pause
+            </Button>
+          )}
+          {t.column === "running" && (
+            <ConfirmButton
+              label="Stop"
+              question="Stop the agent now? The work so far is kept."
+              disabled={busy}
+              onConfirm={() => act("POST", "/stop", undefined, true)}
+            />
+          )}
           {t.column !== "running" && (
             <ConfirmButton
               label="Delete"
@@ -232,6 +276,7 @@ function Body({
         <Tabs variant="line" items={tabs} value={shown} onChange={setTab} />
       </div>
 
+      {t.column === "done" && <CardDeploy project={t.project} card={t.id} />}
       {shown === "conversation" && (
         <Conversation
           t={t}
@@ -394,6 +439,7 @@ export function Entry({
       {!grouped && (
         <MessageHead who={w} name={mine ? "You" : e.author}>
           {label && <Kind>{label}</Kind>}
+          {e.meta?.deliveredAt && <Kind>delivered {clock(e.meta.deliveredAt)}</Kind>}
           {streaming ? <Kind>writing</Kind> : <time>{clock(e.ts)}</time>}
           {e.meta?.run && (
             <a className="run-link" href={`#/p/${proj}/runs/${encodeURIComponent(e.meta.run)}`}>
@@ -503,7 +549,17 @@ type Denial = {
   allowed: boolean;
   /** Why the auto mode classifier refused it; null for the rules. */
   reason: string | null;
+  /** What the approver decided on this call, when it took part. */
+  approver?: { verdict: string; scores: Record<string, number>; reason: string | null } | null;
 };
+
+/** How the approver's refusal reads on the card. */
+function approverLine(a: NonNullable<Denial["approver"]>): string {
+  if (a.verdict === "denied_list") return "blocked by harn's deny list";
+  if (a.verdict === "error") return "Jev unavailable";
+  const scores = Object.entries(a.scores ?? {}).map(([q, v]) => `${q} ${v.toFixed(2)}`);
+  return scores.length ? `Jev: ${scores.join(" · ")}` : "Jev refused it";
+}
 
 /**
  * Tool calls the agent's permissions refused in its latest run. Nobody is
@@ -516,6 +572,7 @@ function Blocked({ t }: { t: Task }) {
     denials: Denial[];
     missing: { name: string; command: string } | null;
     fallback: { wanted: string; started: string } | null;
+    approved?: { command: string; scores: Record<string, number> }[];
   }>(`/api/tasks/${t.id}/denials`, t.column === "running" ? 3000 : 15000);
   const [done, setDone] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState<string | null>(null);
@@ -524,7 +581,8 @@ function Blocked({ t }: { t: Task }) {
   const list = data?.denials ?? [];
   const missing = data?.missing ?? null;
   const fallback = data?.fallback ?? null;
-  if ((!list.length && !missing && !fallback) || t.column === "done") return null;
+  const approved = data?.approved ?? [];
+  if ((!list.length && !missing && !fallback && !approved.length) || t.column === "done") return null;
   const who = data?.agent ?? "implementer";
   const allow = async (rule: string) => {
     setBusy(rule);
@@ -547,6 +605,7 @@ function Blocked({ t }: { t: Task }) {
               <span className="blocked-tool">{d.tool}</span>
               <code>{d.what.startsWith(`${d.tool} `) ? d.what.slice(d.tool.length + 1) : d.what}</code>
               {d.reason && <span className="blocked-reason">Classifier: {d.reason}</span>}
+              {d.approver && <span className="blocked-reason">{approverLine(d.approver)}</span>}
             </span>
             {d.rule && (done[d.rule] || (d.allowed && !/[|;&]/.test(d.what))) ? (
               <span className="blocked-note ok">✓ Allowed from the next attempt</span>
@@ -627,6 +686,20 @@ function Blocked({ t }: { t: Task }) {
       </div>
       {fallbackNote}
       {list.length > 0 && denials}
+      {approved.length > 0 && (
+        <details className="blocked-approved">
+          <summary>
+            Jev approved {approved.length} {approved.length === 1 ? "call" : "calls"}
+          </summary>
+          <ul>
+            {approved.map((a, i) => (
+              <li key={i}>
+                <code>{a.command}</code>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
     </section>
   );
 }
@@ -692,7 +765,14 @@ function Details({
   const [editing, setEditing] = useState(!t.body.trim());
   useEffect(() => setEditing(!t.body.trim()), [t.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const byId = new Map(tasks.map((x) => [x.id, x]));
+  // Cards of the sibling projects in this card's group, which it may depend on.
+  const siblings = usePoll<(Task & { projectName: string; prefix: string })[]>(`/api/tasks/${t.id}/group`, 5000).data ?? [];
+  const sibling = new Map(siblings.map((x) => [x.id, x]));
+  const depRef = (x: Task) => {
+    const s = sibling.get(x.id);
+    return s ? `${s.projectName} ${cardRef(x, s.prefix)}` : cardRef(x, prefix);
+  };
+  const byId = new Map([...siblings, ...tasks].map((x) => [x.id, x]));
   const parent = t.parent ? byId.get(t.parent) : undefined;
   const epic = epicOf(t, byId);
   const below = new Set(descendants(tasks, t.id).map((x) => x.id));
@@ -702,8 +782,8 @@ function Details({
   const children = t.kind === "epic" ? descendants(tasks, t.id) : tasks.filter((x) => x.parent === t.id);
   const isEpic = t.kind === "epic";
   const canEditDeps = t.column !== "running" && t.column !== "done";
-  const depCandidates = tasks.filter(
-    (x) => x.project === t.project && x.id !== t.id && x.kind !== "epic" && !t.dependsOn.includes(x.id),
+  const depCandidates = [...tasks.filter((x) => x.project === t.project), ...siblings].filter(
+    (x) => x.id !== t.id && x.kind !== "epic" && !t.dependsOn.includes(x.id),
   );
   const link = (x: Task) => (
     <LinkRow key={x.id} href={cardHref(x)}>
@@ -769,7 +849,7 @@ function Details({
                 return (
                   <div key={id} className="depend-row">
                     <LinkRow href={cardHref(d)}>
-                      <Dot col={d.column} /> <span className="ref">{cardRef(d, prefix)}</span> {d.title}
+                      <Dot col={d.column} /> <span className="ref">{depRef(d)}</span> {d.title}
                     </LinkRow>
                     {canEditDeps && (
                       <CloseButton
@@ -792,7 +872,7 @@ function Details({
               placeholder="+ Add dependency"
               value=""
               onChange={(id) => act("PATCH", "", { dependsOn: [...t.dependsOn, id] })}
-              options={depCandidates.map((c) => ({ value: c.id, label: `${cardRef(c, prefix)} ${c.title}` }))}
+              options={depCandidates.map((c) => ({ value: c.id, label: `${depRef(c)} ${c.title}` }))}
             />
           )}
         </section>
@@ -879,6 +959,17 @@ function Details({
         </p>
       )}
       {t.error && <ErrorBlock boxed>{t.error}</ErrorBlock>}
+      {(() => {
+        const n = landNote(t);
+        if (!n) return null;
+        return (
+          <p className="muted small">
+            {n.label}
+            {n.label && n.retry ? " · " : ""}
+            {n.retry}
+          </p>
+        );
+      })()}
 
       <dl className="facts">
         <div>
@@ -901,6 +992,26 @@ function Details({
       {t.branch && (
         <p className="muted small">
           branch <code>{t.branch}</code>
+        </p>
+      )}
+      {t.pr && (
+        <p className="muted small">
+          PR{" "}
+          <a href={t.prUrl ?? t.pr.url} target="_blank" rel="noreferrer">
+            {t.pr.title || t.pr.url}
+          </a>{" "}
+          <Pill tone={t.pr.state === "MERGED" ? "ok" : t.pr.state === "CLOSED" ? "bad" : "warn"} compact>
+            {t.pr.state.toLowerCase()}
+          </Pill>{" "}
+          <Pill tone={t.pr.checksOk ? "ok" : "bad"} compact>
+            {t.pr.checksOk ? "checks ok" : "checks failing"}
+          </Pill>
+        </p>
+      )}
+      {t.landedSha && (
+        <p className="muted small">
+          landed <code>{t.landedSha.slice(0, 8)}</code>
+          {t.landedAt ? ` · ${clock(t.landedAt)} · ${ago(t.landedAt)}` : ""}
         </p>
       )}
       {t.touches.length > 0 && (

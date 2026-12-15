@@ -23,12 +23,18 @@ export function PickRepo({
   onPick,
   onOpen,
   onCancel,
+  onPickGroup,
+  onStart,
 }: {
   busy: boolean;
   error: string | null;
   onPick: (path: string) => void;
   onOpen: (projectId: string) => void;
   onCancel: () => void;
+  /** Registers every repo directly under a non-git folder as a group, in one step. */
+  onPickGroup?: (root: string, repos: string[]) => void;
+  /** Starts a new project; `parent` is the folder being browsed, if any. */
+  onStart?: (parent?: string) => void;
 }) {
   const [repos, setRepos] = useState<Repo[] | null>(null);
   const [home, setHome] = useState("");
@@ -144,6 +150,21 @@ export function PickRepo({
                 Use this one
               </Button>
             )}
+            {!browse.isRepo && onStart && (
+              <Button variant="ghost" size="sm" disabled={busy} onClick={() => onStart(browse.path)}>
+                Start a project here
+              </Button>
+            )}
+            {!browse.isRepo && onPickGroup && browse.dirs.some((d) => d.isRepo) && (
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={busy}
+                onClick={() => onPickGroup!(browse.path, browse.dirs.filter((d) => d.isRepo).map((d) => d.path))}
+              >
+                Add as group
+              </Button>
+            )}
           </div>
           <List variant="menu" className="pick-list" ref={listRef}>
             {browse.dirs.map((d) => (
@@ -180,6 +201,7 @@ export function PickRepo({
             spellCheck={false}
           />
           <List variant="menu" className="pick-list" ref={listRef} role="listbox">
+            {onStart && !q.trim() && <Row icon="+" title="New project" sub="Start from scratch in a new folder" onClick={() => onStart()} disabled={busy} />}
             {pathRow && (
               <Row
                 icon="→"

@@ -1,11 +1,11 @@
 import { useState } from "react";
-import { api, useAgents, usePoll, type Column, type Priority, type Project, type RunDetail, type ServerStatus, type Task } from "./api";
+import { api, useAgents, usePoll, type Column, type Group, type Priority, type Project, type ProjectOverview, type RunDetail, type ServerStatus, type Task } from "./api";
 import { ordinal, tokens, usd } from "./format";
 import { go } from "./App";
 import { NewTask } from "./Dialogs";
 import { TaskPanel } from "./TaskPanel";
 import { Team } from "./Team";
-import { cardHref, cardRef, epicOf, findCard, matches, PRIORITIES, progress, QUEUED, queueCmp, touchesOverlap } from "./cards";
+import { cardHref, cardRef, epicOf, findCard, landNote, matches, PRIORITIES, progress, QUEUED, queueCmp, touchesOverlap } from "./cards";
 import { Button, ChoicePill, Dot, EmptyState, Hint, Input, Picker, Pill, Priority as PriorityTag, Progress, Pulse, Tabs, Tag, Toast } from "./ui";
 import "./Board.css";
 export const COLUMNS: { id: Column; label: string; hint: string }[] = [
@@ -53,18 +53,28 @@ function useStored<T extends string>(key: string, initial: T, valid: readonly T[
 
 export function Board({
   project,
+  group,
   projects,
   openTask,
   onAddProject,
   onChange,
 }: {
   project: string;
+  /** Set on a group's combined board: shows only the group's projects. */
+  group?: Group;
   projects: Project[];
   openTask?: string;
   onAddProject: () => void;
   onChange: () => void;
 }) {
-  const { data, error, reload } = usePoll<Task[]>(`/api/tasks?project=${encodeURIComponent(project)}`, 1500);
+  const { data: raw, error, reload } = usePoll<Task[]>(`/api/tasks?project=${encodeURIComponent(project)}`, 1500);
+  const [fProject, setFProject] = useState<string>("any");
+  const data =
+    raw && group
+      ? raw.filter((t) => group.projects.some((p) => p.id === t.project) && (fProject === "any" || t.project === fProject))
+      : raw;
+  const { data: status } = usePoll<ServerStatus>("/api/status", 3000);
+  const finishProjects = new Set((status?.finishMode?.projects ?? []).map((p) => p.id));
   const [creating, setCreating] = useState(false);
   const [dragging, setDragging] = useState<Task | null>(null);
   const [over, setOver] = useState<{ col: Column; before: string | null } | null>(null);
@@ -76,12 +86,12 @@ export function Board({
   const [fEpic, setFEpic] = useState<string>("any");
   const [view, setView] = useStored<View>("view", "board", ["board", "team"]);
   const [sort, setSort] = useStored<Sort>("sort", "board", ["board", "priority", "created", "updated"]);
-  const [group, setGroup] = useStored<"on" | "off">("group", "off", ["on", "off"]);
+  const [groupBy, setGroupBy] = useStored<"on" | "off">("group", "off", ["on", "off"]);
   const agents = useAgents(project === "all" ? null : project);
   const all = project === "all";
   const names = Object.fromEntries(projects.map((p) => [p.id, p.name]));
   const prefixes: Record<string, string> = Object.fromEntries(projects.map((p) => [p.id, p.prefix ?? ""]));
-  const base = all ? "#/" : `#/p/${encodeURIComponent(project)}/board`;
+  const base = group ? `#/g/${encodeURIComponent(group.id)}` : all ? "#/" : `#/p/${encodeURIComponent(project)}/board`;
 
   const refresh = () => {
     reload();
@@ -116,7 +126,7 @@ export function Board({
     ...new Set([...(agents?.agents.filter((a) => a.implements).map((a) => a.name) ?? []), ...data.flatMap((t) => (t.agent ? [t.agent] : []))]),
   ].sort();
 
-  const filtered = query.trim() !== "" || fPriority !== "any" || fAgent !== "any" || fEpic !== "any";
+  const filtered = fProject !== "any" || query.trim() !== "" || fPriority !== "any" || fAgent !== "any" || fEpic !== "any";
   const visible = data.filter(
     (t) =>
       matches(t, query, prefixes[t.project] ?? "") &&
@@ -136,7 +146,7 @@ export function Board({
             : (a: Task, b: Task) => a.order - b.order;
   const byCol = (c: Column) => visible.filter((t) => t.column === c).sort(cmp(c));
   // Dragging sets the queue's order, so it works only while the board shows that order.
-  const canReorder = sort === "board" && group === "off";
+  const canReorder = sort === "board" && groupBy === "off";
 
   async function drop(col: Column, before: string | null) {
     const t = dragging;
@@ -186,12 +196,13 @@ export function Board({
           t={t}
           prefix={prefixes[t.project] ?? ""}
           project={all ? (names[t.project] ?? t.project) : null}
-          epic={group === "on" || t.kind === "epic" ? null : epicOf(t, byId)}
+          epic={groupBy === "on" || t.kind === "epic" ? null : epicOf(t, byId)}
           epicProgress={t.kind === "epic" ? progress(data, t.id) : null}
           waitingOn={t.dependsOn
             .map((id) => byId.get(id))
             .filter((d): d is Task => !!d && d.column !== "done")
             .map((d) => ({ ref: cardRef(d, prefixes[d.project] ?? ""), title: d.title, failed: d.column === "failed" }))}
+          held={finishProjects.has(t.project) && t.column === "ready" && !t.branch}
           sameFilesRef={
             t.column === "ready"
               ? (() => {
@@ -238,10 +249,12 @@ export function Board({
     setFPriority("any");
     setFAgent("any");
     setFEpic("any");
+    setFProject("any");
   };
 
   return (
     <>
+      {group && <GroupSpend group={group} />}
       <div className="board-bar">
         <Tabs
           variant="line"
@@ -265,7 +278,7 @@ export function Board({
         <span className="muted small">
           {data.filter((t) => t.kind !== "epic").length} tasks · {data.filter((t) => t.column === "ready").length} queued
         </span>
-        <WorkerStatus project={project} />
+        <WorkerStatus project={project} shown={group ? group.projects.map((p) => p.id) : all ? null : [project]} names={names} />
         {!all && <PushStatus project={project} />}
         <span className="spacer" />
         <Button variant="primary" onClick={() => setCreating(true)}>
@@ -317,10 +330,19 @@ export function Board({
                 ]}
               />
             )}
+            {group && (
+              <Picker
+                label="Project"
+                value={fProject}
+                onChange={setFProject}
+                active={fProject !== "any"}
+                options={[{ value: "any", label: "All" }, ...group.projects.map((p) => ({ value: p.id, label: p.name }))]}
+              />
+            )}
             <Picker label="Sort" value={sort} onChange={setSort} active={sort !== "board"} options={SORTS} />
             {epics.length > 0 && (
               <Hint text="Show each column's cards under their epic">
-                <ChoicePill className="group-toggle" aria-pressed={group === "on"} on={group === "on"} onClick={() => setGroup(group === "on" ? "off" : "on")}>
+                <ChoicePill className="group-toggle" aria-pressed={groupBy === "on"} on={groupBy === "on"} onClick={() => setGroupBy(groupBy === "on" ? "off" : "on")}>
                   Group by epic
                 </ChoicePill>
               </Hint>
@@ -376,7 +398,7 @@ export function Board({
                     </header>
                   </Hint>
                   <div className="cards">
-                    {group === "on"
+                    {groupBy === "on"
                       ? grouped(cards).map((g) => (
                           <div key={g.epic?.id ?? "none"} className="epic-group">
                             <div className="epic-head">
@@ -430,6 +452,28 @@ export function Board({
   );
 }
 
+/** A group's spend over 24 hours: the total, then each member's own. */
+function GroupSpend({ group }: { group: Group }) {
+  return (
+    <div className="board-bar group-spend">
+      <span className="muted small">Spent, 24h</span>
+      <strong>{usd(group.spend24h)}</strong>
+      {group.projects.map((p) => (
+        <MemberSpend key={p.id} id={p.id} name={p.name} />
+      ))}
+    </div>
+  );
+}
+
+function MemberSpend({ id, name }: { id: string; name: string }) {
+  const ov = usePoll<ProjectOverview>(`/api/projects/${encodeURIComponent(id)}/overview`, 15000);
+  return (
+    <Tag tone="neutral" sans>
+      {name} {ov.data ? usd(ov.data.spend24h) : "…"}
+    </Tag>
+  );
+}
+
 function Card({
   t,
   prefix,
@@ -437,6 +481,7 @@ function Card({
   epic,
   epicProgress,
   waitingOn,
+  held,
   sameFilesRef,
   draggable,
   dragging,
@@ -451,6 +496,8 @@ function Card({
   epic: Task | null;
   epicProgress: { done: number; total: number } | null;
   waitingOn: { ref: string; title: string; failed: boolean }[];
+  /** Ready and held back by finish mode: nothing new starts until it lifts. */
+  held: boolean;
   sameFilesRef: string | null;
   draggable: boolean;
   dragging: boolean;
@@ -523,6 +570,7 @@ function Card({
           {waitingOn.length > 1 ? ` +${waitingOn.length - 1}` : ""}
         </div>
       )}
+      {waitingOn.length === 0 && held && <div className="status-line waiting">Waiting: finish mode</div>}
       {sameFilesRef && <div className="status-line waiting">Waiting for {sameFilesRef} (same files)</div>}
       {t.column === "ready" && t.queuePosition !== null && t.queuePosition > 2 && (
         <div className="status-line">{ordinal(t.queuePosition)} in queue</div>
@@ -538,14 +586,24 @@ function Card({
               : "reviewer gave no verdict"}
         </div>
       )}
+      {t.column === "review" && landNote(t) && (
+        <Pill tone="warn" outline compact className="hold-chip">
+          {landNote(t)?.retry ?? landNote(t)?.label}
+        </Pill>
+      )}
       {running && <LiveLine t={t} />}
       {t.column === "failed" && t.error && <p className="card-err">{t.error}</p>}
-      {(t.attempts > 0 || t.branch) && (
+      {(t.attempts > 0 || t.branch || t.prUrl) && (
         <footer>
           {t.attempts > 0 && <span>{t.attempts} att</span>}
           {t.tokens > 0 && <span>{tokens(t.tokens)}</span>}
           {t.costUsd > 0 && <span>{usd(t.costUsd)}</span>}
-          {t.column === "review" && t.branch && <code>{t.branch.replace(/^harn\//, "")}</code>}
+          {t.column === "review" && t.prUrl && (
+            <a href={t.prUrl} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()}>
+              Pull request
+            </a>
+          )}
+          {t.column === "review" && !t.prUrl && t.branch && <code>{t.branch.replace(/^harn\//, "")}</code>}
         </footer>
       )}
     </article>
@@ -625,12 +683,20 @@ function PushStatus({ project }: { project: string }) {
   );
 }
 
-function WorkerStatus({ project }: { project: string }) {
+function WorkerStatus({ project, shown, names }: { project: string; shown: string[] | null; names: Record<string, string> }) {
   const { data: st, reload } = usePoll<ServerStatus>("/api/status", 3000);
   const agents = useAgents(project === "all" ? null : project);
   const ap = agents?.autopilot;
+  const finishHere = (st?.finishMode?.projects ?? []).filter((p) => shown === null || shown.includes(p.id));
   const money = (n: number) => `$${n.toFixed(n < 10 ? 2 : 0)}`;
-  const does = ap ? [ap.plan && "plans the backlog", ap.queue && "queues planned cards", ap.land === "merge" && "merges approved ones"].filter(Boolean) : [];
+  const does = ap
+    ? [
+        ap.plan && "plans the backlog",
+        ap.queue && "queues planned cards",
+        ap.land === "merge" && "merges approved ones",
+        ap.land === "pr" && "opens pull requests for approved ones",
+      ].filter(Boolean)
+    : [];
   return (
     <>
       {does.length > 0 && (
@@ -653,6 +719,22 @@ function WorkerStatus({ project }: { project: string }) {
             }}
           >
             Resume now
+          </Button>
+        </Pill>
+        </Hint>
+      )}
+      {finishHere.length > 0 && (
+        <Hint text={st?.finishMode?.reason ?? ""}>
+        <Pill tone="info" outline compact className="hold-chip">
+          Finish mode: no new cards{shown === null || shown.length > 1 ? ` (${finishHere.map((p) => names[p.id] ?? p.name).join(", ")})` : ""}
+          <Button
+            className="hold-act"
+            onClick={async () => {
+              await api("POST", "/api/worker/finish-mode", { on: false });
+              reload();
+            }}
+          >
+            Turn off
           </Button>
         </Pill>
         </Hint>

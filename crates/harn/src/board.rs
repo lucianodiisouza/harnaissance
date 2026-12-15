@@ -147,10 +147,32 @@ pub struct Task {
     /// transient failure waiting out a backoff. `None` when not waiting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub land_retry_at: Option<u64>,
+    /// The commit this card landed as on the main branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_sha: Option<String>,
+    /// Epoch ms when the card landed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed_at: Option<u64>,
     /// Repo-relative file or folder paths this card is expected to change.
     /// Two cards whose `touches` overlap never run at the same time.
     #[serde(default)]
     pub touches: Vec<String>,
+    /// The model the last run used, and why it was chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_reason: Option<String>,
+    /// The agent's session id, so a later run resumes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// A person paused the card: it stays in Ready, skipped by the worker,
+    /// until they resume it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
+    /// A person changed the worktree by hand and handed the card back; the
+    /// next run says so and clears it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_hand: bool,
 }
 
 impl Task {
@@ -187,7 +209,14 @@ impl Task {
             pr_url: None,
             land_attempts: 0,
             land_retry_at: None,
+            landed_sha: None,
+            landed_at: None,
             touches: Vec::new(),
+            model: None,
+            model_reason: None,
+            session: None,
+            paused: false,
+            by_hand: false,
         }
     }
 
@@ -591,6 +620,45 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_and_paused_round_trip_and_an_old_task_loads() {
+        let mut t = Task::new("p", "t", "", Column::Ready, 1.0);
+        let v = serde_json::to_value(&t).unwrap();
+        assert!(v.get("session").is_none());
+        assert!(v.get("paused").is_none());
+        t.session = Some("s-1".into());
+        t.paused = true;
+        let back: Task = serde_json::from_value(serde_json::to_value(&t).unwrap()).unwrap();
+        assert_eq!(back.session.as_deref(), Some("s-1"));
+        assert!(back.paused);
+        let mut old = serde_json::to_value(Task::new("p", "t", "", Column::Ready, 1.0)).unwrap();
+        old.as_object_mut().unwrap().remove("session");
+        old.as_object_mut().unwrap().remove("paused");
+        let old: Task = serde_json::from_value(old).unwrap();
+        assert_eq!(old.session, None);
+        assert!(!old.paused);
+    }
+
+    #[test]
+    fn landed_fields_round_trip_and_are_omitted_when_absent() {
+        let mut t = Task::new("p", "t", "", Column::Done, 1.0);
+        let v = serde_json::to_value(&t).unwrap();
+        assert!(v.get("landedSha").is_none());
+        assert!(v.get("landedAt").is_none());
+        let back: Task = serde_json::from_value(v).unwrap();
+        assert_eq!(back.landed_sha, None);
+        assert_eq!(back.landed_at, None);
+
+        t.landed_sha = Some("abc123".into());
+        t.landed_at = Some(42);
+        let v = serde_json::to_value(&t).unwrap();
+        assert_eq!(v["landedSha"], "abc123");
+        assert_eq!(v["landedAt"], 42);
+        let back: Task = serde_json::from_value(v).unwrap();
+        assert_eq!(back.landed_sha.as_deref(), Some("abc123"));
+        assert_eq!(back.landed_at, Some(42));
+    }
 
     #[test]
     fn saves_lists_and_deletes_tasks_in_order() {

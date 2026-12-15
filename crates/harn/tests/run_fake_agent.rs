@@ -279,3 +279,231 @@ fn sandbox_reaches_the_agent_as_settings() {
         "{all}"
     );
 }
+
+/// A `docker` on PATH that records what it is asked and, for `exec`, runs
+/// the command on the host (in `-w`, with the `-e` variables).
+fn fake_docker(dir: &Path) -> std::path::PathBuf {
+    let bin = dir.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let docker = bin.join("docker");
+    std::fs::write(
+        &docker,
+        "#!/bin/sh\n\
+         if [ \"$1\" = exec ]; then\n\
+           shift\n\
+           while [ $# -gt 0 ]; do\n\
+             case \"$1\" in\n\
+               -w) cd \"$2\" || exit 1; shift 2 ;;\n\
+               -e) export \"$2\"; shift 2 ;;\n\
+               *) break ;;\n\
+             esac\n\
+           done\n\
+           shift\n\
+           echo \"exec $1 $3\" | head -n 1 >> \"$DOCKER_LOG\"\n\
+           exec \"$@\"\n\
+         fi\n\
+         echo \"$1\" >> \"$DOCKER_LOG\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+fn path_with(bin: &Path) -> String {
+    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap())
+}
+
+const FIXING_AGENT: &str = "#!/bin/sh\necho fixed > done.txt\n";
+
+#[test]
+fn env_runs_the_agent_and_checks_through_docker_in_order() {
+    let d = setup(&format!("{FIXING_AGENT}echo '{RESULT}'\n"));
+    let repo = d.path().join("repo");
+    let toml = std::fs::read_to_string(repo.join("harn.toml")).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!("fixes = []\n{toml}\n[env]\nimage = \"img:1\"\n"),
+    )
+    .unwrap();
+    sh(&repo, "git commit -qam env");
+    let bin = fake_docker(d.path());
+    let log = d.path().join("docker.log");
+    let out = Command::new(env!("CARGO_BIN_EXE_harn"))
+        .args(["run", "make done.txt say fixed"])
+        .current_dir(&repo)
+        .env("PATH", path_with(&bin))
+        .env("DOCKER_LOG", &log)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let at = |pred: &dyn Fn(&str) -> bool| lines.iter().position(|l| pred(l)).unwrap();
+    let start = at(&|l| l == "run");
+    let agent = at(&|l| l.starts_with("exec ") && l.contains("fake-agent"));
+    let check = at(&|l| l.starts_with("exec sh grep -q fixed"));
+    let last = lines.len() - 1;
+    assert!(start < agent && agent < check && check < last, "{lines:?}");
+    assert_eq!(lines[last], "rm", "{lines:?}");
+}
+
+#[test]
+fn without_env_docker_is_never_called() {
+    let d = setup(&format!("{FIXING_AGENT}echo '{RESULT}'\n"));
+    let repo = d.path().join("repo");
+    let bin = fake_docker(d.path());
+    let log = d.path().join("docker.log");
+    let out = Command::new(env!("CARGO_BIN_EXE_harn"))
+        .args(["run", "make done.txt say fixed"])
+        .current_dir(&repo)
+        .env("PATH", path_with(&bin))
+        .env("DOCKER_LOG", &log)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!log.exists());
+}
+
+#[test]
+fn project_memory_reaches_the_agent_prompt() {
+    let d = setup(&format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_LOG\"\necho fixed > done.txt\necho '{RESULT}'\n"
+    ));
+    let repo = d.path().join("repo");
+    std::fs::create_dir_all(repo.join(".harn")).unwrap();
+    std::fs::write(
+        repo.join(".harn/memory.md"),
+        "- [command] always run the zebra-lint before checks <!-- id=a1 hits=1 t=1 -->\n",
+    )
+    .unwrap();
+    let log = d.path().join("agent.log");
+    let out = Command::new(env!("CARGO_BIN_EXE_harn"))
+        .args(["run", "make done.txt say fixed"])
+        .current_dir(&repo)
+        .env("FAKE_LOG", &log)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let prompt = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        prompt.contains("<file path=\".harn/memory.md\">"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("- [command] always run the zebra-lint before checks"),
+        "{prompt}"
+    );
+}
+
+#[test]
+fn retrieval_puts_the_file_the_task_is_about_in_the_context_and_the_log() {
+    let d = setup(&format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_LOG\"\necho fixed > done.txt\necho '{RESULT}'\n"
+    ));
+    let repo = d.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join("src/ledger.rs"),
+        "// reconcile invoices against payments\npub fn reconcile(invoices: &[u32]) -> u32 {\n    invoices.iter().sum()\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/colors.rs"),
+        "pub fn palette() -> Vec<&'static str> {\n    vec![\"red\", \"green\"]\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/network.rs"),
+        "pub fn connect(host: &str) -> bool {\n    !host.is_empty()\n}\n",
+    )
+    .unwrap();
+    sh(&repo, "git add -A && git commit -qm files");
+    let log = d.path().join("agent.log");
+    let out = Command::new(env!("CARGO_BIN_EXE_harn"))
+        .args(["run", "make the reconcile of invoices handle empty input"])
+        .current_dir(&repo)
+        .env("FAKE_LOG", &log)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let runs = sh(&repo, "cat .harn/runs/*.jsonl");
+    let start: serde_json::Value = runs
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|e| e["event"] == "run_start")
+        .unwrap();
+    let retrieved = start["retrieved"].as_array().unwrap();
+    assert_eq!(retrieved[0]["path"], "src/ledger.rs", "{retrieved:?}");
+    assert!(retrieved[0]["score"].as_f64().unwrap() > 0.0);
+    assert!(!retrieved[0]["why"].as_str().unwrap().is_empty());
+    assert!(retrieved.iter().all(|r| r["path"] != "src/colors.rs"));
+    let prompt = std::fs::read_to_string(&log).unwrap();
+    assert!(prompt.contains("<file path=\"src/ledger.rs\">"), "{prompt}");
+}
+
+#[test]
+fn a_retry_after_failed_checks_runs_on_the_heavy_model_and_logs_why() {
+    let d = setup(&format!(
+        "#!/bin/sh\nprintf '%s\\n---\\n' \"$*\" >> \"$FAKE_LOG\"\n\
+         case \"$*\" in *--resume*) echo fixed > done.txt ;; *) echo broken > done.txt ;; esac\n\
+         echo '{RESULT}'\n"
+    ));
+    let repo = d.path().join("repo");
+    let toml = std::fs::read_to_string(repo.join("harn.toml")).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!("{toml}\n[models]\nlight = \"tier-light\"\nstandard = \"tier-standard\"\nheavy = \"tier-heavy\"\n"),
+    )
+    .unwrap();
+    sh(&repo, "git commit -qam models");
+    let log = d.path().join("agent.log");
+    let out = Command::new(env!("CARGO_BIN_EXE_harn"))
+        .args(["run", "make done.txt say fixed"])
+        .current_dir(&repo)
+        .env("FAKE_LOG", &log)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let calls: Vec<&str> = calls.split("---\n").filter(|c| !c.is_empty()).collect();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].contains("--model tier-standard"), "{}", calls[0]);
+    assert!(calls[1].contains("--model tier-heavy"), "{}", calls[1]);
+
+    let runs = sh(&repo, "cat .harn/runs/*.jsonl");
+    let events: Vec<serde_json::Value> = runs
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .filter(|e: &serde_json::Value| e["event"] == "attempt")
+        .collect();
+    assert_eq!(events[0]["model"]["model_tier"], "standard");
+    assert_eq!(events[1]["model"]["model"], "tier-heavy");
+    assert_eq!(events[1]["model"]["model_tier"], "heavy");
+    assert_eq!(
+        events[1]["model"]["model_reason"],
+        "heavy: attempt 2 failed checks"
+    );
+}

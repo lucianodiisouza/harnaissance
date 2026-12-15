@@ -213,6 +213,32 @@ pub fn hash_object_batch(root: &Path, paths: &[PathBuf]) -> Result<HashMap<PathB
         .collect())
 }
 
+/// Creates `dir` if needed and runs `git init -b main` in it.
+pub fn init(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    git(dir, &["init", "-q", "-b", "main"])?;
+    Ok(())
+}
+
+/// Stages everything and makes the first commit, with a fallback identity
+/// so it works where git has no global `user.name`/`user.email`. A real
+/// configured identity wins. Returns the commit hash.
+pub fn first_commit(dir: &Path, message: &str) -> Result<String> {
+    git(dir, &["add", "-A"])?;
+    let name = git(dir, &["config", "user.name"]).unwrap_or_default();
+    let email = git(dir, &["config", "user.email"]).unwrap_or_default();
+    let mut args: Vec<&str> = Vec::new();
+    if name.is_empty() {
+        args.extend(["-c", "user.name=harn"]);
+    }
+    if email.is_empty() {
+        args.extend(["-c", "user.email=harn@localhost"]);
+    }
+    args.extend(["commit", "-q", "--allow-empty", "-m", message]);
+    git(dir, &args)?;
+    head(dir)
+}
+
 /// Stages everything and commits. Returns the new commit hash.
 pub fn commit_all(dir: &Path, message: &str) -> Result<String> {
     git(dir, &["add", "-A"])?;
@@ -222,10 +248,18 @@ pub fn commit_all(dir: &Path, message: &str) -> Result<String> {
 
 /// `git diff --stat` and the full patch of `branch` against `base`.
 pub fn diff(root: &Path, base: &str, branch: &str) -> Result<(String, String)> {
-    let range = format!("{base}..{branch}");
+    // Three dots: against the merge base, so main moving on never reads as the
+    // branch deleting main's newer work.
+    let range = format!("{base}...{branch}");
     let stat = git(root, &["diff", "--stat", &range])?;
     let patch = git(root, &["diff", &range])?;
     Ok((stat, patch))
+}
+
+/// Pushes `branch` to `origin`, creating or updating the remote branch.
+pub fn push(dir: &Path, branch: &str) -> Result<()> {
+    git(dir, &["push", "-u", "origin", branch])?;
+    Ok(())
 }
 
 /// Merges `branch` into the branch checked out at `root`: fast-forward when
@@ -260,6 +294,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn init_makes_a_repo_on_main_with_one_commit() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("a").join("b");
+        init(&dir).unwrap();
+        std::fs::write(dir.join("README.md"), "# b\n").unwrap();
+        first_commit(&dir, "Initial commit").unwrap();
+        assert_eq!(
+            git(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap(),
+            "main"
+        );
+        assert_eq!(git(&dir, &["rev-list", "--count", "HEAD"]).unwrap(), "1");
+    }
+
+    #[test]
     fn creates_worktree_on_new_branch_and_avoids_collisions() {
         let repo = temp_repo();
         let root = repo_root(repo.path()).unwrap();
@@ -289,6 +337,25 @@ pub(crate) mod tests {
         assert_eq!(new_head, head(&wt.path).unwrap(), "fast-forward");
         assert!(root.join("new.txt").exists());
         remove_worktree(&root, &wt).unwrap();
+    }
+
+    #[test]
+    fn diff_ignores_work_main_gained_after_the_branch_was_cut() {
+        let repo = temp_repo();
+        let root = repo_root(repo.path()).unwrap();
+        let base = head(&root).unwrap();
+        let wt = create_worktree(&root, "edit", &base).unwrap();
+        std::fs::write(wt.path.join("mine.txt"), "mine\n").unwrap();
+        commit_all(&wt.path, "mine").unwrap();
+        std::fs::write(root.join("newer.txt"), "newer\n").unwrap();
+        commit_all(&root, "main moves on").unwrap();
+        let (stat, patch) = diff(&root, "main", &wt.branch).unwrap();
+        assert!(stat.contains("mine.txt"));
+        assert!(patch.contains("+mine"));
+        assert!(
+            !patch.contains("newer"),
+            "main's newer work is not in the diff"
+        );
     }
 
     #[test]
@@ -391,6 +458,28 @@ pub(crate) mod tests {
             .collect();
         let branches: HashSet<_> = worktrees.iter().map(|w| w.branch.clone()).collect();
         assert_eq!(branches.len(), 16, "every branch is distinct");
+    }
+
+    #[test]
+    fn push_sends_the_branch_to_origin() {
+        let repo = temp_repo();
+        let root = repo_root(repo.path()).unwrap();
+        let origin = tempfile::tempdir().unwrap();
+        git(origin.path(), &["init", "-q", "--bare"]).unwrap();
+        git(
+            &root,
+            &["remote", "add", "origin", &origin.path().to_string_lossy()],
+        )
+        .unwrap();
+        let base = head(&root).unwrap();
+        let wt = create_worktree(&root, "ship", &base).unwrap();
+        std::fs::write(wt.path.join("new.txt"), "x\n").unwrap();
+        commit_all(&wt.path, "add new").unwrap();
+
+        push(&wt.path, &wt.branch).unwrap();
+
+        let remote_branches = git(&root, &["ls-remote", "--heads", "origin"]).unwrap();
+        assert!(remote_branches.contains(&wt.branch));
     }
 
     #[test]

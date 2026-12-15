@@ -28,6 +28,61 @@ pub struct FileEntry {
     pub bytes: u64,
     pub lines: usize,
     pub symbols: Vec<Symbol>,
+    /// Lowercased term counts (path, symbol names, identifiers, comments) for
+    /// retrieval. Absent in old indexes; `update` fills them in.
+    #[serde(default)]
+    pub terms: Vec<(String, u32)>,
+}
+
+/// Splits text into lowercased terms on non-alphanumeric characters,
+/// snake_case and camelCase boundaries (`HTTPServer` -> `http`, `server`).
+pub fn tokens(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for word in text.split(|c: char| !c.is_alphanumeric()) {
+        let chars: Vec<char> = word.chars().collect();
+        let mut start = 0;
+        for i in 1..chars.len() {
+            let prev = chars[i - 1];
+            let cur = chars[i];
+            let boundary = (prev.is_lowercase() && cur.is_uppercase())
+                || (prev.is_alphabetic() != cur.is_alphabetic())
+                || (prev.is_uppercase()
+                    && cur.is_uppercase()
+                    && chars.get(i + 1).is_some_and(|n| n.is_lowercase()));
+            if boundary {
+                out.push(chars[start..i].iter().collect::<String>().to_lowercase());
+                start = i;
+            }
+        }
+        if start < chars.len() {
+            out.push(chars[start..].iter().collect::<String>().to_lowercase());
+        }
+    }
+    out
+}
+
+/// Most distinct terms kept per file.
+const MAX_TERMS: usize = 400;
+
+/// Term counts for one file: path segments and symbol names weigh 3, other
+/// identifiers and comment words 1. Sorted by count, then term.
+fn file_terms(path: &Path, symbols: &[Symbol], content: &str) -> Vec<(String, u32)> {
+    let mut counts: HashMap<String, u32> = HashMap::new();
+    for t in tokens(&path.to_string_lossy()) {
+        *counts.entry(t).or_default() += 3;
+    }
+    for s in symbols {
+        for t in tokens(&s.name) {
+            *counts.entry(t).or_default() += 3;
+        }
+    }
+    for t in tokens(content) {
+        *counts.entry(t).or_default() += 1;
+    }
+    let mut v: Vec<(String, u32)> = counts.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    v.truncate(MAX_TERMS);
+    v
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -146,7 +201,7 @@ pub fn update(root: &Path) -> Result<(Index, Stats)> {
     for p in &candidates {
         let Some(hash) = hashes.get(p) else { continue };
         if let Some(entry) = existing.remove(p) {
-            if entry.hash == *hash {
+            if entry.hash == *hash && !entry.terms.is_empty() {
                 stats.symbols += entry.symbols.len();
                 files.push(entry);
                 continue;
@@ -162,12 +217,14 @@ pub fn update(root: &Path) -> Result<(Index, Stats)> {
         let symbols = extract_symbols(p, &content);
         stats.reread += 1;
         stats.symbols += symbols.len();
+        let terms = file_terms(p, &symbols, &content);
         files.push(FileEntry {
             path: p.clone(),
             hash: hash.clone(),
             bytes: bytes.len() as u64,
             lines: content.lines().count(),
             symbols,
+            terms,
         });
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
@@ -423,7 +480,44 @@ mod tests {
             bytes: 0,
             lines,
             symbols,
+            terms: Vec::new(),
         }
+    }
+
+    #[test]
+    fn tokens_split_snake_and_camel_case() {
+        assert_eq!(tokens("parse_HTTPServer2 fooBar"), {
+            let v: Vec<String> = ["parse", "http", "server", "2", "foo", "bar"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            v
+        });
+    }
+
+    #[test]
+    fn an_old_index_without_terms_loads_and_update_fills_them_in() {
+        let repo = temp_repo();
+        let root = repo_root(repo.path()).unwrap();
+        std::fs::write(root.join("a.rs"), "fn alpha_beta() {}\n").unwrap();
+        commit_all(&root, "add a").unwrap();
+        let (index, _) = update(&root).unwrap();
+        assert!(!index.files[0].terms.is_empty());
+
+        let mut json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(index_path(&root)).unwrap()).unwrap();
+        for f in json["files"].as_array_mut().unwrap() {
+            f.as_object_mut().unwrap().remove("terms");
+        }
+        std::fs::write(index_path(&root), json.to_string()).unwrap();
+        let old = load(&root).unwrap();
+        assert!(old.files.iter().all(|f| f.terms.is_empty()));
+
+        let (filled, first) = update(&root).unwrap();
+        assert_eq!(first.reread, filled.files.len());
+        assert!(filled.files.iter().all(|f| !f.terms.is_empty()));
+        let (_, second) = update(&root).unwrap();
+        assert_eq!(second.reread, 0);
     }
 
     fn sym(kind: &str, name: &str) -> Symbol {

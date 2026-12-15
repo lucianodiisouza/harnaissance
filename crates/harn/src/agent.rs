@@ -8,14 +8,16 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::{AgentConfig, AgentKind};
+use crate::config::{AgentConfig, AgentKind, Approver};
 
 /// What one `claude -p` call reported.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -54,6 +56,10 @@ pub struct AgentResult {
     /// `auto` classifier (haiku) silently starts in `default` instead.
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
+    /// Set when a queued [`Steer`] message stopped this call at a turn
+    /// boundary: the next call resumes `session_id` with it as the prompt.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub steered: Option<String>,
 }
 
 /// One refused tool call, as the CLI's `result` event lists it.
@@ -121,6 +127,8 @@ pub struct Collector {
     pub classifier_denials: Vec<Denial>,
     /// From the `system`/`init` event.
     pub permission_mode: Option<String>,
+    /// From the `system`/`init` event.
+    pub session_id: Option<String>,
 }
 
 impl Collector {
@@ -199,7 +207,8 @@ impl Collector {
     }
 
     pub fn set_rate_limit(&mut self, rate_limit: RateLimit) {
-        *RATE_LIMIT.lock().unwrap() = Some(rate_limit.clone());
+        let key = rate_limit.kind.clone().unwrap_or_else(|| "unknown".into());
+        RATE_LIMITS.lock().unwrap().insert(key, rate_limit.clone());
         self.rate_limit = Some(rate_limit);
     }
 }
@@ -220,6 +229,39 @@ pub trait Adapter {
     /// process exited successfully, for a CLI with no event stream to
     /// collect from (`push`/`feed` are not called for it).
     fn parse(&self, stdout: &str, exit_ok: bool) -> Result<AgentResult>;
+    /// The arguments that set reasoning effort to `level`, or `None` when
+    /// this CLI has no such setting (the value is then ignored).
+    fn effort_args(&self, _level: &str) -> Option<Vec<String>> {
+        None
+    }
+    /// Whether this CLI is given `allowed_tools` and enforces it.
+    fn allows_tools(&self) -> bool {
+        false
+    }
+}
+
+/// A note for the run log when `cfg` sets an effort the adapter cannot pass.
+pub fn effort_note(adapter: &dyn Adapter, cfg: &AgentConfig) -> Option<String> {
+    let level = cfg.effort.as_deref()?;
+    if adapter.effort_args(level).is_some() {
+        return None;
+    }
+    Some(format!(
+        "effort = \"{level}\" is ignored: {} has no effort setting",
+        cfg.command
+    ))
+}
+
+/// A note for the run log when `cfg` sets `allowed_tools` the adapter cannot
+/// pass: the agent then runs with only its permission mode to limit it.
+pub fn allowed_tools_note(adapter: &dyn Adapter, cfg: &AgentConfig) -> Option<String> {
+    if cfg.allowed_tools.is_empty() || adapter.allows_tools() {
+        return None;
+    }
+    Some(format!(
+        "allowed_tools is ignored: {} has no allow list, so permission_mode \"{}\" alone limits what it may run",
+        cfg.command, cfg.permission_mode
+    ))
 }
 
 /// The adapter for this project's configured agent.
@@ -238,6 +280,9 @@ impl Adapter for ClaudeAdapter {
     fn args(&self, cfg: &AgentConfig, req: &Request) -> Vec<String> {
         claude_args(cfg, req)
     }
+    fn allows_tools(&self) -> bool {
+        true
+    }
 
     fn push(&self, collector: &mut Collector, event: &Value) {
         match event["type"].as_str() {
@@ -245,6 +290,7 @@ impl Adapter for ClaudeAdapter {
             Some("user") => push_user(collector, event),
             Some("system") if event["subtype"] == "init" => {
                 collector.permission_mode = event["permissionMode"].as_str().map(String::from);
+                collector.session_id = event["session_id"].as_str().map(String::from);
             }
             Some("result") => {
                 if let Ok(r) = serde_json::from_value::<AgentResult>(event.clone()) {
@@ -267,6 +313,10 @@ impl Adapter for ClaudeAdapter {
 
     fn parse(&self, stdout: &str, _exit_ok: bool) -> Result<AgentResult> {
         parse(stdout)
+    }
+
+    fn effort_args(&self, level: &str) -> Option<Vec<String>> {
+        Some(vec!["--effort".into(), level.into()])
     }
 }
 
@@ -291,6 +341,9 @@ impl Adapter for CodexAdapter {
         });
         if let Some(m) = &cfg.model {
             a.extend(["--model".into(), m.clone()]);
+        }
+        if let Some(e) = cfg.effort.as_deref().and_then(|l| self.effort_args(l)) {
+            a.extend(e);
         }
         a.extend(cfg.extra_args.iter().cloned());
         // Codex exec has no flag for extra system instructions, so they are
@@ -317,6 +370,14 @@ impl Adapter for CodexAdapter {
             total_cost_usd: 0.0,
             ..Default::default()
         })
+    }
+
+    /// Codex takes effort as a config override (`-c model_reasoning_effort=...`).
+    fn effort_args(&self, level: &str) -> Option<Vec<String>> {
+        Some(vec![
+            "-c".into(),
+            format!("model_reasoning_effort=\"{level}\""),
+        ])
     }
 }
 
@@ -363,6 +424,10 @@ impl Adapter for AgyAdapter {
             Some("init") => {
                 collector.permission_mode =
                     event["init"]["permission_mode"].as_str().map(String::from);
+                collector.session_id = event["conversation_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
             }
             Some("step_update") => {
                 let su = &event["step_update"];
@@ -536,12 +601,208 @@ impl Usage {
     }
 }
 
+/// A handle to stop a running call: clones share one flag. Setting it makes
+/// the agent loop and any running check kill their process group.
+#[derive(Debug, Clone, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// A message for a running agent, delivered at its next turn: when a tool call
+/// has just finished, the agent is stopped and the next call resumes the same
+/// session with the message as its prompt. Clones share one slot. It also
+/// carries the session id: given at the start for a resumed run, and set as
+/// soon as the agent's init event prints it.
+#[derive(Clone, Default)]
+pub struct Steer(Arc<SteerInner>);
+
+type OnDeliver = Box<dyn Fn(&str) + Send + Sync>;
+
+#[derive(Default)]
+struct SteerInner {
+    state: Mutex<SteerState>,
+    steerable: bool,
+    on_deliver: Option<OnDeliver>,
+}
+
+#[derive(Default)]
+struct SteerState {
+    message: Option<String>,
+    session: Option<String>,
+}
+
+impl Steer {
+    /// `steerable` is false for agents that cannot resume a session; their
+    /// messages stay in the slot for the caller to fall back on. `on_deliver`
+    /// runs with the text once it was handed to the agent.
+    pub fn new(session: Option<String>, steerable: bool, on_deliver: Option<OnDeliver>) -> Self {
+        Self(Arc::new(SteerInner {
+            state: Mutex::new(SteerState {
+                message: None,
+                session,
+            }),
+            steerable,
+            on_deliver,
+        }))
+    }
+
+    pub fn steerable(&self) -> bool {
+        self.0.steerable
+    }
+
+    /// Queues `text` after any message still waiting.
+    pub fn send(&self, text: &str) {
+        let mut st = self.0.state.lock().unwrap();
+        st.message = Some(match st.message.take() {
+            Some(old) => format!("{old}\n\n{text}"),
+            None => text.to_string(),
+        });
+    }
+
+    /// The message nobody took, leaving the slot empty.
+    pub fn take_unsent(&self) -> Option<String> {
+        self.0.state.lock().unwrap().message.take()
+    }
+
+    pub fn session(&self) -> Option<String> {
+        self.0.state.lock().unwrap().session.clone()
+    }
+
+    fn set_session(&self, id: &str) {
+        self.0.state.lock().unwrap().session = Some(id.to_string());
+    }
+
+    /// The waiting message, if the session is known and can be resumed.
+    fn deliver(&self) -> Option<String> {
+        if !self.0.steerable {
+            return None;
+        }
+        let msg = self.0.state.lock().unwrap().message.take()?;
+        if let Some(f) = &self.0.on_deliver {
+            f(&msg);
+        }
+        Some(msg)
+    }
+}
+
+/// True when `event` is a `user` event carrying a tool result: a tool call
+/// just ended.
+fn ends_tool_call(event: &Value) -> bool {
+    event["type"] == "user"
+        && event["message"]["content"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|b| b["type"] == "tool_result"))
+}
+
+/// Makes `cmd` the leader of its own process group (Unix), so a cancel can
+/// end its descendants too.
+pub fn own_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
+/// Kills `child`, and its whole process group when it leads one.
+pub fn kill_tree(child: &mut Child, grouped: bool) {
+    #[cfg(unix)]
+    if grouped {
+        let _ = Command::new("sh")
+            .arg("-c")
+            .arg(format!("kill -KILL -- -{}", child.id()))
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(unix))]
+    let _ = grouped;
+    let _ = child.kill();
+}
+
 pub struct Request<'a> {
     pub prompt: &'a str,
     /// Appended to Claude Code's own system prompt.
     pub system: &'a str,
     /// Continue this session instead of starting a new one (retries).
     pub resume: Option<&'a str>,
+    /// Set for attempts the approver takes part in (see [`ApproverRun`]).
+    pub approver: Option<ApproverRun<'a>>,
+}
+
+/// What the approver hook needs for one agent call.
+#[derive(Debug, Clone, Copy)]
+pub struct ApproverRun<'a> {
+    /// The card's title and a slice of its spec; never tool output.
+    pub task: &'a str,
+    /// File the hook appends its decisions to.
+    pub log: &'a Path,
+}
+
+/// The shell command Claude Code runs for the `PermissionRequest` hook: this
+/// very binary, so there is nothing else to install.
+fn hook_command() -> String {
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "harn".into());
+    let plain = exe
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-+:@".contains(c));
+    let exe = if plain {
+        exe
+    } else {
+        format!("'{}'", exe.replace('\'', "'\\''"))
+    };
+    format!("{exe} hook permission")
+}
+
+/// Whether this call has the approver hook.
+fn approver_on(cfg: &AgentConfig, req: &Request) -> bool {
+    // The hook is this binary, which a container does not have.
+    cfg.approver == Approver::Jev && req.approver.is_some() && cfg.container.is_none()
+}
+
+/// Whether Claude Code's own sandbox is turned on: asked for, startable, and
+/// not redundant (a container is already the boundary).
+fn sandbox_on(cfg: &AgentConfig) -> bool {
+    cfg.sandbox && cfg.container.is_none() && sandbox_unavailable().is_none()
+}
+
+/// The program and arguments that start the agent: the CLI itself, or
+/// `docker exec ...` running it in the card's container with `cfg.env`.
+fn agent_command(cfg: &AgentConfig, req: &Request) -> (String, Vec<String>) {
+    let args = adapter_for(cfg.kind).args(cfg, req);
+    match &cfg.container {
+        None => (cfg.command.clone(), args),
+        Some(c) => {
+            let envs: Vec<(String, String)> = cfg
+                .env
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let mut a = crate::container::exec_args(c, &envs, &cfg.command, &args);
+            // Provider keys go by name (`-e NAME`): the value comes from
+            // docker's own environment (see `run_events`), not the argv.
+            let at = 3 + 2 * envs.len();
+            for (i, k) in cfg.provider_env.0.keys().enumerate() {
+                a.splice(at + 2 * i..at + 2 * i, ["-e".to_string(), k.clone()]);
+            }
+            ("docker".into(), a)
+        }
+    }
 }
 
 /// The argument list for `claude`, without the program name.
@@ -564,14 +825,35 @@ fn claude_args(cfg: &AgentConfig, req: &Request) -> Vec<String> {
     if let Some(m) = &cfg.model {
         a.extend(["--model".into(), m.clone()]);
     }
+    if let Some(e) = cfg
+        .effort
+        .as_deref()
+        .and_then(|l| ClaudeAdapter.effort_args(l))
+    {
+        a.extend(e);
+    }
     if let Some(id) = req.resume {
         a.extend(["--resume".into(), id.into()]);
     }
     if !req.system.is_empty() {
         a.extend(["--append-system-prompt".into(), req.system.into()]);
     }
-    if cfg.sandbox && sandbox_unavailable().is_none() {
-        a.extend(["--settings".into(), sandbox_settings().to_string()]);
+    let sandboxed = sandbox_on(cfg);
+    let hooked = approver_on(cfg, req);
+    if sandboxed || hooked {
+        let mut settings = if sandboxed {
+            sandbox_settings()
+        } else {
+            serde_json::json!({})
+        };
+        if hooked {
+            settings["hooks"] = serde_json::json!({
+                "PermissionRequest": [{
+                    "hooks": [{ "type": "command", "command": hook_command(), "timeout": 20 }]
+                }]
+            });
+        }
+        a.extend(["--settings".into(), settings.to_string()]);
     }
     a.extend(cfg.extra_args.iter().cloned());
     a.extend(["-p".into(), req.prompt.into()]);
@@ -697,7 +979,10 @@ pub struct RateLimit {
     pub at: u64,
 }
 
-static RATE_LIMIT: std::sync::Mutex<Option<RateLimit>> = std::sync::Mutex::new(None);
+/// The latest observation per window kind ("five_hour", "seven_day", ...), so
+/// an event for one window never overwrites what was last seen for another.
+static RATE_LIMITS: std::sync::LazyLock<std::sync::Mutex<HashMap<String, RateLimit>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 impl RateLimit {
     pub fn parse(info: &Value, now: u64) -> Option<Self> {
@@ -728,12 +1013,23 @@ impl RateLimit {
 }
 
 /// The last `rate_limit_event` any agent call printed, while it still matters.
+/// Windows are tracked separately (see [`RATE_LIMITS`]); this picks the most
+/// recently observed one still worth showing, for callers that only want one.
 pub fn rate_limit(now: u64) -> Option<RateLimit> {
-    RATE_LIMIT
+    RATE_LIMITS
         .lock()
         .unwrap()
-        .clone()
+        .values()
         .filter(|r| r.worth_showing(now))
+        .max_by_key(|r| r.at)
+        .cloned()
+}
+
+/// Every window's last observation, regardless of whether it is still worth
+/// showing: callers that decide per-window (like finish mode) need the raw
+/// data, including a reset that has already passed.
+pub fn rate_limits() -> Vec<RateLimit> {
+    RATE_LIMITS.lock().unwrap().values().cloned().collect()
 }
 
 /// An agent call stopped by the plan's limit, as an error a caller can tell
@@ -893,14 +1189,47 @@ pub fn run(
     req: &Request,
     on_feed: &mut dyn FnMut(&str),
 ) -> Result<AgentResult> {
+    run_cancel(dir, cfg, req, on_feed, None)
+}
+
+/// [`run`] that also stops, killing the agent's process group, once `cancel`
+/// is set.
+pub fn run_cancel(
+    dir: &Path,
+    cfg: &AgentConfig,
+    req: &Request,
+    on_feed: &mut dyn FnMut(&str),
+    cancel: Option<&Cancel>,
+) -> Result<AgentResult> {
+    run_steered(dir, cfg, req, on_feed, cancel, None)
+}
+
+/// [`run_cancel`] that also hands a message from `steer` to the agent at its
+/// next turn: the call ends early with `AgentResult::steered` set.
+pub fn run_steered(
+    dir: &Path,
+    cfg: &AgentConfig,
+    req: &Request,
+    on_feed: &mut dyn FnMut(&str),
+    cancel: Option<&Cancel>,
+    steer: Option<&Steer>,
+) -> Result<AgentResult> {
     let min = |m: u64| Duration::from_secs(m * 60);
-    run_limited(
+    let adapter = adapter_for(cfg.kind);
+    let mut on_event = |event: &Value| {
+        for l in adapter.feed(event) {
+            on_feed(&l);
+        }
+    };
+    run_events(
         dir,
         cfg,
         req,
-        on_feed,
+        &mut on_event,
         min(cfg.timeout_minutes),
         min(cfg.idle_minutes),
+        cancel,
+        steer,
     )
 }
 
@@ -927,7 +1256,7 @@ pub fn run_limited(
             on_feed(&l);
         }
     };
-    run_events(dir, cfg, req, &mut on_event, total, idle)
+    run_events(dir, cfg, req, &mut on_event, total, idle, None, None)
 }
 
 /// Like [`run`], handing over every `stream-json` event as it arrives
@@ -946,6 +1275,8 @@ pub fn run_streaming(
         on_event,
         min(cfg.timeout_minutes),
         min(cfg.idle_minutes),
+        None,
+        None,
     )
 }
 
@@ -987,6 +1318,7 @@ impl Draft {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_events(
     dir: &Path,
     cfg: &AgentConfig,
@@ -994,27 +1326,47 @@ fn run_events(
     on_event: &mut dyn FnMut(&Value),
     total: Duration,
     idle: Duration,
+    cancel: Option<&Cancel>,
+    steer: Option<&Steer>,
 ) -> Result<AgentResult> {
     let start = Instant::now();
     let adapter = adapter_for(cfg.kind);
-    let mut cmd = Command::new(&cfg.command);
-    for var in inherited_session_vars(std::env::vars(), &cfg.keep_env) {
-        cmd.env_remove(var);
+    let (program, args) = agent_command(cfg, req);
+    let mut cmd = Command::new(&program);
+    // In a container, `docker exec` passes `cfg.env` itself and the parent's
+    // session variables never get in.
+    if cfg.container.is_none() {
+        for var in inherited_session_vars(std::env::vars(), &cfg.keep_env) {
+            cmd.env_remove(var);
+        }
+        cmd.envs(&cfg.env);
     }
-    cmd.envs(&cfg.env);
+    // The chosen provider's key, for this call only; `docker exec -e NAME`
+    // reads it from here too.
+    cmd.envs(&cfg.provider_env.0);
+    if let (true, Some(run)) = (approver_on(cfg, req), &req.approver) {
+        // The API key is not set here: the hook reads it from the
+        // environment harn already has, or the key file.
+        cmd.env("HARN_APPROVER", cfg.approver.as_str())
+            .env(
+                "HARN_APPROVER_THRESHOLD",
+                cfg.approver_threshold.to_string(),
+            )
+            .env("HARN_APPROVER_TASK", run.task)
+            .env("HARN_APPROVER_LOG", run.log);
+    }
+    let grouped = cancel.is_some() || steer.is_some();
+    if grouped {
+        own_group(&mut cmd);
+    }
     let mut child = cmd
-        .args(adapter.args(cfg, req))
+        .args(args)
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .with_context(|| {
-            format!(
-                "failed to start `{}`; is it installed and on PATH?",
-                cfg.command
-            )
-        })?;
+        .with_context(|| format!("failed to start `{program}`; is it installed and on PATH?"))?;
     let mut collector = Collector::default();
     let stdout = child.stdout.take().context("agent stdout")?;
     // Lines come from a reader thread so a silent or runaway agent can be
@@ -1031,11 +1383,17 @@ fn run_events(
     let mut last = Instant::now();
     let mut killed = None;
     let streams_json = matches!(cfg.kind, AgentKind::Claude | AgentKind::Agy);
+    let mut steered = None;
     // Codex prints plain text, not `stream-json` events: there is nothing to
     // feed the collector or `on_event`, so its lines are just kept for the
     // final result.
     let mut raw_output = String::new();
     loop {
+        if cancel.is_some_and(Cancel::is_set) {
+            kill_tree(&mut child, grouped);
+            killed = Some("stopped by you".to_string());
+            break;
+        }
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(line) => {
                 last = Instant::now();
@@ -1049,6 +1407,16 @@ fn run_events(
                 };
                 collector.push(adapter.as_ref(), &event);
                 on_event(&event);
+                if let (Some(st), Some(id)) = (steer, collector.session_id.as_deref()) {
+                    st.set_session(id);
+                    if ends_tool_call(&event) {
+                        if let Some(msg) = st.deliver() {
+                            kill_tree(&mut child, grouped);
+                            steered = Some(msg);
+                            break;
+                        }
+                    }
+                }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -1060,7 +1428,7 @@ fn run_events(
                     None
                 };
                 if why.is_some() {
-                    let _ = child.kill();
+                    kill_tree(&mut child, grouped);
                     killed = why;
                     break;
                 }
@@ -1068,6 +1436,14 @@ fn run_events(
         }
     }
     let status = child.wait()?;
+    if let Some(msg) = steered {
+        let mut res = collector.result.take().unwrap_or_default();
+        res.session_id = collector.session_id.clone();
+        res.steered = Some(msg);
+        res.duration_ms = start.elapsed().as_millis();
+        collector.finish(&mut res);
+        return Ok(res);
+    }
     if let Some(why) = killed {
         let mut res = collector.result.take().unwrap_or_default();
         res.is_error = true;
@@ -1135,12 +1511,165 @@ mod tests {
         assert_eq!(classifier_reason("boom"), None);
     }
 
+    fn plain_req() -> Request<'static> {
+        Request {
+            prompt: "p",
+            system: "",
+            resume: None,
+            approver: None,
+        }
+    }
+
+    #[test]
+    fn effort_reaches_each_adapter_in_its_own_flag() {
+        let mut cfg = AgentConfig::default();
+        let has = |a: &[String], pair: [&str; 2]| a.windows(2).any(|w| w == pair);
+        let plain = ClaudeAdapter.args(&cfg, &plain_req());
+        assert!(!plain.iter().any(|s| s == "--effort"));
+        cfg.effort = Some("high".into());
+        assert!(has(
+            &ClaudeAdapter.args(&cfg, &plain_req()),
+            ["--effort", "high"]
+        ));
+
+        let mut cfg = AgentConfig {
+            kind: AgentKind::Codex,
+            ..AgentConfig::default()
+        };
+        let plain = CodexAdapter.args(&cfg, &plain_req());
+        assert!(!plain.iter().any(|s| s.contains("model_reasoning_effort")));
+        cfg.effort = Some("low".into());
+        assert!(has(
+            &CodexAdapter.args(&cfg, &plain_req()),
+            ["-c", "model_reasoning_effort=\"low\""]
+        ));
+    }
+
+    struct NoEffort;
+    impl Adapter for NoEffort {
+        fn args(&self, _: &AgentConfig, _: &Request) -> Vec<String> {
+            Vec::new()
+        }
+        fn push(&self, _: &mut Collector, _: &Value) {}
+        fn feed(&self, _: &Value) -> Vec<String> {
+            Vec::new()
+        }
+        fn parse(&self, _: &str, _: bool) -> Result<AgentResult> {
+            Ok(AgentResult::default())
+        }
+    }
+
+    #[test]
+    fn an_adapter_without_effort_gets_a_note_only_when_effort_is_set() {
+        let mut cfg = AgentConfig::default();
+        assert_eq!(effort_note(&NoEffort, &cfg), None);
+        cfg.effort = Some("high".into());
+        let note = effort_note(&NoEffort, &cfg).unwrap();
+        assert!(note.contains("ignored"));
+        assert_eq!(effort_note(&ClaudeAdapter, &cfg), None);
+    }
+
+    #[test]
+    fn without_a_container_the_command_is_the_agent_itself() {
+        let cfg = AgentConfig::default();
+        let (program, args) = agent_command(&cfg, &plain_req());
+        assert_eq!(program, "claude");
+        assert_eq!(args, claude_args(&cfg, &plain_req()));
+    }
+
+    #[test]
+    fn with_a_container_the_agent_runs_through_docker_exec() {
+        let mut cfg = AgentConfig::default();
+        cfg.env.insert("FOO".into(), "bar".into());
+        cfg.container = Some(crate::container::Container {
+            name: "harn-x".into(),
+            workdir: "/w/x".into(),
+            ..Default::default()
+        });
+        let inner = claude_args(&cfg, &plain_req());
+        let (program, args) = agent_command(&cfg, &plain_req());
+        assert_eq!(program, "docker");
+        assert_eq!(args[..6], ["exec", "-w", "/w/x", "-e", "FOO=bar", "harn-x"]);
+        assert_eq!(args[6], "claude");
+        assert_eq!(args[7..], inner[..]);
+    }
+
+    #[test]
+    fn a_container_skips_the_claude_sandbox_settings() {
+        let mut cfg = AgentConfig {
+            sandbox: true,
+            ..AgentConfig::default()
+        };
+        // Where the sandbox can start it is on without a container...
+        assert_eq!(sandbox_on(&cfg), sandbox_unavailable().is_none());
+        // ...and never with one, so no `--settings` goes to the agent.
+        cfg.container = Some(crate::container::Container {
+            name: "harn-x".into(),
+            workdir: "/w/x".into(),
+            ..Default::default()
+        });
+        assert!(!sandbox_on(&cfg));
+        assert!(!claude_args(&cfg, &plain_req()).contains(&"--settings".to_string()));
+    }
+
+    fn settings_of(a: &[String]) -> Option<Value> {
+        let i = a.iter().position(|x| x == "--settings")?;
+        serde_json::from_str(&a[i + 1]).ok()
+    }
+
+    #[test]
+    fn approver_adds_the_hook_to_the_settings() {
+        let log = std::path::PathBuf::from("/tmp/a.jsonl");
+        let req = Request {
+            prompt: "p",
+            system: "",
+            resume: None,
+            approver: Some(ApproverRun {
+                task: "t",
+                log: &log,
+            }),
+        };
+        let plain = Request {
+            prompt: "p",
+            system: "",
+            resume: None,
+            approver: None,
+        };
+        // Off: no hook, the args are what they were.
+        let mut cfg = AgentConfig::default();
+        assert_eq!(claude_args(&cfg, &req), claude_args(&cfg, &plain));
+        assert!(!claude_args(&cfg, &req).contains(&"--settings".to_string()));
+        // Jev alone: one --settings with only the hook.
+        cfg.approver = Approver::Jev;
+        let v = settings_of(&claude_args(&cfg, &req)).unwrap();
+        let cmd = v["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(cmd.ends_with(" hook permission"), "{cmd}");
+        assert!(v.get("sandbox").is_none());
+        // Without the run's details there is nothing to hook.
+        assert!(settings_of(&claude_args(&cfg, &plain)).is_none());
+        // Jev with the sandbox: merged into one JSON.
+        cfg.sandbox = true;
+        let a = claude_args(&cfg, &req);
+        assert_eq!(a.iter().filter(|x| *x == "--settings").count(), 1);
+        if sandbox_unavailable().is_none() {
+            let v = settings_of(&a).unwrap();
+            assert_eq!(v["sandbox"]["enabled"], true);
+            assert!(v["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .ends_with(" hook permission"));
+        }
+    }
+
     #[test]
     fn sandbox_goes_in_settings_only_when_asked() {
         let req = Request {
             prompt: "p",
             system: "",
             resume: None,
+            approver: None,
         };
         let mut cfg = AgentConfig::default();
         assert!(!claude_args(&cfg, &req).contains(&"--settings".to_string()));
@@ -1219,6 +1748,33 @@ mod tests {
     }
 
     #[test]
+    fn tracks_the_latest_observation_per_window_kind() {
+        // Kinds unique to this test: `RATE_LIMITS` is process-global, and
+        // other tests (e.g. `reads_the_rate_limit_event`) also write
+        // "five_hour"/"seven_day" and run concurrently.
+        let window_a = serde_json::json!({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "rejected", "resetsAt": 1767225600, "rateLimitType": "test_window_a", "utilization": 1.0
+        }});
+        let window_b = serde_json::json!({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "allowed_warning", "resetsAt": 1767400000, "rateLimitType": "test_window_b", "utilization": 0.85
+        }});
+        let mut c = Collector::default();
+        c.push(&ClaudeAdapter, &window_a);
+        c.push(&ClaudeAdapter, &window_b);
+        let kinds: std::collections::HashSet<Option<String>> =
+            rate_limits().into_iter().map(|r| r.kind).collect();
+        assert!(kinds.contains(&Some("test_window_a".to_string())));
+        assert!(kinds.contains(&Some("test_window_b".to_string())));
+        // A later test_window_b event does not clobber the earlier
+        // test_window_a one.
+        let still_there = rate_limits()
+            .into_iter()
+            .find(|r| r.kind.as_deref() == Some("test_window_a"))
+            .unwrap();
+        assert_eq!(still_there.status, "rejected");
+    }
+
+    #[test]
     fn spots_usage_limits() {
         assert_eq!(
             usage_limit("Claude AI usage limit reached|1767225600"),
@@ -1283,6 +1839,7 @@ mod tests {
             prompt: "x",
             system: "",
             resume: None,
+            approver: None,
         };
         let t = Instant::now();
         let res = run_limited(
@@ -1310,6 +1867,137 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn a_cancel_kills_the_agent_and_its_children() {
+        use std::os::unix::fs::PermissionsExt;
+        let alive = |pid: &str| {
+            Command::new("sh")
+                .arg("-c")
+                .arg(format!("kill -0 {pid} 2>/dev/null"))
+                .status()
+                .unwrap()
+                .success()
+        };
+        let d = tempfile::tempdir().unwrap();
+        let pidfile = d.path().join("child.pid");
+        let script = d.path().join("agent");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nsleep 300 &\necho $! > '{}'\necho $$ > '{}.agent'\nwait\n",
+                pidfile.display(),
+                pidfile.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = AgentConfig {
+            command: script.display().to_string(),
+            ..AgentConfig::default()
+        };
+        let cancel = Cancel::new();
+        let handle = {
+            let (cancel, pidfile) = (cancel.clone(), pidfile.clone());
+            std::thread::spawn(move || {
+                let agent = pidfile.with_extension("pid.agent");
+                while std::fs::read_to_string(&pidfile).is_err() || !agent.exists() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                cancel.cancel();
+            })
+        };
+        let req = Request {
+            prompt: "x",
+            system: "",
+            resume: None,
+            approver: None,
+        };
+        let t = Instant::now();
+        let res = run_cancel(d.path(), &cfg, &req, &mut |_| {}, Some(&cancel)).unwrap();
+        handle.join().unwrap();
+        assert!(res.is_error);
+        assert_eq!(res.result, "stopped by you");
+        assert!(t.elapsed() < Duration::from_secs(3));
+        let child = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .to_string();
+        let agent = std::fs::read_to_string(pidfile.with_extension("pid.agent"))
+            .unwrap()
+            .trim()
+            .to_string();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while (alive(&child) || alive(&agent)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!alive(&child), "the child survived the cancel");
+        assert!(!alive(&agent), "the agent survived the cancel");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_steer_message_stops_the_agent_after_a_tool_call_and_resumes_the_session() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("args.log");
+        let script = d.path().join("agent");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\ncase \"$*\" in *--resume*) echo '{{\"type\":\"result\",\"is_error\":false,\"result\":\"ok\",\"session_id\":\"s1\"}}'; exit 0;; esac\necho '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\"}}'\necho '{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"x\"}}]}}}}'\nsleep 30\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = AgentConfig {
+            command: script.display().to_string(),
+            ..AgentConfig::default()
+        };
+        let delivered = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&delivered);
+        let steer = Steer::new(
+            None,
+            true,
+            Some(Box::new(move |m| seen.lock().unwrap().push(m.to_string()))),
+        );
+        steer.send("use tabs");
+        let req = Request {
+            prompt: "x",
+            system: "",
+            resume: None,
+            approver: None,
+        };
+        let t = Instant::now();
+        let res = run_steered(d.path(), &cfg, &req, &mut |_| {}, None, Some(&steer)).unwrap();
+        assert!(t.elapsed() < Duration::from_secs(10));
+        assert_eq!(res.steered.as_deref(), Some("use tabs"));
+        assert_eq!(res.session_id.as_deref(), Some("s1"));
+        assert_eq!(steer.session().as_deref(), Some("s1"));
+        assert_eq!(*delivered.lock().unwrap(), vec!["use tabs".to_string()]);
+        let req = Request {
+            prompt: "use tabs",
+            resume: Some("s1"),
+            ..req
+        };
+        let res = run_steered(d.path(), &cfg, &req, &mut |_| {}, None, Some(&steer)).unwrap();
+        assert_eq!(res.steered, None);
+        let args = std::fs::read_to_string(&log).unwrap();
+        assert!(args.lines().nth(1).unwrap().contains("--resume s1"));
+        assert!(args.lines().nth(1).unwrap().ends_with("-p use tabs"));
+    }
+
+    #[test]
+    fn a_steer_message_for_an_agent_that_cannot_resume_stays_queued() {
+        let steer = Steer::new(None, false, None);
+        steer.send("a");
+        steer.send("b");
+        assert_eq!(steer.deliver(), None);
+        assert_eq!(steer.take_unsent().as_deref(), Some("a\n\nb"));
+    }
+
+    #[test]
     fn rejects_non_json_and_non_result_events() {
         assert!(parse("hello").is_err());
         assert!(parse(r#"{"type":"assistant","message":{}}"#).is_err());
@@ -1327,12 +2015,14 @@ mod tests {
                 prompt: "do it",
                 system: "ctx",
                 resume: Some("s1"),
+                approver: None,
             },
         );
         let s = a.join(" ");
         assert!(s.starts_with(
-            "--allowedTools Bash(cargo *) Bash(git status *) Bash(git diff *) --output-format stream-json --verbose"
+            "--allowedTools Bash(cargo *) Bash(git status *) Bash(git diff *) Bash(git log *)"
         ));
+        assert!(s.contains("Bash(git ls-files *) --output-format stream-json --verbose"));
         assert!(s.ends_with("--model sonnet --resume s1 --append-system-prompt ctx -p do it"));
         let a = ClaudeAdapter.args(
             &AgentConfig::default(),
@@ -1340,6 +2030,7 @@ mod tests {
                 prompt: "x",
                 system: "",
                 resume: None,
+                approver: None,
             },
         );
         assert!(!a.contains(&"--append-system-prompt".to_string()));
@@ -1360,6 +2051,7 @@ mod tests {
                 prompt: "do it",
                 system: "ctx",
                 resume: Some("ignored"),
+                approver: None,
             },
         );
         assert_eq!(
@@ -1404,6 +2096,7 @@ mod tests {
             prompt: "x",
             system: "",
             resume: None,
+            approver: None,
         };
         let res = run_limited(
             d.path(),
@@ -1417,6 +2110,23 @@ mod tests {
         assert!(!res.is_error);
         assert_eq!(res.result, "All done.");
         assert_eq!(res.total_cost_usd, 0.0);
+    }
+
+    #[test]
+    fn allowed_tools_note_only_for_adapters_without_an_allow_list() {
+        let mut cfg = AgentConfig {
+            command: "agy".into(),
+            kind: AgentKind::Agy,
+            permission_mode: "auto".into(),
+            allowed_tools: Vec::new(),
+            ..AgentConfig::default()
+        };
+        assert_eq!(allowed_tools_note(&AgyAdapter, &cfg), None);
+        cfg.allowed_tools = vec!["Read".into()];
+        let note = allowed_tools_note(&AgyAdapter, &cfg).unwrap();
+        assert!(note.contains("agy has no allow list"), "{note}");
+        assert!(note.contains("\"auto\""), "{note}");
+        assert_eq!(allowed_tools_note(&ClaudeAdapter, &cfg), None);
     }
 
     #[test]
@@ -1435,6 +2145,7 @@ mod tests {
                 prompt: "do it",
                 system: "ctx",
                 resume: Some("conv-1"),
+                approver: None,
             },
         );
         assert_eq!(
@@ -1467,6 +2178,7 @@ mod tests {
                 prompt: "x",
                 system: "",
                 resume: None,
+                approver: None,
             },
         );
         assert_eq!(
@@ -1491,6 +2203,7 @@ mod tests {
                 prompt: "review",
                 system: "",
                 resume: None,
+                approver: None,
             },
         );
         assert_eq!(
@@ -1552,6 +2265,7 @@ mod tests {
             c.push(&AgyAdapter, e);
         }
         assert_eq!(c.permission_mode.as_deref(), Some("auto"));
+        assert_eq!(c.session_id.as_deref(), Some("c1"));
         assert_eq!(c.turns.len(), 1);
         assert_eq!(c.turns[0].usage.input_tokens, 50);
         assert_eq!(c.turns[0].usage.output_tokens, 10);
@@ -1582,6 +2296,7 @@ mod tests {
             prompt: "x",
             system: "",
             resume: None,
+            approver: None,
         };
         let res = run_limited(
             d.path(),
@@ -1618,6 +2333,7 @@ mod tests {
             prompt: "x",
             system: "",
             resume: None,
+            approver: None,
         };
         let res = run_limited(
             d.path(),

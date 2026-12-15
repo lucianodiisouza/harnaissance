@@ -151,7 +151,7 @@ fn merge_in_scratch(
             }
             .into());
         }
-        let results = checks::run_all(&wt, checks_)?;
+        let results = checks::run_all(&wt, checks_, None)?;
         if !results.iter().all(|r| r.ok) {
             bail!(
                 "merged with {base}, the checks fail:\n{}",

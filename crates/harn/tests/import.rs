@@ -97,3 +97,74 @@ fn inspect_then_add_writes_the_toml_and_the_map() {
         .unwrap();
     assert_eq!(shop["isRepo"], true);
 }
+
+/// "Add as group": a non-git folder whose children are repos registers all
+/// of them plus the group in one call, and a member can later leave it.
+#[test]
+fn adding_a_group_registers_every_repo_and_lets_one_leave() {
+    let dir = tempfile::tempdir().unwrap();
+    let product = dir.path().join("product");
+    let web = product.join("web");
+    let api = product.join("api");
+    for repo in [&web, &api] {
+        std::fs::create_dir_all(repo).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let app = App::new(dir.path().join("home"));
+
+    let (code, l) = call(
+        &app,
+        Method::Get,
+        &format!("/api/fs/dirs?path={}", product.display()),
+        json!(null),
+    );
+    assert_eq!(code, 200, "{l}");
+    assert_eq!(l["isRepo"], false);
+    assert!(l["dirs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|d| d["isRepo"] == true));
+
+    let (code, r) = call(
+        &app,
+        Method::Post,
+        "/api/groups",
+        json!({ "root": product, "name": "Product", "repos": [web, api] }),
+    );
+    assert_eq!(code, 200, "{r}");
+    assert_eq!(r["id"], "product");
+    let members = r["projects"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    assert!(members.iter().all(|p| p["groupId"] == "product"));
+
+    let (code, groups) = call(&app, Method::Get, "/api/groups", json!(null));
+    assert_eq!(code, 200, "{groups}");
+    assert_eq!(groups.as_array().unwrap().len(), 1);
+
+    let web_id = members.iter().find(|p| p["name"] == "web").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (code, left) = call(
+        &app,
+        Method::Patch,
+        &format!("/api/projects/{web_id}"),
+        json!({ "groupId": "" }),
+    );
+    assert_eq!(code, 200, "{left}");
+    assert!(left["groupId"].is_null());
+
+    let (code, e) = call(
+        &app,
+        Method::Patch,
+        &format!("/api/projects/{web_id}"),
+        json!({ "groupId": "no-such-group" }),
+    );
+    assert_eq!(code, 400, "{e}");
+}

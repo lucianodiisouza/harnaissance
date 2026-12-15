@@ -76,3 +76,71 @@ harn eval --case max-cost-flag --review true
 | review on | max-cost-flag | passed | 1 | 1 (approve) | 1,397,309 | 0.6168 |
 
 Read: on this run, the reviewer did not catch the planted gap, because there was nothing to catch — both the review-off and the review-on implementer added the negative-value check on the first attempt without being told to, so `max-cost-flag` passed on attempt 1 either way. The review-on column above is the one clean run of three attempted here: the other two (same command, same case) got an "Approve" or "Changes" split — two of three review-true runs had the reviewer send back `Changes` on round 1 over a design question outside the task's stated checks (`max_cost_usd` is read by `main.rs`'s validation but never used by `run.rs`'s retry loop to actually stop a run early), and both of those then failed with an unrelated agent CLI error ("No conversation found with session ID") when attempt 2 tried to resume the implementer's session — an environment/session-resume issue in this sandbox, not a reviewer or harn bug, that stopped those two runs short of a final verdict. The third attempt's implementer produced a diff the reviewer approved outright on the same question. So on the one axis this case was built to test (the planted negative-value gap), review added cost (+30% tokens, +37% cost here) without catching anything, because the gap never actually occurred; on a different axis (an unused config field), the reviewer was inconsistent across attempts, sometimes blocking and sometimes approving the same kind of diff. This suggests `max-cost-flag`'s planted gap is not reliably hard enough to force a first-attempt miss — a better future case would need to use a harder-to-notice inference (e.g. referencing a check in a sibling file further from the one the agent is told to edit) to actually produce a comparison where review catches something review-off misses.
+
+## Memory on/off pair (`memory-test-naming`)
+
+A case with a `memory = [...]` list is run twice by `harn eval`: once as `name` with those lessons written to the project's `.harn/memory.md` (with `memory::add`) before the run, and once as `name (no memory)` with an empty memory. The previous memory file is put back afterwards. `memory-test-naming` has a trap: its task never states the `t_` test-naming convention that its last check enforces, only the seeded lesson does. Read the pair as: the `name` row passing while `name (no memory)` fails means the recorded lesson avoided a mistake that otherwise repeats. A failing `(no memory)` row does not make the suite exit non-zero. No numbers are recorded here yet: the real-agent pair has not been run.
+
+## 2026-12-15 · re-run on current main (blocked, no numbers)
+
+harn `615808b`. Intended settings: `harn eval --review false` on the six cases `max-attempts-flag`, `base-option`, `run-dry-run`, `eval-list`, `max-cost-flag`, `quiet-flag`, with the repo's `harn.toml` unchanged (`model = "sonnet"`, `max_attempts = 3`, `permission_mode = "auto"`, `sandbox = true`, approver as configured there), to compare with the 2026-12-01 "fmt as an automatic fix" run (66 turns, 3,257,158 tokens, $1.6578).
+
+The run did not happen. All three base commits exist (`05061bf`, `668cc20`, `b505799` all resolve with `git cat-file -t`) and `cargo build` succeeded. The first case then failed at setup, before any agent call:
+
+```
+git worktree add -q -b harn/add-a-max-attempts-n-flag-to-harn-run-that-overr .harn/worktrees/add-a-max-attempts-n-flag-to-harn-run-that-overr 05061bf...
+fatal: could not create directory of '.../harnaissance/.git/worktrees/add-a-max-attempts-n-flag-to-harn-run-that-overr': Operation not permitted
+```
+
+Cause: the environment this was attempted in (a sandboxed agent session) makes the repository's `.git/worktrees` read-only, so `harn eval` cannot create the per-case worktrees. This is an environment limit, not a problem with the cases or with harn. No case ran, so there are no turns, tokens, cost or comparison to report, and the `--review true` run was not attempted either. `evals/suite.toml` is unchanged.
+
+To produce the numbers, run from a normal terminal (not a sandboxed session) at the repo root:
+
+```
+cargo build
+cargo run -q -- eval --review false --case max-attempts-flag --case base-option --case run-dry-run --case eval-list --case max-cost-flag --case quiet-flag
+```
+
+## 2026-12-15 · first route comparison (blocked, no numbers)
+
+harn `6eb3855`. Intended settings: the repo's `harn.toml` unchanged, `--review false`, one run per cell, on five cases that span kinds: `max-attempts-flag` (small single-file edit), `eval-list` (small, two files), `run-dry-run` (two files plus proof checks), `base-option` (multi-file, with tests and README), `memory-test-naming` (tiny edit with a convention trap). Routes: every profile `harn` offers for the project (`harn eval --list` is not needed; the names are the agent profiles in `harn.toml` and the built-in ones from `config::builtin_profile`).
+
+The run did not happen. `harn eval --route` creates one git worktree per case and route, and the sandboxed session this was attempted in makes the repository's `.git/worktrees` read-only:
+
+```
+git worktree add -q -b probe-route-test $TMPDIR/probe-wt HEAD
+fatal: could not create directory of '.../harnaissance/.git/worktrees/probe-wt': Operation not permitted
+```
+
+This is an environment limit, not a problem with the cases, the `--route` option or harn. No case ran, so there are no statuses, attempts, review rounds, tokens, cost or times to report, and none are invented here.
+
+Suggested default route per card kind: none yet; there is no data.
+
+Defaults unchanged: the default route set in the code stays as it is, because without numbers nothing supports a different one.
+
+To produce the numbers, run from a normal terminal (not a sandboxed session) at the repo root, once per route name `<a>`, `<b>`, ... you want to compare (the `--route` flag is repeatable):
+
+```
+cargo build
+cargo run -q -- eval --review false --route <a> --route <b> --case max-attempts-flag --case eval-list --case run-dry-run --case base-option --case memory-test-naming
+```
+
+Then add a table (route, status, attempts, review rounds, tokens, cost, time) per case, read it with the one-run-per-cell noise caveat, and change the defaults only if a cheaper route passes on the first attempt for a card kind.
+
+## 2026-12-15 · retrieval on vs off on a large repository (case added, no numbers yet)
+
+harn `77e2d9a` plus this change. Two cases were added to `evals/suite.toml`, `large-repo-retrieval-on` and `large-repo-retrieval-off`. They are identical except for `retrieval = true|false`, which overrides `[retrieval].enabled` for the case. The fixture is `evals/gen-large-repo.sh`, a deterministic script that writes 400 small Python modules (`shop/mod_NNNN.py`, ten vocabularies, every 40th also mentioning tax) plus one module, `shop/mod_0237_receipt.py`, with `receipt_total`. The task describes it only in words ("the total printed at the bottom of a customer's receipt is one cent too low, tax is cut off instead of rounded half up") and gives no path. The fixture's own test finds the function by name across the package, so the test does not reveal the path either. `harn eval` runs a `fixture` case in a fresh git repo under `.harn/fixtures/`, so each run starts from identical bytes. The untouched fixture fails its check (the half-cent test), so an agent that changes nothing cannot pass.
+
+Command (from a normal terminal; repeat for more runs, mind `max_cost_usd = 6` per card in `harn.toml`):
+
+```
+cargo build
+cargo run -q -- eval --review false --case large-repo-retrieval-on --case large-repo-retrieval-off
+```
+
+| mode | runs | pass rate | turns | tokens | cost (USD) |
+|---|---|---|---|---|---|
+| retrieval on | not run | – | – | – | – |
+| retrieval off | not run | – | – | – | – |
+
+Conclusion: none yet. The real-agent runs were not made in this session (they spend money on the real `claude` agent and the session was not set up for that), so there are no turns, tokens, cost or pass rates to compare, and none are invented here. Whether retrieval helps on a large repository is still unmeasured. Fill in the table from the `.harn/evals/*.jsonl` result lines (and the run logs under `.harn/fixtures/*/.harn/runs/` for turn counts), with several runs per mode, and state the result as it is, including if retrieval did not help.
