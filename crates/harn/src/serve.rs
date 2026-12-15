@@ -1630,7 +1630,12 @@ impl App {
                     // Cards made in this answer, by lowercased title, so later
                     // actions can refer to them before they have an id.
                     let mut made = HashMap::new();
+                    let mut asked = Vec::new();
                     for a in actions {
+                        if let Action::Ask { questions } = a {
+                            asked.extend(questions);
+                            continue;
+                        }
                         match self.apply(p, a, &mut made) {
                             Ok((line, card)) => {
                                 lines.push(line);
@@ -1644,6 +1649,20 @@ impl App {
                             sid,
                             &ChatEntry::new("harn", "status", lines.join("\n"))
                                 .with_meta(json!({ "cards": cards })),
+                        );
+                    }
+                    // Last, so it is the latest entry and the one to answer.
+                    asked.truncate(assistant::MAX_QUESTIONS);
+                    if !asked.is_empty() {
+                        let list: Vec<String> = asked
+                            .iter()
+                            .enumerate()
+                            .map(|(i, q)| format!("{}. {}", i + 1, q.text))
+                            .collect();
+                        let _ = sessions.post(
+                            sid,
+                            &ChatEntry::new("harn", "questions", list.join("\n"))
+                                .with_meta(json!({ "questions": asked })),
                         );
                     }
                 }
@@ -1744,6 +1763,7 @@ impl App {
             Ok(t)
         };
         match a {
+            Action::Ask { .. } => Err(bad("questions are not a board change")),
             Action::Create {
                 title,
                 body,
