@@ -242,6 +242,80 @@ pub fn evals(root: &Path) -> Result<Vec<Value>> {
     Ok(out)
 }
 
+/// One row per (route, card kind) over the finished runs in `.harn/runs`:
+/// `{route, kind, runs, first_attempt_pass_rate, avg_attempts,
+/// avg_review_rounds, avg_cost_usd, avg_duration_ms}`, sorted by kind, then
+/// route. A run is grouped by the last implementer `route` event (route and
+/// card kind); logs without one go under `unknown`. Runs without a
+/// `run_end` (running or interrupted) are left out.
+pub fn route_stats(root: &Path) -> Result<Vec<Value>> {
+    #[derive(Default)]
+    struct Acc {
+        runs: f64,
+        first: f64,
+        attempts: f64,
+        rounds: f64,
+        cost: f64,
+        ms: f64,
+    }
+    let dir = runs_dir(root);
+    let mut groups: std::collections::BTreeMap<(String, String), Acc> = Default::default();
+    for name in list_jsonl(&dir) {
+        let events = read_jsonl(&dir.join(&name))?;
+        let Some(end) = events.iter().find(|e| e["event"] == "run_end") else {
+            continue;
+        };
+        let start = events.iter().find(|e| e["event"] == "run_start");
+        let routed = events.iter().rev().find(|e| {
+            e["event"] == "route" && e["role"].as_str().is_none_or(|r| r == "implementer")
+        });
+        let field = |k: &str| {
+            routed
+                .and_then(|e| e[k].as_str())
+                .unwrap_or("unknown")
+                .to_string()
+        };
+        let calls = events
+            .iter()
+            .filter(|e| e["event"] == "attempt" || e["event"] == "review");
+        let attempts = end["attempts"]
+            .as_u64()
+            .unwrap_or_else(|| events.iter().filter(|e| e["event"] == "attempt").count() as u64);
+        let a = groups.entry((field("kind"), field("route"))).or_default();
+        a.runs += 1.0;
+        if end["status"] == "passed" && attempts == 1 {
+            a.first += 1.0;
+        }
+        a.attempts += attempts as f64;
+        a.rounds += events.iter().filter(|e| e["event"] == "review").count() as f64;
+        a.cost += calls
+            .map(|c| c["agent"]["total_cost_usd"].as_f64().unwrap_or(0.0))
+            .sum::<f64>();
+        let (t0, t1) = (
+            start.and_then(|s| s["ts_ms"].as_u64()),
+            end["ts_ms"].as_u64(),
+        );
+        if let (Some(t0), Some(t1)) = (t0, t1) {
+            a.ms += t1.saturating_sub(t0) as f64;
+        }
+    }
+    Ok(groups
+        .into_iter()
+        .map(|((kind, route), a)| {
+            json!({
+                "route": route,
+                "kind": kind,
+                "runs": a.runs as u64,
+                "first_attempt_pass_rate": a.first / a.runs,
+                "avg_attempts": a.attempts / a.runs,
+                "avg_review_rounds": a.rounds / a.runs,
+                "avg_cost_usd": a.cost / a.runs,
+                "avg_duration_ms": a.ms / a.runs,
+            })
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,5 +439,79 @@ mod tests {
         assert!(valid_log_name("1-x.jsonl"));
         assert!(!valid_log_name("../x.jsonl"));
         assert!(!valid_log_name("x.json"));
+    }
+
+    fn write_run(root: &Path, name: &str, lines: &[Value]) {
+        let dir = runs_dir(root);
+        std::fs::create_dir_all(&dir).unwrap();
+        let text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+        std::fs::write(dir.join(name), text.join("\n")).unwrap();
+    }
+
+    fn log(
+        route: Option<(&str, &str)>,
+        attempts: u64,
+        status: &str,
+        reviews: u64,
+        cost: f64,
+        ms: u64,
+        end: bool,
+    ) -> Vec<Value> {
+        let mut v = vec![json!({"event": "run_start", "ts_ms": 1000})];
+        if let Some((k, r)) = route {
+            v.push(json!({"event": "route", "ts_ms": 1001, "role": "implementer", "kind": k, "route": r}));
+        }
+        for _ in 0..attempts {
+            v.push(json!({"event": "attempt", "agent": {"total_cost_usd": cost}}));
+        }
+        for _ in 0..reviews {
+            v.push(json!({"event": "review", "agent": {"total_cost_usd": 0.0}}));
+        }
+        if end {
+            v.push(json!({"event": "run_end", "ts_ms": 1000 + ms, "status": status, "attempts": attempts}));
+        }
+        v
+    }
+
+    #[test]
+    fn route_stats_groups_by_kind_and_route() {
+        let dir = std::env::temp_dir().join(format!("harn-rs-{}-{}", std::process::id(), now_ms()));
+        let a = Some(("code", "fast"));
+        write_run(&dir, "1.jsonl", &log(a, 1, "passed", 1, 0.5, 2000, true));
+        write_run(&dir, "2.jsonl", &log(a, 2, "passed", 0, 0.25, 4000, true));
+        write_run(&dir, "3.jsonl", &log(a, 3, "failed", 2, 0.5, 6000, true));
+        write_run(&dir, "4.jsonl", &log(a, 1, "passed", 0, 9.0, 1, false));
+        write_run(
+            &dir,
+            "5.jsonl",
+            &log(Some(("docs", "deep")), 1, "passed", 0, 1.0, 100, true),
+        );
+        write_run(&dir, "6.jsonl", &log(None, 1, "passed", 0, 2.0, 300, true));
+        let rows = route_stats(&dir).unwrap();
+        let key: Vec<(String, String)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r["kind"].as_str().unwrap().into(),
+                    r["route"].as_str().unwrap().into(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            key,
+            [("code", "fast"), ("docs", "deep"), ("unknown", "unknown")]
+                .map(|(k, r)| (k.to_string(), r.to_string()))
+        );
+        let f = &rows[0];
+        assert_eq!(f["runs"], 3);
+        assert!((f["first_attempt_pass_rate"].as_f64().unwrap() - 1.0 / 3.0).abs() < 1e-9);
+        assert!((f["avg_attempts"].as_f64().unwrap() - 2.0).abs() < 1e-9);
+        assert!((f["avg_review_rounds"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+        // 0.5 + (2 * 0.25) + (3 * 0.5) = 2.5 over 3 runs
+        assert!((f["avg_cost_usd"].as_f64().unwrap() - 2.5 / 3.0).abs() < 1e-9);
+        assert!((f["avg_duration_ms"].as_f64().unwrap() - 4000.0).abs() < 1e-9);
+        assert_eq!(rows[1]["first_attempt_pass_rate"], 1.0);
+        assert_eq!(rows[2]["runs"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

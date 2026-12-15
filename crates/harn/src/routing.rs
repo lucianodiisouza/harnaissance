@@ -156,6 +156,12 @@ impl Signals {
     }
 }
 
+/// The kind of card a request is about, as the route rules see it.
+pub fn card_kind(card: &crate::board::Task) -> &'static str {
+    let rq = request(RouteRole::Implementer, card, 1, None);
+    Signals::of(&rq).kind.as_str()
+}
+
 fn is_test(f: &str) -> bool {
     let f = f.to_lowercase();
     f.starts_with("tests/")
