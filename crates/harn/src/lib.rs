@@ -30,6 +30,7 @@ pub mod memory;
 pub mod oidc;
 pub mod planner;
 pub mod power;
+pub mod predict;
 pub mod projects;
 pub mod providers;
 pub mod push;
