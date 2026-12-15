@@ -2,6 +2,7 @@ import { usePoll, type Project, type ProjectOverview, type Task } from "./api";
 import { cardHref, cardRef, queueCmp } from "./cards";
 import { ago, usd } from "./format";
 import { Card, Chip, Empty, Metric, Metrics, Pill, type Tone } from "./ui";
+import { DeployCard } from "./Deploy";
 import "./Overview.css";
 
 /**
@@ -57,6 +58,8 @@ export function Overview({ project }: { project: Project }) {
           ))}
         </Section>
       </div>
+
+      <DeployCard project={project.id} />
 
       <Card className="overview-setup">
         <h2>

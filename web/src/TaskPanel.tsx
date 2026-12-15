@@ -6,6 +6,7 @@ import { cardHref, cardRef, descendants, epicOf, landNote, progress } from "./ca
 import { ago, clock, tokens, usd } from "./format";
 import { COLUMNS } from "./Board";
 import { Markdown } from "./Markdown";
+import { CardDeploy } from "./Deploy";
 import {
   Actions,
   BoardActions,
@@ -234,6 +235,7 @@ function Body({
         <Tabs variant="line" items={tabs} value={shown} onChange={setTab} />
       </div>
 
+      {t.column === "done" && <CardDeploy project={t.project} card={t.id} />}
       {shown === "conversation" && (
         <Conversation
           t={t}
