@@ -162,6 +162,9 @@ export type Task = {
   /** The commit the card landed as, and when (ms). */
   landedSha?: string | null;
   landedAt?: number | null;
+  /** When cleanup deleted this card's build folders, and when it removed its worktree (ms). */
+  buildDirsTrimmedAt?: number | null;
+  worktreeTrimmedAt?: number | null;
   /** The route each role ran on, one record per run and role; absent when none was routed. */
   routes?: RouteRecord[];
   /** GitHub's cached view of the PR; absent when there is none or the lookup failed. */
@@ -213,6 +216,8 @@ export type Project = {
   /** Only in the answer to adding a project. */
   wroteToml?: boolean;
   indexed?: { files: number; symbols: number };
+  /** Bytes taken by this project's card worktrees and, inside them, build folders. */
+  disk?: { worktreesBytes: number; buildDirsBytes: number };
 };
 
 export type CatalogEntry = {
@@ -232,6 +237,8 @@ export type Settings = {
   digestEnabled: boolean;
   /** Hour of the day, 0-23, local time, the morning digest goes out. */
   digestHour: number;
+  /** Hold new cards when free disk space drops below this many GB. 0 for never. */
+  minFreeGb: number;
 };
 
 /** A provider and whether its key is set. The key itself never reaches the browser. */
@@ -244,7 +251,7 @@ export type ProviderStatus = {
 };
 
 export type Hold = {
-  kind: "usage_limit" | "budget" | "paused" | "restarting" | "finish_mode";
+  kind: "usage_limit" | "budget" | "disk" | "paused" | "restarting" | "finish_mode";
   reason: string;
   until: number | null;
 };

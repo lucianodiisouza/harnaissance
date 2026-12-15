@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { PickRepo } from "./PickRepo";
 import { addGroup, api, useAgents, usePoll, type CatalogEntry, type Column, type Priority, type Project, type ProviderStatus, type ServerInfo, type Settings, type Task } from "./api";
 import { cardRef, PRIORITIES } from "./cards";
-import { ago } from "./format";
+import { ago, bytes } from "./format";
 import { Actions, Button, Choice, CodeBlock, ConfirmButton, ErrorBlock, Field, FieldError, Form, FormSep, Hint, Input, List, Modal, MoneyInput, Picker, Pill, Textarea } from "./ui";
 import { subscribeToPush, unsubscribeFromPush } from "./push";
 import "./Dialogs.css";
@@ -413,6 +413,8 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
             finish. Each card can also have its own cap: <code>max_cost_usd</code> in harn.toml.
           </p>
           <FormSep />
+          <DiskSection s={s} setS={setS} />
+          <FormSep />
           <NotificationsToggle
             enabled={s.notificationsEnabled}
             onChange={(notificationsEnabled) => setS({ ...s, notificationsEnabled })}
@@ -459,6 +461,56 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
         </Form>
       )}
     </Modal>
+  );
+}
+
+/** Free-space floor, and per project the space worktrees and build folders take, with a cleanup button. */
+function DiskSection({ s, setS }: { s: Settings; setS: (s: Settings) => void }) {
+  const { data: projects, reload } = usePoll<Project[]>("/api/projects", 15000);
+  const [freed, setFreed] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const clean = async (id: string) => {
+    setBusy(id);
+    setError(null);
+    try {
+      const r = await api<{ freedBytes: number }>("POST", `/api/projects/${encodeURIComponent(id)}/cleanup`);
+      setFreed((f) => ({ ...f, [id]: `Freed ${bytes(r.freedBytes ?? 0)}` }));
+      reload();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
+  return (
+    <>
+      <Field label="Keep at least N GB free" optional="0 for no limit">
+        <MoneyInput
+          unit="GB"
+          min={0}
+          value={s.minFreeGb ?? 0}
+          onChange={(e) => setS({ ...s, minFreeGb: Math.max(0, Math.floor(Number(e.target.value) || 0)) })}
+        />
+      </Field>
+      <p className="muted small">
+        Below this, no new card starts until space is free. Idle cards lose their build folders and worktrees on their own
+        ([cleanup] in harn.toml).
+      </p>
+      {(projects ?? []).map((p) => (
+        <div key={p.id} className="agent-item">
+          <code>{p.name}</code>
+          <span className="muted small">
+            worktrees {bytes(p.disk?.worktreesBytes ?? 0)} · build folders {bytes(p.disk?.buildDirsBytes ?? 0)}
+          </span>
+          <Button disabled={busy === p.id} onClick={() => clean(p.id)}>
+            Clean up now
+          </Button>
+          {freed[p.id] && <span className="ok small">{freed[p.id]}</span>}
+        </div>
+      ))}
+      {error && <FieldError>{error}</FieldError>}
+    </>
   );
 }
 

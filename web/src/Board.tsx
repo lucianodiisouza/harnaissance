@@ -779,6 +779,13 @@ function WorkerStatus({ project, shown, names }: { project: string; shown: strin
         </Pill>
         </Hint>
       )}
+      {st?.hold?.kind === "disk" && (
+        <Hint text="Clean up now or change the limit in Settings">
+        <Pill tone="warn" outline compact className="hold-chip">
+          Low disk space · {st.hold.reason}
+        </Pill>
+        </Hint>
+      )}
       {st && !st.hold && st.dailyBudgetUsd > 0 && (
         <Hint text="Agent spending in the last 24 hours, against the budget in Settings">
         <span className="muted small num">

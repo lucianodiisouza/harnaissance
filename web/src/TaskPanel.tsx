@@ -1007,6 +1007,15 @@ function Details({
       )}
       {t.error && <ErrorBlock boxed>{t.error}</ErrorBlock>}
       {waitingText(t, prefix) && <p className="muted small">{waitingText(t, prefix)}</p>}
+      {t.worktreeTrimmedAt ? (
+        <p className="muted small">
+          Worktree removed on {new Date(t.worktreeTrimmedAt).toLocaleDateString()}; it is restored when the card runs.
+        </p>
+      ) : t.buildDirsTrimmedAt ? (
+        <p className="muted small">
+          Build folders deleted on {new Date(t.buildDirsTrimmedAt).toLocaleDateString()}; they are rebuilt when the card runs.
+        </p>
+      ) : null}
       {t.model && (
         <p className="muted small">
           Model <code>{t.model}</code>
