@@ -43,6 +43,8 @@ Today's code has neither, so **any exposure beyond `localhost` is a regression u
 
 ### VPS mode (harn runs on a rented server, not your laptop)
 
+> Step-by-step setup (Caddy TLS, auth, firewall, backups) is in [deploying-vps.md](deploying-vps.md).
+
 This is a different shape of solution: instead of tunneling into a machine that sleeps when you close the lid, you run `harn serve` continuously on a small rented box with a public IP, and reach it directly (ideally behind a reverse proxy with TLS + its own auth) rather than through a tunnel to your own machine at all.
 
 - **Who can reach it**: whatever you put in front of the public IP. Bare `harn serve` bound to `0.0.0.0` with no proxy = anyone on the internet (do not do this, given zero auth today). With a reverse proxy (Caddy/nginx) doing TLS + HTTP basic auth, or Cloudflare Access fronting the VPS's public hostname, this becomes as scoped as you make it — most flexible of the four, because you own the whole stack.

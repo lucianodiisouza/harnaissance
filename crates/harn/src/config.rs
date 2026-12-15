@@ -86,6 +86,10 @@ pub struct Profile {
     /// Overrides `[agent] sandbox`. The built-in reviewer and planner turn it
     /// off: a sandboxed shell runs without asking, and they only read.
     pub sandbox: Option<bool>,
+    /// Overrides `[agent] approver`.
+    pub approver: Option<Approver>,
+    /// Overrides `[agent] approver_threshold`.
+    pub approver_threshold: Option<f64>,
     /// Extra environment variables for this profile's `claude` call;
     /// merged onto `[agent.env]`, overriding same-named keys.
     pub env: Option<BTreeMap<String, String>>,
@@ -203,6 +207,10 @@ pub enum Land {
     Merge,
 }
 
+fn valid_threshold(t: f64) -> bool {
+    (0.0..=1.0).contains(&t)
+}
+
 /// Read-only tools for roles that look but do not edit.
 pub const READ_ONLY_TOOLS: &[&str] = &[
     "Read",
@@ -292,6 +300,31 @@ pub struct AgentConfig {
     /// When the sandbox cannot start, the agent runs with `allowed_tools`
     /// alone and the card says so.
     pub sandbox: bool,
+    /// Who judges tool calls no allow rule covers: `"off"` (they are denied)
+    /// or `"jev"` (TypeSafe AI's classifier via OpenRouter; the commands,
+    /// project path and task text leave the machine). The API key is not
+    /// read from harn.toml: use `OPENROUTER_API_KEY` or a file in harn's home.
+    pub approver: Approver,
+    /// The approver approves only when every score is at least this (0 to 1).
+    pub approver_threshold: f64,
+}
+
+/// Which approver judges tool calls that no allow rule covers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Approver {
+    #[default]
+    Off,
+    Jev,
+}
+
+impl Approver {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Approver::Off => "off",
+            Approver::Jev => "jev",
+        }
+    }
 }
 
 impl Default for Config {
@@ -335,6 +368,8 @@ impl Default for AgentConfig {
             timeout_minutes: 45,
             idle_minutes: 10,
             sandbox: false,
+            approver: Approver::Off,
+            approver_threshold: 0.9,
         }
     }
 }
@@ -346,6 +381,10 @@ impl Config {
             config.agent.command = "codex".into();
         }
         anyhow::ensure!(config.max_attempts >= 1, "max_attempts must be at least 1");
+        anyhow::ensure!(
+            valid_threshold(config.agent.approver_threshold),
+            "agent.approver_threshold must be between 0 and 1"
+        );
         anyhow::ensure!(
             config.max_cost_usd >= 0.0,
             "max_cost_usd cannot be negative"
@@ -403,6 +442,16 @@ impl Config {
         }
         if let Some(sb) = p.sandbox {
             c.agent.sandbox = sb;
+        }
+        if let Some(a) = p.approver {
+            c.agent.approver = a;
+        }
+        if let Some(t) = p.approver_threshold {
+            anyhow::ensure!(
+                valid_threshold(t),
+                "approver_threshold of profile {name} must be between 0 and 1"
+            );
+            c.agent.approver_threshold = t;
         }
         if let Some(t) = p.allowed_tools {
             c.agent.allowed_tools = t;
@@ -776,6 +825,38 @@ pub fn allow_local(root: &Path, agent: Option<&str>, rule: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approver_defaults_off_with_threshold_point_nine() {
+        let c = Config::parse("").unwrap();
+        assert_eq!(c.agent.approver, Approver::Off);
+        assert_eq!(c.agent.approver_threshold, 0.9);
+    }
+
+    #[test]
+    fn approver_profile_overrides_the_base() {
+        let c = Config::parse(
+            "[agent]\napprover = \"jev\"\napprover_threshold = 0.8\n\
+             [agents.a]\napprover = \"off\"\n[agents.b]\napprover_threshold = 0.95\n",
+        )
+        .unwrap();
+        assert_eq!(c.agent.approver, Approver::Jev);
+        let a = c.for_agent("a").unwrap();
+        assert_eq!(a.agent.approver, Approver::Off);
+        assert_eq!(a.agent.approver_threshold, 0.8);
+        let b = c.for_agent("b").unwrap();
+        assert_eq!(b.agent.approver, Approver::Jev);
+        assert_eq!(b.agent.approver_threshold, 0.95);
+    }
+
+    #[test]
+    fn approver_rejects_invalid_values() {
+        assert!(Config::parse("[agent]\napprover = \"maybe\"\n").is_err());
+        assert!(Config::parse("[agent]\napprover_threshold = 1.5\n").is_err());
+        assert!(Config::parse("[agent]\napprover_key = \"x\"\n").is_err());
+        let c = Config::parse("[agents.a]\napprover_threshold = -1.0\n").unwrap();
+        assert!(c.for_agent("a").is_err());
+    }
 
     #[test]
     fn local_allow_rules_add_to_harn_toml() {

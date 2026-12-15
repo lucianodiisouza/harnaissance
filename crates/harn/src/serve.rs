@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -86,6 +87,16 @@ pub struct App {
     /// Cloudflare Access's JWKS for `AuthMode::Proxy`, cached by team
     /// domain for [`CF_JWKS_TTL`] so every request does not refetch it.
     cf_jwks: Mutex<Option<CfJwks>>,
+    /// OIDC logins sent to the provider and not yet back, by `state`.
+    oidc_pending: Mutex<HashMap<String, OidcPending>>,
+}
+
+/// What `oidc_login` remembers until the provider redirects back.
+struct OidcPending {
+    verifier: String,
+    nonce: String,
+    /// Epoch ms, for `PENDING_LOGIN_TTL_MS`.
+    at: u64,
 }
 
 /// A cached Cloudflare Access JWKS, keyed by the team domain it came from.
@@ -285,6 +296,7 @@ impl App {
             login_attempts: Mutex::new(HashMap::new()),
             pending_logins: Mutex::new(HashMap::new()),
             cf_jwks: Mutex::new(None),
+            oidc_pending: Mutex::new(HashMap::new()),
         });
         let _ = app.this.set(Arc::downgrade(&app));
         app
@@ -499,8 +511,29 @@ impl App {
         Ok(None)
     }
 
+    /// Once a day, past `digestHour` local time, pushes a summary of what
+    /// happened across every project overnight.
+    fn send_digest_if_due(&self) -> Result<()> {
+        let settings = self.reg.settings()?;
+        if !settings.digest_enabled {
+            return Ok(());
+        }
+        let (today, hour) = local_now()?;
+        let last_sent = self.reg.digest_last_sent()?;
+        if !digest_due(last_sent.as_deref(), &today, hour, settings.digest_hour) {
+            return Ok(());
+        }
+        let now = crate::runlog::now_ms() as u64;
+        let text = compose_digest(&self.reg, now, self.hold()?)?;
+        self.reg.notify_push("Morning digest", &text);
+        self.reg.set_digest_last_sent(&today)
+    }
+
     pub fn tick(self: &Arc<Self>) -> Result<usize> {
         self.restart_when_idle();
+        if let Err(e) = self.send_digest_if_due() {
+            eprintln!("harn serve: digest: {e:#}");
+        }
         if let Err(e) = self.file_errors() {
             eprintln!("harn serve: filing error cards: {e:#}");
         }
@@ -1083,6 +1116,7 @@ impl App {
             }
         }
         let mut resent = false;
+        let mut reached: Option<Column> = None;
         let _ = self.update(p, &task.id, |t| {
             match outcome {
                 Ok(s) => {
@@ -1107,6 +1141,7 @@ impl App {
                     t.error = Some(format!("{e:#}"));
                 }
             }
+            reached = Some(t.column);
             // Comments left during the run send it straight back, first in
             // its priority, without waiting for a person in Review.
             if let Some(notes) = t.pending.take() {
@@ -1114,6 +1149,19 @@ impl App {
                 resent = true;
             }
         });
+        if !resent && matches!(reached, Some(Column::Review) | Some(Column::Failed)) {
+            if let Ok(settings) = self.reg.settings() {
+                if settings.notifications_enabled {
+                    let verb = if reached == Some(Column::Review) {
+                        "is ready for review"
+                    } else {
+                        "failed"
+                    };
+                    self.reg
+                        .notify_push(&format!("{} {verb}", p.name), &task.title);
+                }
+            }
+        }
         if resent {
             let _ = board.post(
                 &task.id,
@@ -1497,6 +1545,7 @@ impl App {
             prompt: text,
             system: &system,
             resume: session.claude_session.as_deref(),
+            approver: None,
         };
         let res = agent::run_streaming(&p.path, &acfg.agent, &req, &mut on_event)?;
         // A session the CLI no longer has: start over, with this message.
@@ -1605,6 +1654,7 @@ impl App {
     ) -> (u16, Value, Vec<(String, String)>) {
         let mut headers = Vec::new();
         match self.route(method, url, body, &auth, &mut headers) {
+            Ok(v) if headers.iter().any(|(k, _)| k == "Location") => (302, v, headers),
             Ok(v) => (200, v, headers),
             Err(Fail(code, msg)) => {
                 if code >= 500 && code != 502 {
@@ -1637,12 +1687,16 @@ impl App {
         let settings = self.reg.settings()?;
         let open_route = matches!(
             seg.as_slice(),
-            ["api", "auth", "setup"] | ["api", "auth", "login"] | ["api", "auth", "login", "totp"]
+            ["api", "auth", "setup"]
+                | ["api", "auth", "login"]
+                | ["api", "auth", "login", "totp"]
+                | ["api", "auth", "oidc", "login"]
+                | ["api", "auth", "oidc", "callback"]
         ) || (matches!(
             seg.as_slice(),
             ["api", "auth", "totp", "enroll"] | ["api", "auth", "totp", "confirm"]
         ) && pending_id_in(body).is_some());
-        if settings.auth.mode == AuthMode::Password && !open_route {
+        if matches!(settings.auth.mode, AuthMode::Password | AuthMode::Oidc) && !open_route {
             // A valid bearer token is a full stand-in for a session: no
             // cookie, and (being non-cookie auth) no CSRF check either.
             let bearer_ok = auth.bearer.is_some_and(|t| {
@@ -1674,6 +1728,10 @@ impl App {
             (Post, ["api", "auth", "login"]) => self.auth_login(body, &settings, extra),
             (Post, ["api", "auth", "login", "totp"]) => {
                 self.auth_login_totp(body, &settings, extra)
+            }
+            (Get, ["api", "auth", "oidc", "login"]) => self.oidc_login(&settings, extra),
+            (Get, ["api", "auth", "oidc", "callback"]) => {
+                self.oidc_callback(query, &settings, extra)
             }
             (Post, ["api", "auth", "logout"]) => self.auth_logout(auth, extra),
             (Post, ["api", "auth", "totp", "enroll"]) => self.totp_enroll(body),
@@ -1791,6 +1849,23 @@ impl App {
                     .unwrap_or_else(home_dir);
                 let l = crate::browse::list(&path).map_err(|e| bad(format!("{e:#}")))?;
                 Ok(json!(l))
+            }
+            (Get, ["api", "push", "vapid-public-key"]) => {
+                Ok(json!({ "publicKey": self.reg.vapid_public_key()? }))
+            }
+            (Post, ["api", "push", "subscribe"]) => {
+                let sub: crate::push::Subscription = parse(body)?;
+                self.reg.push_subscribe(sub)?;
+                Ok(json!({ "ok": true }))
+            }
+            (Delete, ["api", "push", "subscribe"]) => {
+                #[derive(Deserialize)]
+                struct B {
+                    endpoint: String,
+                }
+                let b: B = parse(body)?;
+                self.reg.push_unsubscribe(&b.endpoint)?;
+                Ok(json!({ "ok": true }))
             }
             (Get, ["api", "settings"]) => Ok(json!(self.reg.settings()?)),
             (Get, ["api", "status"]) => {
@@ -2119,6 +2194,80 @@ impl App {
             ),
         ));
         json!({ "ok": true, "csrf": csrf, "username": username })
+    }
+
+    /// Starts an OIDC login: remembers a fresh state, nonce and PKCE
+    /// verifier, and redirects (302) to the provider.
+    fn oidc_login(&self, settings: &Settings, extra: &mut Vec<(String, String)>) -> Reply {
+        if settings.auth.mode != AuthMode::Oidc {
+            return Err(not_found());
+        }
+        let cfg = &settings.auth.oidc;
+        let d = crate::oidc::discover(&cfg.issuer)
+            .map_err(|e| Fail(502, format!("OIDC discovery failed: {e:#}")))?;
+        let (state, nonce, verifier) = (
+            crate::auth::random_token(),
+            crate::auth::random_token(),
+            crate::auth::random_token(),
+        );
+        let now = crate::runlog::now_ms() as u64;
+        let url = crate::oidc::authorization_url(
+            &d,
+            cfg,
+            &state,
+            &nonce,
+            &crate::oidc::pkce_challenge(&verifier),
+        );
+        {
+            let mut pending = self.oidc_pending.lock().unwrap();
+            pending.retain(|_, p| now.saturating_sub(p.at) < PENDING_LOGIN_TTL_MS);
+            pending.insert(
+                state,
+                OidcPending {
+                    verifier,
+                    nonce,
+                    at: now,
+                },
+            );
+        }
+        extra.push(("Location".into(), url));
+        Ok(json!({ "ok": true }))
+    }
+
+    /// The provider's redirect back: exchanges the code, validates the ID
+    /// token, checks the allowlist, and issues a session.
+    fn oidc_callback(
+        &self,
+        query: &str,
+        settings: &Settings,
+        extra: &mut Vec<(String, String)>,
+    ) -> Reply {
+        if settings.auth.mode != AuthMode::Oidc {
+            return Err(not_found());
+        }
+        let cfg = &settings.auth.oidc;
+        if let Some(err) = query_param(query, "error") {
+            return Err(Fail(401, format!("the provider refused the login: {err}")));
+        }
+        let now = crate::runlog::now_ms() as u64;
+        let pending = query_param(query, "state")
+            .and_then(|s| self.oidc_pending.lock().unwrap().remove(&s))
+            .filter(|p| now.saturating_sub(p.at) < PENDING_LOGIN_TTL_MS)
+            .ok_or_else(|| Fail(401, "unknown or expired login state".into()))?;
+        let code = query_param(query, "code").ok_or_else(|| bad("missing code"))?;
+        let fail = |e: anyhow::Error| Fail(401, format!("OIDC login failed: {e:#}"));
+        let secret = crate::oidc::client_secret(cfg).map_err(|e| Fail(500, format!("{e:#}")))?;
+        let d = crate::oidc::discover(&cfg.issuer).map_err(fail)?;
+        let jwt =
+            crate::oidc::exchange_code(&d, cfg, &secret, &code, &pending.verifier).map_err(fail)?;
+        let jwks = crate::oidc::fetch_jwks(&d).map_err(fail)?;
+        let who =
+            crate::oidc::verify_id_token(&jwt, &jwks, &cfg.issuer, &cfg.client_id, &pending.nonce)
+                .map_err(fail)?;
+        if !crate::oidc::is_allowed(&who.email, cfg) {
+            return Err(Fail(403, format!("{} is not allowed to log in", who.email)));
+        }
+        Ok(self.issue_session(who.email, settings, now, extra))
     }
 
     fn auth_login(
@@ -3280,22 +3429,33 @@ impl App {
                 .unwrap_or_else(|_| cfg.agent.allowed_tools.clone()),
             None => cfg.agent.allowed_tools.clone(),
         };
-        let attempts: Vec<Value> = t
+        let events: Vec<Value> = t
             .runs
             .iter()
             .rev()
             .filter_map(|log| runs::detail(&p.path, log).ok().flatten())
-            .map(|d| {
-                d["events"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|e| e["event"] == "attempt")
-                    .cloned()
-                    .collect::<Vec<Value>>()
-            })
-            .find(|a| !a.is_empty())
+            .map(|d| d["events"].as_array().cloned().unwrap_or_default())
+            .find(|a| a.iter().any(|e| e["event"] == "attempt"))
             .unwrap_or_default();
+        let attempts: Vec<Value> = events
+            .iter()
+            .filter(|e| e["event"] == "attempt")
+            .cloned()
+            .collect();
+        // What the approver decided on each shell command of the run.
+        let decisions: Vec<&Value> = events.iter().filter(|e| e["event"] == "approver").collect();
+        let decision_for = |command: &str| {
+            decisions
+                .iter()
+                .rev()
+                .find(|d| d["command"].as_str() == Some(command))
+                .map(|d| {
+                    json!({
+                        "verdict": d["verdict"], "scores": d["scores"],
+                        "reason": d["reason"],
+                    })
+                })
+        };
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for e in &attempts {
@@ -3312,12 +3472,36 @@ impl App {
                 }
                 let rule = config::suggest_rule(tool, input);
                 let has = rule.as_ref().is_some_and(|r| allowed.contains(r));
+                let jev = input["command"].as_str().and_then(decision_for);
                 out.push(json!({
                     "tool": tool, "what": what, "rule": rule, "allowed": has,
-                    "reason": d["reason"],
+                    "reason": d["reason"], "approver": jev,
                 }));
             }
         }
+        // A call the approver refused is listed even when the agent's own
+        // report of refusals does not have it.
+        for d in decisions.iter().filter(|d| d["verdict"] != "approved") {
+            let Some(command) = d["command"].as_str() else {
+                continue;
+            };
+            let input = json!({ "command": command });
+            let what = crate::feed::tool_detail(&json!({ "name": "Bash", "input": input }));
+            if !seen.insert(what.clone()) {
+                continue;
+            }
+            let rule = config::suggest_rule("Bash", &input);
+            let has = rule.as_ref().is_some_and(|r| allowed.contains(r));
+            out.push(json!({
+                "tool": "Bash", "what": what, "rule": rule, "allowed": has,
+                "reason": null, "approver": decision_for(command),
+            }));
+        }
+        let approved: Vec<Value> = decisions
+            .iter()
+            .filter(|d| d["verdict"] == "approved")
+            .map(|d| json!({ "command": d["command"], "scores": d["scores"] }))
+            .collect();
         // A missing program explains the failure better than the refusals,
         // which are usually the agent looking for it.
         let missing = attempts.iter().rev().find_map(|e| {
@@ -3342,6 +3526,7 @@ impl App {
         };
         Ok(json!({
             "agent": t.agent, "denials": out, "missing": missing, "fallback": fallback,
+            "approved": approved,
         }))
     }
 
@@ -3958,6 +4143,61 @@ fn is_rework(t: &Task) -> bool {
     t.branch.is_some()
 }
 
+const DAY_MS: u64 = 24 * 3600 * 1000;
+
+/// Local calendar date ("YYYY-MM-DD") and hour (0-23), from the OS clock.
+fn local_now() -> Result<(String, u8)> {
+    let out = Command::new("date").arg("+%Y-%m-%d %H").output()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let (date, hour) = s
+        .split_once(' ')
+        .ok_or_else(|| anyhow!("unexpected `date` output: {s}"))?;
+    Ok((date.to_string(), hour.parse()?))
+}
+
+/// Whether a digest should go out now: local time has crossed `digest_hour`
+/// and today's has not already been sent.
+fn digest_due(last_sent: Option<&str>, today: &str, hour: u8, digest_hour: u8) -> bool {
+    hour >= digest_hour && last_sent != Some(today)
+}
+
+/// The overnight summary across every project: cards that reached Review or
+/// Failed in the last 24h, the day's spend, and why the worker is held, if
+/// it is.
+fn compose_digest(reg: &Registry, now: u64, hold: Option<Hold>) -> Result<String> {
+    let mut review = 0usize;
+    let mut failed = 0usize;
+    let mut lines = Vec::new();
+    for p in reg.list()? {
+        let tasks = Board::open(&p.path).list()?;
+        let r = tasks
+            .iter()
+            .filter(|t| t.column == Column::Review && t.updated_at + DAY_MS > now)
+            .count();
+        let f = tasks
+            .iter()
+            .filter(|t| t.column == Column::Failed && t.updated_at + DAY_MS > now)
+            .count();
+        if r > 0 || f > 0 {
+            lines.push(format!("- {}: {r} in review, {f} failed", p.name));
+        }
+        review += r;
+        failed += f;
+    }
+    let spent = reg.spent_since_day_before(now)?;
+    let mut text = format!(
+        "Overnight: {review} in review, {failed} failed, ${spent:.2} spent in the last 24h"
+    );
+    if let Some(h) = hold {
+        text.push_str(&format!("\nHeld: {}", h.reason));
+    }
+    if !lines.is_empty() {
+        text.push('\n');
+        text.push_str(&lines.join("\n"));
+    }
+    Ok(text)
+}
+
 fn unplanned(t: &Task, epics: &HashSet<&str>) -> bool {
     t.column == Column::Backlog
         && !t.is_epic()
@@ -4000,8 +4240,10 @@ pub fn serve(
             "harn serve: ** INSECURE: no authentication, listening on {bound} (not loopback) **"
         );
     }
-    if app.reg.settings()?.auth.mode == AuthMode::Password
-        && crate::auth::load_admin(app.reg.home())?.is_none()
+    if matches!(
+        app.reg.settings()?.auth.mode,
+        AuthMode::Password | AuthMode::Oidc
+    ) && crate::auth::load_admin(app.reg.home())?.is_none()
     {
         let token = crate::auth::create_setup_token(app.reg.home())?;
         eprintln!(
@@ -4412,6 +4654,131 @@ mod tests {
         }
     }
 
+    /// An app in `Oidc` mode against a fake provider, plus the provider.
+    fn oidc_app(emails: &[&str]) -> (tempfile::TempDir, Arc<App>, crate::oidc::support::Fake) {
+        let (home, app) = test_app();
+        let fake = crate::oidc::support::fake();
+        let secret = home.path().join("secret");
+        std::fs::write(&secret, "s3cret\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        app.reg
+            .save_settings(&crate::projects::Settings {
+                auth: crate::projects::AuthSettings {
+                    mode: AuthMode::Oidc,
+                    oidc: crate::projects::OidcSettings {
+                        issuer: fake.base.clone(),
+                        client_id: "cid".into(),
+                        client_secret_file: Some(secret.display().to_string()),
+                        redirect_url: "http://harn.test/api/auth/oidc/callback".into(),
+                        allowed_emails: emails.iter().map(|s| s.to_string()).collect(),
+                        ..Default::default()
+                    },
+                    ..crate::projects::AuthSettings::default()
+                },
+                ..crate::projects::Settings::default()
+            })
+            .unwrap();
+        (home, app, fake)
+    }
+
+    /// Runs login then callback; the fake signs `claims` (with the real
+    /// nonce filled in unless `claims` already has one).
+    fn oidc_round(
+        app: &App,
+        fake: &crate::oidc::support::Fake,
+        mut claims: Value,
+    ) -> (u16, Value, Vec<(String, String)>) {
+        let (code, _, headers) =
+            app.handle_authed(&Method::Get, "/api/auth/oidc/login", "", Auth::default());
+        assert_eq!(code, 302);
+        let loc = &headers.iter().find(|(k, _)| k == "Location").unwrap().1;
+        let query = loc.split_once('?').unwrap().1;
+        let nonce = query_param(query, "nonce").unwrap();
+        let state = query_param(query, "state").unwrap();
+        assert_eq!(query_param(query, "code_challenge_method").unwrap(), "S256");
+        if claims.get("nonce").is_none() {
+            claims["nonce"] = json!(nonce);
+        }
+        *fake.claims.lock().unwrap() = claims;
+        let (code, v, h) = app.handle_authed(
+            &Method::Get,
+            &format!("/api/auth/oidc/callback?code=abc&state={state}"),
+            "",
+            Auth::default(),
+        );
+        assert_eq!(
+            crate::oidc::pkce_challenge(&fake.verifier.lock().unwrap()),
+            query_param(query, "code_challenge").unwrap()
+        );
+        (code, v, h)
+    }
+
+    fn id_claims(fake: &crate::oidc::support::Fake, email: &str) -> Value {
+        json!({ "iss": fake.base, "aud": "cid", "exp": 9_999_999_999u64, "email": email })
+    }
+
+    #[test]
+    fn oidc_login_with_an_allowed_email_issues_a_session() {
+        let (_home, app, fake) = oidc_app(&["alice@example.com"]);
+        let (code, v, headers) = oidc_round(&app, &fake, id_claims(&fake, "alice@example.com"));
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["username"], "alice@example.com");
+        assert!(headers.iter().any(|(k, _)| k == "Set-Cookie"));
+        assert_eq!(app.sessions.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn oidc_login_outside_the_allowlist_is_a_403_without_a_session() {
+        let (_home, app, fake) = oidc_app(&["alice@example.com"]);
+        let (code, v, headers) = oidc_round(&app, &fake, id_claims(&fake, "mallory@evil.com"));
+        assert_eq!(code, 403);
+        assert!(v["error"].as_str().unwrap().contains("mallory@evil.com"));
+        assert!(!headers.iter().any(|(k, _)| k == "Set-Cookie"));
+        assert!(app.sessions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn oidc_rejects_the_wrong_issuer_or_audience() {
+        let (_home, app, fake) = oidc_app(&["alice@example.com"]);
+        let mut bad_iss = id_claims(&fake, "alice@example.com");
+        bad_iss["iss"] = json!("http://evil.example");
+        assert_eq!(oidc_round(&app, &fake, bad_iss).0, 401);
+        let mut bad_aud = id_claims(&fake, "alice@example.com");
+        bad_aud["aud"] = json!("someone-else");
+        assert_eq!(oidc_round(&app, &fake, bad_aud).0, 401);
+        assert!(app.sessions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn oidc_callback_needs_a_state_from_a_login_and_uses_it_once() {
+        let (_home, app, _fake) = oidc_app(&["alice@example.com"]);
+        let (code, _, _) = app.handle_authed(
+            &Method::Get,
+            "/api/auth/oidc/callback?code=abc&state=forged",
+            "",
+            Auth::default(),
+        );
+        assert_eq!(code, 401);
+    }
+
+    #[test]
+    fn oidc_mode_still_gates_the_api_and_keeps_password_login_open() {
+        let (_home, app, _fake) = oidc_app(&[]);
+        let (code, _, _) = app.handle_authed(&Method::Get, "/api/projects", "", Auth::default());
+        assert_eq!(code, 401);
+        let (code, _, _) = app.handle_authed(
+            &Method::Post,
+            "/api/auth/login",
+            r#"{"username":"x","password":"y"}"#,
+            Auth::default(),
+        );
+        assert_eq!(code, 401, "reaches the password check, not the gate");
+    }
+
     #[test]
     fn a_header_from_an_untrusted_ip_is_unauthenticated() {
         let (_home, app) = test_app();
@@ -4775,5 +5142,66 @@ mod tests {
         let err = fail(app.patch_task(&b.id, &json!({ "dependsOn": [a.id] }).to_string()));
         assert_eq!(err.0, 400);
         assert!(err.1.contains("cycle"), "{}", err.1);
+    }
+
+    #[test]
+    fn digest_is_due_only_once_past_the_hour() {
+        assert!(!digest_due(None, "2026-12-01", 7, 8), "before digest_hour");
+        assert!(digest_due(None, "2026-12-01", 8, 8), "at digest_hour");
+        assert!(digest_due(None, "2026-12-01", 20, 8), "well past it");
+        assert!(
+            !digest_due(Some("2026-12-01"), "2026-12-01", 20, 8),
+            "already sent today"
+        );
+        assert!(
+            digest_due(Some("2026-11-30"), "2026-12-01", 8, 8),
+            "sent, but on a previous day"
+        );
+    }
+
+    #[test]
+    fn digest_text_counts_review_and_failed_cards_and_spend() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Registry::new(home.path().to_path_buf());
+        let repo = git::tests::temp_repo();
+        let p = reg.add(repo.path(), Some("demo")).unwrap();
+        let board = Board::open(&p.path);
+
+        let mut in_review = Task::new(&p.id, "ships", "", Column::Review, 1.0);
+        board.save(&mut in_review).unwrap();
+        let mut failed = Task::new(&p.id, "broke", "", Column::Failed, 2.0);
+        board.save(&mut failed).unwrap();
+        let mut old_failed = Task::new(&p.id, "stale", "", Column::Failed, 3.0);
+        board.save(&mut old_failed).unwrap();
+        old_failed.updated_at -= DAY_MS + 1000;
+        let path = p
+            .path
+            .join(git::HARN_DIR)
+            .join("board")
+            .join(format!("{}.json", old_failed.id));
+        std::fs::write(&path, serde_json::to_vec_pretty(&old_failed).unwrap()).unwrap();
+        let mut still_running = Task::new(&p.id, "running", "", Column::Running, 4.0);
+        board.save(&mut still_running).unwrap();
+
+        reg.spend(&p.id, "run", 3.5).unwrap();
+
+        let now = crate::runlog::now_ms() as u64;
+        let text = compose_digest(&reg, now, None).unwrap();
+        assert!(text.contains("1 in review"), "{text}");
+        assert!(text.contains("1 failed"), "{text}");
+        assert!(text.contains("$3.50"), "{text}");
+        assert!(text.contains("demo"), "{text}");
+
+        let held = compose_digest(
+            &reg,
+            now,
+            Some(Hold {
+                kind: "budget",
+                reason: "over budget".into(),
+                until: None,
+            }),
+        )
+        .unwrap();
+        assert!(held.contains("Held: over budget"), "{held}");
     }
 }

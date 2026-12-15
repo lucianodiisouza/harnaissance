@@ -145,6 +145,30 @@ fn shared_context(reg: &Registry, root: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
+/// How much of a card's spec the approver gets.
+const APPROVER_SPEC_CHARS: usize = 500;
+
+/// The card's title and a short slice of its spec: all of the task the
+/// approver sees.
+fn approver_task(task: &str) -> String {
+    let (title, spec) = task.split_once('\n').unwrap_or((task, ""));
+    let spec: String = spec.trim().chars().take(APPROVER_SPEC_CHARS).collect();
+    if spec.is_empty() {
+        title.to_string()
+    } else {
+        format!("{title}\n\n{spec}")
+    }
+}
+
+/// The decisions the approver hook appended to `path`, in order.
+fn read_decisions(path: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
+}
+
 /// Runs `task` in the repo containing `cwd`. `base` is the revision the task
 /// branch starts from (defaults to HEAD when `None`). Progress goes to stderr.
 pub fn run(cwd: &Path, task: &str, cfg: &Config, base: Option<&str>) -> Result<Summary> {
@@ -267,11 +291,24 @@ pub fn run_observed(
             "harn: attempt {attempt}/{}: running {}",
             cfg.max_attempts, cfg.agent.command
         );
+        let approver_log = std::env::temp_dir().join(format!(
+            "harn-approver-{}-{attempt}.jsonl",
+            log.path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        ));
+        let _ = std::fs::remove_file(&approver_log);
+        let approver_task = approver_task(task);
         let req = agent::Request {
             prompt: &prompt,
             // The first call carries the context; resumed sessions already have it.
             system: if session.is_none() { &system } else { "" },
             resume: session.as_deref(),
+            approver: Some(agent::ApproverRun {
+                task: &approver_task,
+                log: &approver_log,
+            }),
         };
         // The feed goes to stderr and, line by line, to the run log, so a
         // dashboard can follow the run while it happens.
@@ -282,6 +319,12 @@ pub fn run_observed(
                 &json!({ "attempt": attempt, "role": role_name, "line": line.trim_start() }),
             );
         })?;
+        for d in read_decisions(&approver_log) {
+            let mut d = d;
+            d["attempt"] = json!(attempt);
+            let _ = log.event("approver", &d);
+        }
+        let _ = std::fs::remove_file(&approver_log);
         summary.usage.add(&res.usage);
         summary.cost_usd += res.total_cost_usd;
         summary.tools.extend(res.tools.iter().cloned());
@@ -446,6 +489,7 @@ fn review(
         prompt: "Review the change on this branch.",
         system: &system,
         resume: None,
+        approver: None,
     };
     let res = agent::run(&wt.path, &rcfg.agent, &req, &mut |line| {
         eprintln!("{line}");
@@ -537,6 +581,15 @@ pub fn render(s: &Summary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_approver_gets_the_title_and_a_slice_of_the_spec() {
+        assert_eq!(approver_task("Fix it"), "Fix it");
+        let long = format!("Fix it\n\n{}", "x".repeat(900));
+        let t = approver_task(&long);
+        assert!(t.starts_with("Fix it\n\nxxx"));
+        assert_eq!(t.chars().count(), "Fix it\n\n".len() + 500);
+    }
 
     #[test]
     fn commit_message_has_title_and_trailers() {
