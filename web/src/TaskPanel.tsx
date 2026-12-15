@@ -503,7 +503,17 @@ type Denial = {
   allowed: boolean;
   /** Why the auto mode classifier refused it; null for the rules. */
   reason: string | null;
+  /** What the approver decided on this call, when it took part. */
+  approver?: { verdict: string; scores: Record<string, number>; reason: string | null } | null;
 };
+
+/** How the approver's refusal reads on the card. */
+function approverLine(a: NonNullable<Denial["approver"]>): string {
+  if (a.verdict === "denied_list") return "blocked by harn's deny list";
+  if (a.verdict === "error") return "Jev unavailable";
+  const scores = Object.entries(a.scores ?? {}).map(([q, v]) => `${q} ${v.toFixed(2)}`);
+  return scores.length ? `Jev: ${scores.join(" · ")}` : "Jev refused it";
+}
 
 /**
  * Tool calls the agent's permissions refused in its latest run. Nobody is
@@ -516,6 +526,7 @@ function Blocked({ t }: { t: Task }) {
     denials: Denial[];
     missing: { name: string; command: string } | null;
     fallback: { wanted: string; started: string } | null;
+    approved?: { command: string; scores: Record<string, number> }[];
   }>(`/api/tasks/${t.id}/denials`, t.column === "running" ? 3000 : 15000);
   const [done, setDone] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState<string | null>(null);
@@ -524,7 +535,8 @@ function Blocked({ t }: { t: Task }) {
   const list = data?.denials ?? [];
   const missing = data?.missing ?? null;
   const fallback = data?.fallback ?? null;
-  if ((!list.length && !missing && !fallback) || t.column === "done") return null;
+  const approved = data?.approved ?? [];
+  if ((!list.length && !missing && !fallback && !approved.length) || t.column === "done") return null;
   const who = data?.agent ?? "implementer";
   const allow = async (rule: string) => {
     setBusy(rule);
@@ -547,6 +559,7 @@ function Blocked({ t }: { t: Task }) {
               <span className="blocked-tool">{d.tool}</span>
               <code>{d.what.startsWith(`${d.tool} `) ? d.what.slice(d.tool.length + 1) : d.what}</code>
               {d.reason && <span className="blocked-reason">Classifier: {d.reason}</span>}
+              {d.approver && <span className="blocked-reason">{approverLine(d.approver)}</span>}
             </span>
             {d.rule && (done[d.rule] || (d.allowed && !/[|;&]/.test(d.what))) ? (
               <span className="blocked-note ok">✓ Allowed from the next attempt</span>
@@ -627,6 +640,20 @@ function Blocked({ t }: { t: Task }) {
       </div>
       {fallbackNote}
       {list.length > 0 && denials}
+      {approved.length > 0 && (
+        <details className="blocked-approved">
+          <summary>
+            Jev approved {approved.length} {approved.length === 1 ? "call" : "calls"}
+          </summary>
+          <ul>
+            {approved.map((a, i) => (
+              <li key={i}>
+                <code>{a.command}</code>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
     </section>
   );
 }

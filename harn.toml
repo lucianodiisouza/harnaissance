@@ -20,6 +20,15 @@ permission_mode = "auto"
 sandbox = true
 allowed_tools = ["Bash(cargo *)", "Bash(git status *)", "Bash(git diff *)", "Bash(ls *)", "Bash(which *)", "Bash(cd *)", "Bash(export *)", "Bash(printenv *)", "Bash(echo *)", "Bash(find *)", "Read", "Bash(npx tsc *)", "Bash(sed *)", "Bash(python3 *)", "Bash(node *)", "Bash(npm *)", "Bash(cargo run *)", "Bash(mkdir *)", "Bash(git rm *)", "Bash(npx *)"]
 
+# The approver (off by default): with approver = "jev", shell calls no allow
+# rule covers are judged by TypeSafe AI's Jev via OpenRouter instead of being
+# refused. The key comes from OPENROUTER_API_KEY or harn's home, never from
+# here. See the README. A profile can override both settings:
+#   approver = "jev"
+#   approver_threshold = 0.9      # every score must be at least this
+# [agents.research]
+#   approver = "off"
+
 # Research cards: the implementer's tools plus web search and fetch.
 [agents.research]
 description = "Researches options on the web and writes up a recommendation"

@@ -1508,6 +1508,7 @@ impl App {
             prompt: text,
             system: &system,
             resume: session.claude_session.as_deref(),
+            approver: None,
         };
         let res = agent::run_streaming(&p.path, &acfg.agent, &req, &mut on_event)?;
         // A session the CLI no longer has: start over, with this message.
@@ -3374,22 +3375,33 @@ impl App {
                 .unwrap_or_else(|_| cfg.agent.allowed_tools.clone()),
             None => cfg.agent.allowed_tools.clone(),
         };
-        let attempts: Vec<Value> = t
+        let events: Vec<Value> = t
             .runs
             .iter()
             .rev()
             .filter_map(|log| runs::detail(&p.path, log).ok().flatten())
-            .map(|d| {
-                d["events"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|e| e["event"] == "attempt")
-                    .cloned()
-                    .collect::<Vec<Value>>()
-            })
-            .find(|a| !a.is_empty())
+            .map(|d| d["events"].as_array().cloned().unwrap_or_default())
+            .find(|a| a.iter().any(|e| e["event"] == "attempt"))
             .unwrap_or_default();
+        let attempts: Vec<Value> = events
+            .iter()
+            .filter(|e| e["event"] == "attempt")
+            .cloned()
+            .collect();
+        // What the approver decided on each shell command of the run.
+        let decisions: Vec<&Value> = events.iter().filter(|e| e["event"] == "approver").collect();
+        let decision_for = |command: &str| {
+            decisions
+                .iter()
+                .rev()
+                .find(|d| d["command"].as_str() == Some(command))
+                .map(|d| {
+                    json!({
+                        "verdict": d["verdict"], "scores": d["scores"],
+                        "reason": d["reason"],
+                    })
+                })
+        };
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for e in &attempts {
@@ -3406,12 +3418,36 @@ impl App {
                 }
                 let rule = config::suggest_rule(tool, input);
                 let has = rule.as_ref().is_some_and(|r| allowed.contains(r));
+                let jev = input["command"].as_str().and_then(decision_for);
                 out.push(json!({
                     "tool": tool, "what": what, "rule": rule, "allowed": has,
-                    "reason": d["reason"],
+                    "reason": d["reason"], "approver": jev,
                 }));
             }
         }
+        // A call the approver refused is listed even when the agent's own
+        // report of refusals does not have it.
+        for d in decisions.iter().filter(|d| d["verdict"] != "approved") {
+            let Some(command) = d["command"].as_str() else {
+                continue;
+            };
+            let input = json!({ "command": command });
+            let what = crate::feed::tool_detail(&json!({ "name": "Bash", "input": input }));
+            if !seen.insert(what.clone()) {
+                continue;
+            }
+            let rule = config::suggest_rule("Bash", &input);
+            let has = rule.as_ref().is_some_and(|r| allowed.contains(r));
+            out.push(json!({
+                "tool": "Bash", "what": what, "rule": rule, "allowed": has,
+                "reason": null, "approver": decision_for(command),
+            }));
+        }
+        let approved: Vec<Value> = decisions
+            .iter()
+            .filter(|d| d["verdict"] == "approved")
+            .map(|d| json!({ "command": d["command"], "scores": d["scores"] }))
+            .collect();
         // A missing program explains the failure better than the refusals,
         // which are usually the agent looking for it.
         let missing = attempts.iter().rev().find_map(|e| {
@@ -3436,6 +3472,7 @@ impl App {
         };
         Ok(json!({
             "agent": t.agent, "denials": out, "missing": missing, "fallback": fallback,
+            "approved": approved,
         }))
     }
 
