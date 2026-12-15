@@ -31,6 +31,8 @@ pub struct Config {
     pub max_cost_usd: f64,
     /// What `harn serve` does without asking.
     pub autopilot: Autopilot,
+    /// Steps autopilot holds for a person's approval.
+    pub approvals: Approvals,
     /// How the board shows this project's cards.
     pub board: BoardConfig,
     /// Overrides for the agent catalog (`[catalog.claude] models = [...]`).
@@ -490,6 +492,19 @@ pub fn valid_prefix(p: &str) -> bool {
             && p.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
+/// `[approvals]`: rules that hold autopilot's land or pull request step for
+/// a person. All empty by default.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Approvals {
+    /// Deploy environments that need approval (parsed, not enforced yet).
+    pub deploy: Vec<String>,
+    /// Globs matched against the files the card's branch changed.
+    pub paths: Vec<String>,
+    /// Hold a card whose cost is above this (USD). 0 means off.
+    pub cost_usd: f64,
+}
+
 /// What the board does on its own for this project.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -731,6 +746,7 @@ impl Default for Config {
             verify: VerifyConfig::default(),
             max_cost_usd: 0.0,
             autopilot: Autopilot::default(),
+            approvals: Approvals::default(),
             board: BoardConfig::default(),
             catalog: CatalogConfig::default(),
             retrieval: RetrievalConfig::default(),
@@ -834,6 +850,10 @@ impl Config {
         anyhow::ensure!(
             config.max_cost_usd >= 0.0,
             "max_cost_usd cannot be negative"
+        );
+        anyhow::ensure!(
+            config.approvals.cost_usd >= 0.0,
+            "approvals.cost_usd cannot be negative"
         );
         anyhow::ensure!(
             !config.autopilot.plan || config.autopilot.queue,
@@ -1281,6 +1301,19 @@ pub fn allow_local(root: &Path, agent: Option<&str>, rule: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn approvals_parse_default_empty_and_reject_negative_cost() {
+        let c = Config::parse(
+            "[approvals]\ndeploy = [\"prod\"]\npaths = [\"migrations/**\"]\ncost_usd = 5.5\n",
+        )
+        .unwrap();
+        assert_eq!(c.approvals.deploy, vec!["prod"]);
+        assert_eq!(c.approvals.paths, vec!["migrations/**"]);
+        assert_eq!(c.approvals.cost_usd, 5.5);
+        assert_eq!(Config::parse("").unwrap().approvals, Approvals::default());
+        assert!(Config::parse("[approvals]\ncost_usd = -1\n").is_err());
+    }
+
     #[test]
     fn routing_routes_parse_in_order() {
         let c = Config::parse(

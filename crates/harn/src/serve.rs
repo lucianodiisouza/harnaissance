@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::agent;
+use crate::approvals::{self, Step};
 use crate::assistant::{self, Action, Sessions};
 use crate::board::{self, Board, ChatEntry, Column, Kind, RouteRecord, Source, Task};
 use crate::config::{self, Config, RouteRole};
@@ -1203,6 +1204,10 @@ impl App {
             .map(|c| c.autopilot.clone())
             .unwrap_or_default();
         let no_checks = cfg.as_ref().is_ok_and(|c| c.checks.is_empty());
+        let approvals = cfg
+            .as_ref()
+            .map(|c| c.approvals.clone())
+            .unwrap_or_default();
         if let Some(why) = cfg
             .as_ref()
             .ok()
@@ -1461,6 +1466,7 @@ impl App {
                         t.error = None;
                         t.land_attempts = 0;
                         t.land_retry_at = None;
+                        t.hold = None;
                     } else {
                         t.column = Column::Failed;
                         t.error = Some(s.error.unwrap_or_else(|| {
@@ -1509,6 +1515,22 @@ impl App {
             && self.hold_without_checks(p, &board, &task.id, &autopilot, approved, no_checks);
         if held {
             // Stays in Review for a person.
+        } else if approved
+            && !resent
+            && autopilot.land != config::Land::Review
+            && self.hold_for_approval(
+                p,
+                &board,
+                &task.id,
+                &approvals,
+                if autopilot.land == config::Land::Pr {
+                    Step::Pr
+                } else {
+                    Step::Land
+                },
+            )
+        {
+            // Waits for Approve or Reject.
         } else if approved && !resent && autopilot.land == config::Land::Merge {
             self.land_or_requeue(p, &task.id);
         } else if approved && !resent && autopilot.land == config::Land::Pr {
@@ -1548,6 +1570,114 @@ impl App {
         if let Some(text) = left {
             t.pending = Some(join_notes(t.pending.take(), &text));
         }
+    }
+
+    /// Checks the `[approvals]` rules for a card autopilot is about to land.
+    /// When one applies, saves the hold, says so on the card and sends one
+    /// push; true means autopilot must stop here.
+    fn hold_for_approval(
+        &self,
+        p: &Project,
+        board: &Board,
+        id: &str,
+        approvals: &config::Approvals,
+        step: Step,
+    ) -> bool {
+        let Ok(Some(t)) = board.get(id) else {
+            return false;
+        };
+        let changed: Vec<String> = match (&t.base, &t.branch) {
+            (Some(base), Some(branch)) => git::git(
+                &p.path,
+                &["diff", "--name-only", &format!("{base}...{branch}")],
+            )
+            .map(|o| o.lines().map(str::to_string).collect())
+            .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let now = crate::runlog::now_ms() as u64;
+        let Some(hold) = approvals::check(approvals, &changed, t.cost_usd, step, now) else {
+            return false;
+        };
+        let rule = hold.rule.clone();
+        let _ = self.update(p, id, |t| t.hold = Some(hold));
+        let _ = board.post(
+            id,
+            &ChatEntry::new(
+                "harn",
+                "status",
+                format!("Autopilot is waiting for approval ({rule}). Approve or reject it."),
+            ),
+        );
+        if self.reg.settings().is_ok_and(|s| s.notifications_enabled) {
+            self.reg.notify_push(
+                &format!("{} needs approval", p.name),
+                &format!("{}: {rule}", t.title),
+            );
+        }
+        true
+    }
+
+    /// A person approves the held step: it runs without checking the rules again.
+    fn approve_task(&self, id: &str) -> Reply {
+        let (p, step) = {
+            let _g = self.lock.lock().unwrap();
+            let (p, board, mut t) = self.task(id)?;
+            let step = match &t.hold {
+                Some(h) if h.state == approvals::State::Waiting => h.step,
+                _ => return Err(conflict("this card is not waiting for approval")),
+            };
+            t.hold = None;
+            board.save(&mut t)?;
+            board.post(
+                id,
+                &ChatEntry::new(
+                    "harn",
+                    "status",
+                    "A person approved it; autopilot continues.",
+                ),
+            )?;
+            (p, step)
+        };
+        match step {
+            Step::Land => self.land_or_requeue(&p, id),
+            Step::Pr => {
+                if let Err(Fail(_, msg)) = self.open_pr(id) {
+                    let _ = Board::open(&p.path).post(
+                        id,
+                        &ChatEntry::new(
+                            "harn",
+                            "error",
+                            format!("Could not open a pull request, so it waits in Review: {msg}"),
+                        ),
+                    );
+                }
+            }
+        }
+        let _g = self.lock.lock().unwrap();
+        let (_, _, t) = self.task(id)?;
+        Ok(json!({ "task": t }))
+    }
+
+    /// A person rejects the held step: the card stays in Review and autopilot
+    /// never lands it.
+    fn reject_task(&self, id: &str) -> Reply {
+        let _g = self.lock.lock().unwrap();
+        let (_, board, mut t) = self.task(id)?;
+        match t.hold.as_mut() {
+            Some(h) if h.state == approvals::State::Waiting => h.state = approvals::State::Rejected,
+            _ => return Err(conflict("this card is not waiting for approval")),
+        }
+        board.save(&mut t)?;
+        board.post(
+            id,
+            &ChatEntry::new(
+                "harn",
+                "status",
+                "A person rejected it; it stays in Review and autopilot will not land it.",
+            ),
+        )?;
+        Ok(json!({ "task": t }))
     }
 
     /// For a card that reached Review in a project with no `checks`: looks
@@ -2811,6 +2941,8 @@ impl App {
             (Post, ["api", "tasks", id, "handback"]) => self.handback_task(id),
             (Get, ["api", "tasks", id, "denials"]) => self.denials(id),
             (Post, ["api", "tasks", id, "allow"]) => self.allow(id, body),
+            (Post, ["api", "tasks", id, "approve"]) => self.approve_task(id),
+            (Post, ["api", "tasks", id, "reject"]) => self.reject_task(id),
             (Post, ["api", "tasks", id, "plan"]) => self.start_plan(id),
             (Get, ["api", "tasks", id, "chat"]) => {
                 let (_, board, _) = self.task(id)?;
@@ -4504,7 +4636,10 @@ impl App {
                 continue;
             }
             for t in Board::open(&p.path).list()? {
-                if t.column == Column::Review && t.land_retry_at.is_some_and(|at| at <= now) {
+                if t.column == Column::Review
+                    && t.hold.is_none()
+                    && t.land_retry_at.is_some_and(|at| at <= now)
+                {
                     let _ = self.update(&p, &t.id, |t| t.land_retry_at = None);
                     let app = Arc::clone(self);
                     let (p2, id) = (p.clone(), t.id.clone());

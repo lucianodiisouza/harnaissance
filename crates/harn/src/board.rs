@@ -176,6 +176,9 @@ pub struct Task {
     /// The route each role ran on, one record per run and role.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<RouteRecord>,
+    /// Autopilot is holding the land or pull request step for a person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<crate::approvals::Hold>,
 }
 
 /// The route a role used in one run, and why it was chosen.
@@ -243,6 +246,7 @@ impl Task {
             paused: false,
             by_hand: false,
             routes: Vec::new(),
+            hold: None,
         }
     }
 
