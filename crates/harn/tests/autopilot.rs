@@ -335,7 +335,13 @@ fn usage_limit_resumes_on_its_existing_worktree_after_the_pause() {
     let id = new_card(&e.app, "ready");
     let url = format!("/api/tasks/{id}");
     assert_eq!(e.app.tick().unwrap(), 1);
-    idle(&e.app);
+    // Waits without ticking: another tick could restart the requeued card
+    // before the pause is recorded.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while call(&e.app, Method::Get, "/api/status", json!(null))["running"] != 0 {
+        assert!(Instant::now() < deadline, "timed out waiting for the run");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 
     let t = call(&e.app, Method::Get, &url, json!(null));
     assert_eq!(t["column"], "ready", "{t}");
