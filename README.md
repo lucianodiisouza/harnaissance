@@ -154,6 +154,8 @@ Drag cards between Backlog and Ready and within them; the other moves happen on 
 
 **Keeping track of the team.** Every card has a number that never changes (`#12`, or `WEB-12` with `[board] prefix = "WEB"` in `harn.toml`, also set in Config), shown on the card and used in its link (`#/p/<project>/t/12`). A card has a priority, P0 (urgent) to P3 (low), P2 by default: Ready and autopilot's Backlog planning go by priority first, then by the board's order, and a card dragged among cards of another priority takes theirs. A card can be an **epic**: it never runs and is not planned, it groups the cards whose parent it is (the planner's split-off cards stay under their card, so epic > task > subtask), shows how many are done, and moves to Done with its last card. The bar above the board searches by text or number, filters by priority, agent and epic, sorts by priority, newest or recently updated, and groups each column by epic. The **Team** view shows each agent and its load, what is running with its latest step, what comes next in Ready, what waits for you in Review, what failed, and each epic's progress.
 
+**Cards that share files wait for each other.** A card's `touches` are the files or folders it is expected to change. The planner sets them; when a card reaches Ready with none, harn predicts them from the files its text names and the files whose indexed symbols (`fn`, `struct`, `enum`, `trait`) it mentions, at most 8. A Ready card whose `touches` overlap those of a Running card in the same project does not start; the board card and its panel say `Waiting for #N: shares <files>` until that card leaves Running. The reason is computed on every read (`waitingOn` in the task JSON) and never stored.
+
 Each card is a conversation. It holds your messages, the planner's spec, a summary of each run, the reviewer's comments and every status change, and shows what the agent is doing while it runs. What you type goes to whoever holds the card:
 
 | Column | Your message |
@@ -484,6 +486,23 @@ docker version --format '{{.Server.Version}}'
 A version number means the daemon is reachable; harn runs this same command before starting a card and fails the card with the error if it does not answer. If a card's container starts but the agent sees an empty worktree, the folder is not shared with the VM: add it as above.
 
 On a VPS, see [docs/deploying-vps.md](docs/deploying-vps.md#running-cards-in-containers).
+
+### Models by tier (`[models]`)
+
+Name up to three models and harn picks one per card and role, so cheap work does not run on the heaviest model:
+
+```toml
+[models]
+light = "haiku"
+standard = "sonnet"
+heavy = "opus"
+```
+
+- **Tiers.** `light`, `standard` and `heavy`. A tier left unset falls back to the next one up (light, then standard, then heavy); `heavy` has no fallback. With no `[models]` at all, nothing changes and `[agent] model` is used.
+- **Rules.** The planner runs on `light`, the reviewer on `standard`. The implementer runs on `standard`, except a card that only touches docs (a title starting with "doc", or only `.md` files and `docs/` paths) goes to `light`, and a long card (over 4000 characters) or a checklist naming files in three or more top-level folders goes to `heavy`.
+- **Escalation.** An implementer goes to `heavy` once a card has already run, or from the second attempt of a run, after the checks failed.
+- **Profile override.** A model that is fixed wins over any tier: an `[agents.<name>]` profile with its own `model`, or an agent a person chose for the card. The base `[agent] model` is then used.
+- **What you see.** The model used and the reason (`heavy: attempt 2 failed checks`) are in the run log, and the card's panel shows `Model <name>: <reason>`.
 
 ## Products with several repos
 

@@ -140,6 +140,11 @@ export type Task = {
   dependsOn: string[];
   /** 1-based position among this project's Ready cards; null off the Ready column. */
   queuePosition: number | null;
+  /** Ready only: the Running card holding this one back, and the files they share. Computed by the server. */
+  waitingOn?: { number: number; files: string[] } | null;
+  /** The model the card ran on and why it was chosen. */
+  model?: string | null;
+  modelReason?: string | null;
   /** Automatic land attempts (rebase requeues and retries) since the last passing run. */
   landAttempts?: number;
   /** Epoch ms when autopilot retries landing again; absent when not waiting. */

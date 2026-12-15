@@ -5,7 +5,7 @@ import { go } from "./App";
 import { NewTask } from "./Dialogs";
 import { TaskPanel } from "./TaskPanel";
 import { Team } from "./Team";
-import { cardHref, cardRef, epicOf, findCard, landNote, matches, PRIORITIES, progress, QUEUED, queueCmp, touchesOverlap } from "./cards";
+import { cardHref, cardRef, epicOf, findCard, landNote, matches, PRIORITIES, progress, QUEUED, queueCmp, waitingText } from "./cards";
 import { Button, ChoicePill, Dot, EmptyState, Hint, Input, Picker, Pill, Priority as PriorityTag, Progress, Pulse, Tabs, Tag, Toast } from "./ui";
 import "./Board.css";
 export const COLUMNS: { id: Column; label: string; hint: string }[] = [
@@ -203,16 +203,6 @@ export function Board({
             .filter((d): d is Task => !!d && d.column !== "done")
             .map((d) => ({ ref: cardRef(d, prefixes[d.project] ?? ""), title: d.title, failed: d.column === "failed" }))}
           held={finishProjects.has(t.project) && t.column === "ready" && !t.branch}
-          sameFilesRef={
-            t.column === "ready"
-              ? (() => {
-                  const blocker = data.find(
-                    (x) => x.project === t.project && x.column === "running" && touchesOverlap(x.touches, t.touches),
-                  );
-                  return blocker ? cardRef(blocker, prefixes[blocker.project] ?? "") : null;
-                })()
-              : null
-          }
           draggable={canReorder && DRAGGABLE.includes(t.column) && t.kind !== "epic"}
           dragging={dragging?.id === t.id}
           onDragStart={() => setDragging(t)}
@@ -482,7 +472,6 @@ function Card({
   epicProgress,
   waitingOn,
   held,
-  sameFilesRef,
   draggable,
   dragging,
   onDragStart,
@@ -498,7 +487,6 @@ function Card({
   waitingOn: { ref: string; title: string; failed: boolean }[];
   /** Ready and held back by finish mode: nothing new starts until it lifts. */
   held: boolean;
-  sameFilesRef: string | null;
   draggable: boolean;
   dragging: boolean;
   onDragStart: () => void;
@@ -571,7 +559,7 @@ function Card({
         </div>
       )}
       {waitingOn.length === 0 && held && <div className="status-line waiting">Waiting: finish mode</div>}
-      {sameFilesRef && <div className="status-line waiting">Waiting for {sameFilesRef} (same files)</div>}
+      {waitingText(t, prefix) && <div className="status-line waiting">{waitingText(t, prefix)}</div>}
       {t.column === "ready" && t.queuePosition !== null && t.queuePosition > 2 && (
         <div className="status-line">{ordinal(t.queuePosition)} in queue</div>
       )}

@@ -3794,9 +3794,9 @@ impl App {
                     .enumerate()
                     .map(|(i, t)| (t.id.clone(), i + 1))
                     .collect();
-                for t in tasks {
+                for t in &tasks {
                     let pos = position.get(&t.id).copied();
-                    rows.push((t.order, pos, t));
+                    rows.push((t.order, pos, waiting_on(t, &tasks), t.clone()));
                 }
             }
         }
@@ -3804,9 +3804,10 @@ impl App {
         rows.sort_by(|a, b| a.0.total_cmp(&b.0));
         let out = rows
             .into_iter()
-            .map(|(_, pos, t)| {
+            .map(|(_, pos, waiting, t)| {
                 let mut v = self.task_json(&t);
                 v["queuePosition"] = json!(pos);
+                v["waitingOn"] = json!(waiting);
                 v
             })
             .collect::<Vec<_>>();
@@ -5654,6 +5655,27 @@ fn pick_ready<P: PartialEq>(
     }
 }
 
+/// Why a Ready card is not running: a Running card of the same project
+/// touches the same files. Returns that card's number and the card's own
+/// paths that overlap it. Computed on every read, never stored.
+fn waiting_on(t: &Task, all: &[Task]) -> Option<Value> {
+    if t.column != Column::Ready || t.is_epic() {
+        return None;
+    }
+    all.iter()
+        .filter(|x| x.project == t.project && x.column == Column::Running)
+        .filter(|x| board::touches_overlap(&t.touches, &x.touches))
+        .min_by_key(|x| x.number)
+        .map(|x| {
+            let files: Vec<&String> = t
+                .touches
+                .iter()
+                .filter(|p| board::touches_overlap(std::slice::from_ref(*p), &x.touches))
+                .collect();
+            json!({ "number": x.number, "files": files })
+        })
+}
+
 /// In finish mode, tier 1 (0) is a card with a branch and feedback to apply;
 /// tier 2 (1) is a card with a branch and none. Only called on cards that
 /// already passed `pick_ready`'s no-branch filter.
@@ -6667,6 +6689,43 @@ mod tests {
 
         let out = app.patch_task(&t.id, &json!({ "dependsOn": [dep.id] }).to_string());
         assert_eq!(fail(out).0, 409);
+    }
+
+    #[test]
+    fn waiting_on_names_the_running_card_that_shares_files() {
+        let (_home, app) = test_app();
+        let board = Board::open(&app.reg.get("p").unwrap().unwrap().path);
+        let mut run = Task::new("p", "run", "", Column::Running, 1.0);
+        run.touches = vec!["crates/harn/src".into()];
+        board.save(&mut run).unwrap();
+        let mut held = Task::new("p", "held", "", Column::Ready, 2.0);
+        held.touches = vec!["crates/harn/src/serve.rs".into(), "README.md".into()];
+        board.save(&mut held).unwrap();
+        let mut free = Task::new("p", "free", "", Column::Ready, 3.0);
+        free.touches = vec!["README.md".into()];
+        board.save(&mut free).unwrap();
+
+        let waiting = |out: &Value, id: &str| {
+            out.as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == id)
+                .unwrap()["waitingOn"]
+                .clone()
+        };
+        let out = app.tasks(None).unwrap();
+        assert_eq!(
+            waiting(&out, &held.id),
+            json!({ "number": run.number, "files": ["crates/harn/src/serve.rs"] })
+        );
+        assert_eq!(waiting(&out, &free.id), Value::Null);
+        assert_eq!(waiting(&out, &run.id), Value::Null);
+
+        let mut done = board.get(&run.id).unwrap().unwrap();
+        done.column = Column::Review;
+        board.save(&mut done).unwrap();
+        let out = app.tasks(None).unwrap();
+        assert_eq!(waiting(&out, &held.id), Value::Null);
     }
 
     #[test]
