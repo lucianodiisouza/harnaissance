@@ -185,6 +185,16 @@ pub struct Task {
     /// What cleanup removed from the card's worktree while it sat idle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trimmed: Option<Trimmed>,
+    /// Ids of the PR comments already turned into change requests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handled_comments: Vec<String>,
+    /// How many times a failing CI sent this card back to its agent.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub ci_fix_rounds: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// When cleanup removed things from an idle card's worktree (epoch ms).
@@ -266,6 +276,8 @@ impl Task {
             hold: None,
             idle_since: None,
             trimmed: None,
+            handled_comments: Vec::new(),
+            ci_fix_rounds: 0,
         }
     }
 

@@ -591,6 +591,12 @@ pub struct GithubTrigger {
     pub label: String,
     /// Seconds between polls.
     pub poll_seconds: u64,
+    /// A PR comment starting with `@harn ` becomes a change request.
+    pub comments: bool,
+    /// A failing CI on a PR sends the card back with the failure log.
+    pub ci_fix: bool,
+    /// How many times CI may send a card back.
+    pub ci_fix_max: u32,
 }
 
 impl Default for GithubTrigger {
@@ -598,6 +604,9 @@ impl Default for GithubTrigger {
         Self {
             label: String::new(),
             poll_seconds: 120,
+            comments: false,
+            ci_fix: false,
+            ci_fix_max: 2,
         }
     }
 }

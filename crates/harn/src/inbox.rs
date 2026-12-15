@@ -15,6 +15,16 @@ use serde_json::Value;
 pub struct Check {
     pub name: String,
     pub conclusion: String,
+    /// Where GitHub shows the check (an Actions run URL for workflow checks).
+    #[serde(default)]
+    pub link: String,
+}
+
+impl Check {
+    /// True when the check failed, errored, timed out or was cancelled.
+    pub fn failed(&self) -> bool {
+        FAILING.contains(&self.conclusion.as_str())
+    }
 }
 
 /// What `gh pr view` says about a PR right now.
@@ -54,6 +64,11 @@ pub fn parse(json: &str) -> Result<PrStatus> {
                     conclusion: c["conclusion"]
                         .as_str()
                         .or_else(|| c["state"].as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    link: c["detailsUrl"]
+                        .as_str()
+                        .or_else(|| c["targetUrl"].as_str())
                         .unwrap_or_default()
                         .to_string(),
                 })

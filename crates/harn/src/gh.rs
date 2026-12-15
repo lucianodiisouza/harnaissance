@@ -56,6 +56,52 @@ fn pr_state_with(dir: &Path, cmd: &str, url: &str) -> Result<String> {
         .context("gh pr view: no state field")
 }
 
+/// A comment on a pull request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Comment {
+    pub id: String,
+    pub author: String,
+    pub body: String,
+}
+
+/// The conversation comments on the pull request.
+pub fn pr_comments(dir: &Path, url: &str) -> Result<Vec<Comment>> {
+    pr_comments_with(dir, "gh", url)
+}
+
+fn pr_comments_with(dir: &Path, cmd: &str, url: &str) -> Result<Vec<Comment>> {
+    let out = run(dir, cmd, &["pr", "view", url, "--json", "comments"])?;
+    let v: Value = serde_json::from_str(&out).context("invalid gh pr view output")?;
+    let items = v["comments"].as_array().cloned().unwrap_or_default();
+    Ok(items
+        .iter()
+        .filter_map(|c| {
+            Some(Comment {
+                id: c["id"].as_str()?.to_string(),
+                author: c["author"]["login"].as_str().unwrap_or("").to_string(),
+                body: c["body"].as_str().unwrap_or("").to_string(),
+            })
+        })
+        .collect())
+}
+
+/// The log of the failed steps of the Actions run a check links to.
+pub fn failed_log(dir: &Path, link: &str) -> Result<String> {
+    failed_log_with(dir, "gh", link)
+}
+
+fn failed_log_with(dir: &Path, cmd: &str, link: &str) -> Result<String> {
+    let id: String = link
+        .split("/runs/")
+        .nth(1)
+        .map(|r| r.chars().take_while(char::is_ascii_digit).collect())
+        .unwrap_or_default();
+    if id.is_empty() {
+        bail!("no Actions run in the check link {link:?}");
+    }
+    run(dir, cmd, &["run", "view", &id, "--log-failed"])
+}
+
 /// An open GitHub issue, as `gh issue list` reports it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Issue {
@@ -200,6 +246,39 @@ mod tests {
                 "50"
             ],
         );
+    }
+
+    #[test]
+    fn pr_comments_and_failed_log_use_gh() {
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("args.log");
+        let script = stub(
+            d.path(),
+            "fake-gh",
+            &log,
+            r#"{"comments":[{"id":"IC_1","author":{"login":"ann"},"body":"@harn hi"},{"body":"no id"}]}"#,
+        );
+        let cs = pr_comments_with(d.path(), &script.to_string_lossy(), "u").unwrap();
+        assert_eq!(
+            cs,
+            vec![Comment {
+                id: "IC_1".into(),
+                author: "ann".into(),
+                body: "@harn hi".into()
+            }]
+        );
+        failed_log_with(
+            d.path(),
+            &script.to_string_lossy(),
+            "https://github.com/a/b/actions/runs/123/job/9",
+        )
+        .unwrap();
+        let args = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            ["run", "view", "123", "--log-failed"]
+        );
+        assert!(failed_log_with(d.path(), "gh", "https://x/y").is_err());
     }
 
     #[test]

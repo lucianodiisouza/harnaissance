@@ -739,6 +739,7 @@ impl App {
         }
         self.check_prs()?;
         self.check_issues();
+        self.check_pr_feedback();
         self.cleanup_tick();
         self.relieve_disk();
         if self.hold()?.is_some() {
@@ -999,6 +1000,162 @@ impl App {
                     errlog::error("triggers", "could not create a card from an issue", &msg);
                 }
             }
+        }
+    }
+
+    /// For Review cards with a pull request, in projects that turn on
+    /// `[triggers.github] comments` or `ci_fix`: a new `@harn <request>`
+    /// comment, or a failing CI, sends the card back to its agent. A failure
+    /// is logged, never fatal.
+    fn check_pr_feedback(&self) {
+        let Ok(projects) = self.reg.list() else {
+            return;
+        };
+        for p in projects {
+            let Ok(cfg) = Config::load(&p.path) else {
+                continue;
+            };
+            let gt = cfg.triggers.github;
+            if !gt.comments && !gt.ci_fix {
+                continue;
+            }
+            {
+                let mut last = self.issues_checked.lock().unwrap();
+                let every = Duration::from_secs(gt.poll_seconds);
+                let key = format!("pr:{}", p.id);
+                if last.get(&key).is_some_and(|t| t.elapsed() < every) {
+                    continue;
+                }
+                last.insert(key, std::time::Instant::now());
+            }
+            let cards = match Board::open(&p.path).list() {
+                Ok(c) => c,
+                Err(e) => {
+                    errlog::error_of("triggers", &e);
+                    continue;
+                }
+            };
+            for t in cards {
+                let Some(url) = t.pr_url.clone().filter(|_| t.column == Column::Review) else {
+                    continue;
+                };
+                // `gh` is a network round trip: no lock while it runs.
+                let mut found = PrFindings {
+                    requests: Vec::new(),
+                    ci: None,
+                };
+                if gt.comments {
+                    match gh::pr_comments(&p.path, &url) {
+                        Ok(cs) => {
+                            found.requests = crate::triggers::new_requests(&cs, &t.handled_comments)
+                        }
+                        Err(e) => errlog::error_of("triggers", &e),
+                    }
+                }
+                if found.requests.is_empty()
+                    && gt.ci_fix
+                    && crate::triggers::ci_step(t.ci_fix_rounds, gt.ci_fix_max)
+                        != crate::triggers::CiStep::Quiet
+                {
+                    match inbox::fetch(&url) {
+                        Ok(s) if s.state == "OPEN" => {
+                            if let Some(c) = s.checks.iter().find(|c| c.failed()) {
+                                let sending =
+                                    crate::triggers::ci_step(t.ci_fix_rounds, gt.ci_fix_max)
+                                        == crate::triggers::CiStep::SendBack;
+                                let log = if sending {
+                                    match gh::failed_log(&p.path, &c.link) {
+                                        Ok(l) => crate::compress::compress(&l),
+                                        Err(e) => format!("(could not fetch the log: {e:#})"),
+                                    }
+                                } else {
+                                    String::new()
+                                };
+                                found.ci = Some((c.name.clone(), log));
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => errlog::error_of("triggers", &e),
+                    }
+                }
+                if found.requests.is_empty() && found.ci.is_none() {
+                    continue;
+                }
+                if let Err(e) = self.apply_pr_findings(&p, &t.id, &url, found, gt.ci_fix_max) {
+                    errlog::error_of("triggers", &e);
+                }
+            }
+        }
+    }
+
+    fn apply_pr_findings(
+        &self,
+        p: &Project,
+        id: &str,
+        url: &str,
+        found: PrFindings,
+        ci_fix_max: u32,
+    ) -> Result<()> {
+        use crate::triggers::{ci_step, CiStep};
+        let _g = self.lock.lock().unwrap();
+        let board = Board::open(&p.path);
+        let Some(mut t) = board.get(id)? else {
+            return Ok(());
+        };
+        if t.column != Column::Review || t.pr_url.as_deref() != Some(url) {
+            return Ok(());
+        }
+        if !found.requests.is_empty() {
+            let text = found
+                .requests
+                .iter()
+                .map(|(_, r)| r.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            t.handled_comments
+                .extend(found.requests.iter().map(|(i, _)| i.clone()));
+            let extra = t
+                .handled_comments
+                .len()
+                .saturating_sub(MAX_HANDLED_COMMENTS);
+            t.handled_comments.drain(..extra);
+            let entry = ChatEntry::new("harn", "message", format!("PR comment: {text}"));
+            return send_back(&board, &mut t, &text, entry);
+        }
+        let Some((name, log)) = found.ci else {
+            return Ok(());
+        };
+        match ci_step(t.ci_fix_rounds, ci_fix_max) {
+            CiStep::SendBack => {
+                t.ci_fix_rounds += 1;
+                let text = format!(
+                    "CI failed on the check \"{name}\" of {url}. Fix it. The failed log:\n\n{log}"
+                );
+                let entry = ChatEntry::new(
+                    "harn",
+                    "status",
+                    format!(
+                        "CI failed on \"{name}\": sent back to the agent (round {} of {ci_fix_max}).",
+                        t.ci_fix_rounds
+                    ),
+                );
+                send_back(&board, &mut t, &text, entry)
+            }
+            CiStep::LimitReached => {
+                t.ci_fix_rounds += 1;
+                board.save(&mut t)?;
+                board.post(
+                    id,
+                    &ChatEntry::new(
+                        "harn",
+                        "status",
+                        format!(
+                            "CI is still failing on \"{name}\": the limit of {ci_fix_max} fix rounds was reached, so the card stays in Review."
+                        ),
+                    ),
+                )
+            }
+            CiStep::Quiet => Ok(()),
         }
     }
 
@@ -5092,11 +5249,12 @@ impl App {
         if t.column != Column::Review {
             return Err(conflict("only tasks in review"));
         }
-        t.feedback = Some(text.trim().into());
-        board.post(id, &ChatEntry::new("you", "message", text.trim()))?;
-        t.column = Column::Ready;
-        t.order = board.front_order(t.priority, &t.id)?;
-        board.save(&mut t)?;
+        send_back(
+            &board,
+            &mut t,
+            text.trim(),
+            ChatEntry::new("you", "message", text.trim()),
+        )?;
         Ok(json!(t))
     }
 
@@ -5549,6 +5707,27 @@ fn clear_branch(p: &Project, t: &mut Task) -> Result<()> {
     t.session = None;
     t.paused = false;
     Ok(())
+}
+
+/// Sends a Review card back to its agent: `feedback` is the change request,
+/// `entry` goes in the chat, and the card goes to the front of Ready.
+fn send_back(board: &Board, t: &mut Task, feedback: &str, entry: ChatEntry) -> Result<()> {
+    t.feedback = Some(feedback.into());
+    board.post(&t.id, &entry)?;
+    t.column = Column::Ready;
+    t.order = board.front_order(t.priority, &t.id)?;
+    board.save(t)?;
+    Ok(())
+}
+
+/// Handled comment ids kept on a card: the newest ones.
+const MAX_HANDLED_COMMENTS: usize = 200;
+
+/// What polling a PR found: new `@harn` requests, or a failing check as
+/// `(name, compressed log)`.
+struct PrFindings {
+    requests: Vec<(String, String)>,
+    ci: Option<(String, String)>,
 }
 
 /// Lands a card whose pull request GitHub has merged: clears the branch and
