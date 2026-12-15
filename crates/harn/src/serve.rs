@@ -31,6 +31,7 @@ use crate::remote;
 use crate::run::{self, Status};
 use crate::runs;
 use crate::update;
+use crate::verify;
 
 /// The latest steps of an agent at work: tool calls, its notes, failures.
 #[derive(Debug, Clone, Serialize)]
@@ -270,6 +271,50 @@ fn not_found_err() -> anyhow::Error {
 type Reply = std::result::Result<Value, Fail>;
 
 /// The `pending` login id in a JSON request body, if it carries one.
+/// The short smoke check after a successful deploy: the verifier looks at
+/// the deployed URL only. Logged beside the card's last run (or a log of its
+/// own); returns the note for the card and what it cost.
+fn smoke_after_deploy(root: &Path, cfg: &Config, url: &str, card: Option<&str>) -> (String, f64) {
+    let vcfg = match cfg.for_agent(&cfg.verify.agent) {
+        Ok(c) => c,
+        Err(e) => return (format!("Smoke check skipped: {e:#}"), 0.0),
+    };
+    let last_run = card
+        .and_then(|id| Board::open(root).get(id).ok().flatten())
+        .and_then(|t| t.runs.last().cloned())
+        .map(|n| runs::runs_dir(root).join(n))
+        .filter(|p| p.is_file());
+    let log = match last_run {
+        Some(p) => crate::runlog::RunLog::append(&p),
+        None => crate::runlog::RunLog::create(root, "smoke"),
+    };
+    let Ok(mut log) = log else {
+        return ("Smoke check skipped: cannot write the run log".into(), 0.0);
+    };
+    let shots = log
+        .path
+        .with_extension("shots")
+        .join(format!("smoke-{}", crate::runlog::now_ms()));
+    match verify::smoke(root, &vcfg, url, &shots, &mut |_| {}) {
+        Ok(out) => {
+            let _ = log.event("smoke", &out.event());
+            let line = if out.passed() {
+                format!("Smoke check passed at {url}: {}", out.summary())
+            } else {
+                format!("Smoke check failed at {url}: {}", out.summary())
+            };
+            (line, out.cost_usd)
+        }
+        Err(e) => {
+            let _ = log.event(
+                "smoke",
+                &json!({ "url": url, "passed": false, "error": format!("{e:#}") }),
+            );
+            (format!("Smoke check could not run at {url}: {e:#}"), 0.0)
+        }
+    }
+}
+
 fn pending_id_in(body: &str) -> Option<String> {
     serde_json::from_str::<Value>(body)
         .ok()?
@@ -3620,6 +3665,14 @@ impl App {
             if !last.ok {
                 app.reg
                     .notify_push(&format!("{} deploy failed", p.name), &line);
+            }
+            if let (true, Some(url)) = (last.ok, cfg.deploy.health_url.as_deref()) {
+                let (note, cost) = smoke_after_deploy(&p.path, &cfg, url, card.as_deref());
+                let _ = app.reg.spend(&p.id, "run", cost);
+                if let Some(id) = &card {
+                    let _g = app.lock.lock().unwrap();
+                    let _ = Board::open(&p.path).post(id, &ChatEntry::new("harn", "status", note));
+                }
             }
             app.deploying.lock().unwrap().remove(&p.id);
         });
