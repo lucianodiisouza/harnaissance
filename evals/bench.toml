@@ -1,0 +1,128 @@
+# harn's benchmark suite: 12 realistic cases, each on its own small fixture
+# repository under evals/fixtures/<case>/ (with its own harn.toml and checks).
+# See the "Benchmark" section of the README.
+#
+# A case has:
+#   name          unique name
+#   fixture       folder with the starting repository (must hold a harn.toml)
+#   request       the single request given to the board, or
+#   cards         several cards: { id, request, depends_on = [ids] }
+#   pass          shell command, run in the finished repository; exit 0 = pass.
+#                 It must fail on the untouched fixture (a test enforces it)
+#                 and may use only sh, cargo, python3 and npm.
+#   requires      programs the case needs; it is skipped when one is missing
+#   timeout_secs  wall-clock limit for the whole case
+
+# ---- Rust ----------------------------------------------------------------
+
+[[case]]
+name = "rust-parse-duration"
+fixture = "evals/fixtures/rust-parse-duration"
+request = "Implement parse_duration in src/lib.rs as its doc comment describes. Do not change the tests."
+pass = "cargo test --quiet"
+requires = ["cargo"]
+timeout_secs = 600
+
+[[case]]
+name = "rust-paginate"
+fixture = "evals/fixtures/rust-paginate"
+request = "page() returns the wrong items: the first page should hold the first items. Fix it so the tests in tests/page.rs pass."
+pass = "cargo test --quiet"
+requires = ["cargo"]
+timeout_secs = 600
+
+[[case]]
+name = "rust-lru-cache"
+fixture = "evals/fixtures/rust-lru-cache"
+request = "The LRU cache evicts an entry that was just read. A get must count as a use. Fix it and keep the tests green."
+pass = "cargo test --quiet"
+requires = ["cargo"]
+timeout_secs = 600
+
+# ---- TypeScript web ------------------------------------------------------
+
+[[case]]
+name = "ts-build-type-error"
+fixture = "evals/fixtures/ts-type-error"
+request = "`npm run build` fails with a type error. Fix the code (not the tsconfig) so the build passes and formatTotal returns e.g. \"$12.50\"."
+pass = "npm install --silent --no-audit --no-fund && npm run build && node dist/test.js"
+requires = ["npm"]
+timeout_secs = 900
+
+[[case]]
+name = "ts-chunk"
+fixture = "evals/fixtures/ts-chunk"
+request = "Implement chunk() in src/util.ts as its comment describes, so `npm test` passes."
+pass = "npm install --silent --no-audit --no-fund && npm test"
+requires = ["npm"]
+timeout_secs = 900
+
+[[case]]
+name = "ts-todo-reducer"
+fixture = "evals/fixtures/ts-todo-reducer"
+request = "The todo reducer has bugs: toggle only ever sets done, remove keeps the wrong todos, and ids can repeat after a removal. Fix them so `npm test` passes."
+pass = "npm install --silent --no-audit --no-fund && npm test"
+requires = ["npm"]
+timeout_secs = 900
+
+# ---- Python --------------------------------------------------------------
+
+[[case]]
+name = "py-low-stock"
+fixture = "evals/fixtures/py-low-stock"
+request = "low_stock() should list only items strictly below the threshold. Fix it."
+pass = "python3 -m unittest"
+requires = ["python3"]
+timeout_secs = 300
+
+[[case]]
+name = "py-csv-summary"
+fixture = "evals/fixtures/py-csv-summary"
+request = "Implement summarize() in summary.py as its docstring describes."
+pass = "python3 -m unittest"
+requires = ["python3"]
+timeout_secs = 300
+
+[[case]]
+name = "py-rate-limiter"
+fixture = "evals/fixtures/py-rate-limiter"
+request = "The rate limiter never lets calls through again after the limit is hit. Make the window slide: calls older than `period` seconds stop counting, and denied calls are not recorded."
+pass = "python3 -m unittest"
+requires = ["python3"]
+timeout_secs = 300
+
+# ---- Scenarios -----------------------------------------------------------
+
+# A plan of three cards: the CLI needs both conversions first.
+[[case]]
+name = "plan-with-dependencies"
+fixture = "evals/fixtures/py-plan"
+cards = [
+  { id = "temp", request = "Add c_to_f(celsius) to conv.py (Celsius to Fahrenheit, returns a float).", depends_on = [] },
+  { id = "mass", request = "Add kg_to_lb(kg) to units.py (kilograms to pounds, factor 2.20462, returns a float).", depends_on = [] },
+  { id = "cli", request = "Implement main(argv) in cli.py as its docstring describes, using c_to_f and kg_to_lb. An unknown command exits with SystemExit.", depends_on = ["temp", "mass"] },
+]
+pass = "python3 -m unittest"
+requires = ["python3"]
+timeout_secs = 1200
+
+# Two parallel cards edit the same lines of commands.py; both must land.
+[[case]]
+name = "merge-conflict-parallel-cards"
+fixture = "evals/fixtures/py-merge-conflict"
+cards = [
+  { id = "start", request = "Register a `start` command in commands.py that returns \"started\".", depends_on = [] },
+  { id = "stop", request = "Register a `stop` command in commands.py that returns \"stopped\".", depends_on = [] },
+]
+pass = "python3 -m unittest"
+requires = ["python3"]
+timeout_secs = 1200
+
+# The test fails on its first run in a fresh checkout and passes afterwards.
+[[case]]
+name = "flaky-test"
+fixture = "evals/fixtures/py-flaky"
+request = "test_tags fails the first time it runs in a fresh checkout and passes on the next runs. Find out why and make load_tags() deterministic, whether or not the cache file exists."
+pass = "for i in 1 2 3 4 5; do python3 -m unittest -q || exit 1; done"
+requires = ["python3"]
+timeout_secs = 300

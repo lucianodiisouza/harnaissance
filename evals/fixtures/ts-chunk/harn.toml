@@ -1,0 +1,2 @@
+checks = ["npm install --silent --no-audit --no-fund", "npm test"]
+max_attempts = 2
