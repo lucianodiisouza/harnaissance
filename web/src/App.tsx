@@ -12,6 +12,7 @@ import { ConfigPage } from "./Config";
 import { AddProject, SettingsDialog } from "./Dialogs";
 import { Sidebar } from "./Sidebar";
 import { Overview } from "./Overview";
+import { Memory } from "./Memory";
 import { Switcher, useSwitcherKey } from "./Switcher";
 import { Login } from "./Login";
 import { Button, Card, Tabs, Toast } from "./ui";
@@ -160,6 +161,7 @@ export function App() {
                     { id: "board", label: "Board", href: `${base}/board` },
                     { id: "chat", label: "Chat", href: `${base}/chat` },
                     { id: "config", label: "Config", href: `${base}/config` },
+                    { id: "memory", label: "Memory", href: `${base}/memory` },
                     { id: "evals", label: "Evals", href: `${base}/evals` },
                   ]}
                 />
@@ -174,6 +176,8 @@ export function App() {
                 project={route.project}
                 onRemoved={() => { projects.reload(); go("#/"); }}
               />
+            ) : route.view === "memory" && route.project !== "all" ? (
+              <Memory project={route.project} />
             ) : route.view === "evals" ? (
               <Evals project={route.project} />
             ) : (

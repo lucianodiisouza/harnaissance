@@ -533,6 +533,18 @@ Out of scope, on purpose:
 - No group-wide merge or pull request: merge each card from its project.
 - A card cannot move to another project; create it again where it belongs.
 
+## Project memory
+
+After a card lands, harn distills up to three short lessons (conventions, failures, commands) and keeps them in `.harn/memory.md` in the project. The most useful entries (pinned first, then most used, then newest) go into each agent's context. At most 30 entries are kept, and the file stays under a small byte cap; the lowest-ranked go first and pinned entries are never dropped.
+
+```toml
+[memory]
+enabled = true     # set false to stop collecting and using lessons
+max_entries = 30   # the cap
+```
+
+The Memory tab of a project in the web app lists the entries with the card each came from. Each can be edited, pinned, deleted, or promoted: promoting moves it under `## Learned` in `AGENTS.md`, which is changed but not committed.
+
 ## The approver (Jev)
 
 By default a tool call that no allow rule covers is refused: nobody is there to approve it. With `approver = "jev"` in `[agent]` (or in one `[agents.<name>]` profile, which overrides the base), harn asks [Jev](https://typesafe.ai), TypeSafe AI's classifier, before refusing. It is off unless you turn it on, and works with Claude Code runs (it is a `PermissionRequest` hook that points at harn itself, merged into the same `--settings` as the sandbox).
