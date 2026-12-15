@@ -107,6 +107,66 @@ impl Settings {
     }
 }
 
+/// Where the OpenRouter key comes from: `"env"`, `"file"` (in `home`) or
+/// none. Never returns the key.
+pub fn key_source(home: &Path) -> Option<&'static str> {
+    key_source_with(std::env::var("OPENROUTER_API_KEY").ok().as_deref(), home)
+}
+
+fn key_source_with(env: Option<&str>, home: &Path) -> Option<&'static str> {
+    if env.is_some_and(|k| !k.trim().is_empty()) {
+        return Some("env");
+    }
+    crate::projects::Registry::new(home.to_path_buf())
+        .provider_key("openrouter")
+        .map(|_| "file")
+}
+
+/// The approver's state for the Config screen: on or off, the threshold, the
+/// profiles that override either, where the key is (never its value), and
+/// the newest 20 decisions in the project's run logs.
+pub fn status(cfg: &crate::config::Config, root: &Path, home: &Path) -> serde_json::Value {
+    let env = std::env::var("OPENROUTER_API_KEY").ok();
+    status_with(cfg, root, key_source_with(env.as_deref(), home))
+}
+
+fn status_with(
+    cfg: &crate::config::Config,
+    root: &Path,
+    source: Option<&'static str>,
+) -> serde_json::Value {
+    let profiles: Vec<&String> = cfg
+        .agents
+        .iter()
+        .filter(|(_, p)| p.approver.is_some() || p.approver_threshold.is_some())
+        .map(|(n, _)| n)
+        .collect();
+    let dir = crate::runs::runs_dir(root);
+    let mut recent = Vec::new();
+    'logs: for name in crate::runs::list_jsonl(&dir) {
+        let Ok(events) = crate::runs::read_jsonl(&dir.join(name)) else {
+            continue;
+        };
+        for e in events.iter().rev().filter(|e| e["event"] == "approver") {
+            recent.push(json!({
+                "command": e["command"], "verdict": e["verdict"], "scores": e["scores"],
+                "reason": e["reason"], "at": e["ts_ms"],
+            }));
+            if recent.len() == 20 {
+                break 'logs;
+            }
+        }
+    }
+    json!({
+        "on": cfg.agent.approver == crate::config::Approver::Jev,
+        "threshold": cfg.agent.approver_threshold,
+        "profiles": profiles,
+        "keyPresent": source.is_some(),
+        "keySource": source,
+        "recent": recent,
+    })
+}
+
 /// Judges one tool call: deny list first, then Jev.
 pub fn judge(req: &Request, settings: &Settings) -> Decision {
     let Some(command) = req.command.as_deref().filter(|_| req.tool_name == "Bash") else {
@@ -786,5 +846,46 @@ mod tests {
         assert_eq!(reg.provider_key("openrouter"), None);
         std::fs::write(dir.path().join("openrouter.key"), " sk-x\n").unwrap();
         assert_eq!(reg.provider_key("openrouter").as_deref(), Some("sk-x"));
+    }
+
+    #[test]
+    fn key_source_is_env_then_file_then_none() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(key_source_with(None, home.path()), None);
+        assert_eq!(key_source_with(Some("  "), home.path()), None);
+        assert_eq!(key_source_with(Some("sk-e"), home.path()), Some("env"));
+        std::fs::write(home.path().join("openrouter.key"), "sk-f\n").unwrap();
+        assert_eq!(key_source_with(None, home.path()), Some("file"));
+        assert_eq!(key_source_with(Some("sk-e"), home.path()), Some("env"));
+    }
+
+    #[test]
+    fn status_shape_lists_overrides_and_newest_decisions() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = crate::config::Config::parse(
+            "[agent]\napprover = \"jev\"\n[agents.a]\napprover = \"off\"\n[agents.b]\nmodel = \"x\"\n",
+        )
+        .unwrap();
+        let dir = crate::runs::runs_dir(root.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let lines: Vec<String> = (0..25)
+            .map(|i| {
+                json!({"event": "approver", "ts_ms": i, "command": format!("c{i}"),
+                    "verdict": "approved", "scores": {}, "reason": "r"})
+                .to_string()
+            })
+            .collect();
+        std::fs::write(dir.join("a.jsonl"), lines.join("\n")).unwrap();
+        let v = status_with(&cfg, root.path(), Some("env"));
+        assert_eq!(v["on"], true);
+        assert_eq!(v["threshold"], 0.9);
+        assert_eq!(v["profiles"], json!(["a"]));
+        assert_eq!(v["keyPresent"], true);
+        assert_eq!(v["keySource"], "env");
+        assert_eq!(v["recent"].as_array().unwrap().len(), 20);
+        assert_eq!(v["recent"][0]["command"], "c24");
+        let v = status_with(&cfg, root.path(), None);
+        assert_eq!(v["keyPresent"], false);
+        assert!(v["keySource"].is_null());
     }
 }
