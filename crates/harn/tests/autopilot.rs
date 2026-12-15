@@ -120,6 +120,17 @@ fn idle(app: &Arc<App>) {
     drive(app, "/api/status", |s| s["running"] == 0);
 }
 
+/// Waits until no run is in flight, without ticking: a tick could start a
+/// requeued card again before the test reads it. A card's column changes
+/// before its run is over, so tests that act on the card wait for this first.
+fn settle(app: &Arc<App>) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while call(app, Method::Get, "/api/status", json!(null))["running"] != 0 {
+        assert!(Instant::now() < deadline, "timed out waiting for the run");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Pushes a chat session's `updatedAt` back in time, so a schedule check
 /// sees it as overdue without waiting for real minutes to pass.
 fn rewind(repo: &Path, id: &str, by_ms: u64) {
@@ -293,7 +304,7 @@ fn usage_limit_pauses_the_worker_and_requeues_the_card() {
     let id = new_card(&e.app, "ready");
     let url = format!("/api/tasks/{id}");
     assert_eq!(e.app.tick().unwrap(), 1);
-    idle(&e.app);
+    settle(&e.app);
 
     let t = call(&e.app, Method::Get, &url, json!(null));
     assert_eq!(t["column"], "ready", "{t}");
@@ -339,13 +350,7 @@ fn usage_limit_resumes_on_its_existing_worktree_after_the_pause() {
     let id = new_card(&e.app, "ready");
     let url = format!("/api/tasks/{id}");
     assert_eq!(e.app.tick().unwrap(), 1);
-    // Waits without ticking: another tick could restart the requeued card
-    // before the pause is recorded.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while call(&e.app, Method::Get, "/api/status", json!(null))["running"] != 0 {
-        assert!(Instant::now() < deadline, "timed out waiting for the run");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    settle(&e.app);
 
     let t = call(&e.app, Method::Get, &url, json!(null));
     assert_eq!(t["column"], "ready", "{t}");
@@ -377,6 +382,9 @@ fn usage_limit_with_pending_feedback_keeps_the_feedback_once() {
         .as_str()
         .expect("a failed card keeps its branch")
         .to_string();
+    // The card shows `failed` before its run has finished; a comment now
+    // would race with the end of that run.
+    settle(&e.app);
 
     call(
         &e.app,
@@ -392,7 +400,7 @@ fn usage_limit_with_pending_feedback_keeps_the_feedback_once() {
     let reset = 4_102_444_800u64; // 2100-01-01, seconds
     std::fs::write(e.root.join("limit"), reset.to_string()).unwrap();
     assert_eq!(e.app.tick().unwrap(), 1);
-    idle(&e.app);
+    settle(&e.app);
 
     let t = call(&e.app, Method::Get, &url, json!(null));
     assert_eq!(t["column"], "ready", "{t}");
