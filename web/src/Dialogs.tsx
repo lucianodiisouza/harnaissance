@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { PickRepo } from "./PickRepo";
-import { addGroup, api, useAgents, usePoll, type Column, type Priority, type Project, type ProviderStatus, type ServerInfo, type Settings, type Task } from "./api";
+import { addGroup, api, useAgents, usePoll, type CatalogEntry, type Column, type Priority, type Project, type ProviderStatus, type ServerInfo, type Settings, type Task } from "./api";
 import { cardRef, PRIORITIES } from "./cards";
 import { ago } from "./format";
 import { Actions, Button, Choice, CodeBlock, ConfirmButton, ErrorBlock, Field, FieldError, Form, FormSep, Hint, Input, List, Modal, MoneyInput, Picker, Pill, Textarea } from "./ui";
@@ -440,6 +440,8 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
           <FormSep />
           <Providers />
           <FormSep />
+          <AgentCatalog />
+          <FormSep />
           <ServerControls />
           <FormSep />
           <ThemeChoice />
@@ -556,6 +558,43 @@ function ProviderRow({ p, reload }: { p: ProviderStatus; reload: () => Promise<u
       </Actions>
       {test && <span className="muted small">{test}</span>}
       {error && <FieldError>{error}</FieldError>}
+    </div>
+  );
+}
+
+/** The agent CLIs this machine can run, with models and effort levels. */
+function AgentCatalog() {
+  const [agents, setAgents] = useState<CatalogEntry[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    api<{ agents: CatalogEntry[] }>("GET", "/api/agent-catalog").then((r) => setAgents(r.agents), (e) => setError(String(e)));
+  }, []);
+  const refresh = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      setAgents((await api<{ agents: CatalogEntry[] }>("POST", "/api/agent-catalog/refresh")).agents);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div>
+      <strong>Agents</strong>
+      {agents?.map((a) => (
+        <p key={a.command} className="muted small">
+          <code>{a.command}</code>: {a.found ? "Found" : "Not found"}
+          {a.version ? `, ${a.version}` : ""}. Logged in: {a.logged_in === null ? "Unknown" : a.logged_in ? "Yes" : "No"}. Models:{" "}
+          {a.models.length ? a.models.join(", ") : "none"}. Effort: {a.effort ? a.effort.levels.join(", ") : "Not supported"}.
+        </p>
+      ))}
+      {error && <FieldError>{error}</FieldError>}
+      <Button type="button" variant="ghost" disabled={busy} onClick={refresh}>
+        Refresh
+      </Button>
     </div>
   );
 }

@@ -105,6 +105,19 @@ pub struct App {
     /// What the callback route asks GitHub through: the real thing, unless
     /// a test swaps in a fake with [`App::set_github_client`].
     github_client: Mutex<Arc<dyn github::Client>>,
+    /// The agent CLIs found at start, or at the last refresh.
+    catalog: Mutex<Vec<crate::catalog::Entry>>,
+}
+
+/// Every known agent CLI, looked up on `PATH`.
+fn detect_catalog() -> Vec<crate::catalog::Entry> {
+    [
+        (config::AgentKind::Claude, "claude"),
+        (config::AgentKind::Codex, "codex"),
+    ]
+    .into_iter()
+    .map(|(k, c)| crate::catalog::detect(k, c))
+    .collect()
 }
 
 /// What `oidc_login` remembers until the provider redirects back.
@@ -368,6 +381,7 @@ impl App {
             ),
             oauth_states: Mutex::new(HashMap::new()),
             github_client: Mutex::new(Arc::new(github::Http)),
+            catalog: Mutex::new(detect_catalog()),
         });
         let _ = app.this.set(Arc::downgrade(&app));
         app
@@ -2397,6 +2411,14 @@ impl App {
             }
             (Post, ["api", "tasks", id, "merge"]) => self.merge_task(id),
             (Post, ["api", "tasks", id, "changes"]) => self.request_changes(id, body),
+            (Get, ["api", "agent-catalog"]) => {
+                Ok(json!({ "agents": *self.catalog.lock().unwrap() }))
+            }
+            (Post, ["api", "agent-catalog", "refresh"]) => {
+                let fresh = detect_catalog();
+                *self.catalog.lock().unwrap() = fresh.clone();
+                Ok(json!({ "agents": fresh }))
+            }
             (Get, ["api", "projects", id, "agents"]) => {
                 let p = self.project(id)?;
                 let cfg = Config::load(&p.path).map_err(|e| bad(format!("{e:#}")))?;
