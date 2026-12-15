@@ -74,7 +74,7 @@ export function Board({
       ? raw.filter((t) => group.projects.some((p) => p.id === t.project) && (fProject === "any" || t.project === fProject))
       : raw;
   const { data: status } = usePoll<ServerStatus>("/api/status", 3000);
-  const finishMode = !!status?.finishMode;
+  const finishProjects = new Set((status?.finishMode?.projects ?? []).map((p) => p.id));
   const [creating, setCreating] = useState(false);
   const [dragging, setDragging] = useState<Task | null>(null);
   const [over, setOver] = useState<{ col: Column; before: string | null } | null>(null);
@@ -202,7 +202,7 @@ export function Board({
             .map((id) => byId.get(id))
             .filter((d): d is Task => !!d && d.column !== "done")
             .map((d) => ({ ref: cardRef(d, prefixes[d.project] ?? ""), title: d.title, failed: d.column === "failed" }))}
-          held={finishMode && t.column === "ready" && !t.branch}
+          held={finishProjects.has(t.project) && t.column === "ready" && !t.branch}
           sameFilesRef={
             t.column === "ready"
               ? (() => {
@@ -278,7 +278,7 @@ export function Board({
         <span className="muted small">
           {data.filter((t) => t.kind !== "epic").length} tasks · {data.filter((t) => t.column === "ready").length} queued
         </span>
-        <WorkerStatus project={project} />
+        <WorkerStatus project={project} shown={group ? group.projects.map((p) => p.id) : all ? null : [project]} names={names} />
         {!all && <PushStatus project={project} />}
         <span className="spacer" />
         <Button variant="primary" onClick={() => setCreating(true)}>
@@ -683,10 +683,11 @@ function PushStatus({ project }: { project: string }) {
   );
 }
 
-function WorkerStatus({ project }: { project: string }) {
+function WorkerStatus({ project, shown, names }: { project: string; shown: string[] | null; names: Record<string, string> }) {
   const { data: st, reload } = usePoll<ServerStatus>("/api/status", 3000);
   const agents = useAgents(project === "all" ? null : project);
   const ap = agents?.autopilot;
+  const finishHere = (st?.finishMode?.projects ?? []).filter((p) => shown === null || shown.includes(p.id));
   const money = (n: number) => `$${n.toFixed(n < 10 ? 2 : 0)}`;
   const does = ap
     ? [
@@ -722,10 +723,10 @@ function WorkerStatus({ project }: { project: string }) {
         </Pill>
         </Hint>
       )}
-      {st?.finishMode && (
-        <Hint text={st.finishMode.reason}>
+      {finishHere.length > 0 && (
+        <Hint text={st?.finishMode?.reason ?? ""}>
         <Pill tone="info" outline compact className="hold-chip">
-          Finish mode: no new cards
+          Finish mode: no new cards{shown === null || shown.length > 1 ? ` (${finishHere.map((p) => names[p.id] ?? p.name).join(", ")})` : ""}
           <Button
             className="hold-act"
             onClick={async () => {

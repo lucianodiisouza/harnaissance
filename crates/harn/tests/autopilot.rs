@@ -834,6 +834,14 @@ fn near_the_limit_finishes_in_flight_work_and_holds_fresh_cards_back() {
 
     let s = call(&e.app, Method::Get, "/api/status", json!(null));
     assert_eq!(s["finishMode"]["kind"], "finish_mode", "{s}");
+    let listed = s["finishMode"]["projects"].as_array().unwrap();
+    assert!(!listed.is_empty(), "{s}");
+    assert!(
+        listed
+            .iter()
+            .all(|p| p["id"].is_string() && p["name"].is_string()),
+        "{s}"
+    );
 
     // The limit eases: back to automatic (no window is currently near it).
     e.app.set_finish_override(None);
