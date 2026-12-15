@@ -300,6 +300,7 @@ mod tests {
             duration_ms: 1,
             log: PathBuf::from("log.jsonl"),
             review_rounds: None,
+            route: None,
         }
     }
 
