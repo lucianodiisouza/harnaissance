@@ -103,6 +103,7 @@ fn kind_name(k: AgentKind) -> &'static str {
     match k {
         AgentKind::Claude => "claude",
         AgentKind::Codex => "codex",
+        AgentKind::Agy => "agy",
     }
 }
 
@@ -224,7 +225,7 @@ fn default_routes(cfg: &Config) -> Vec<Route> {
     let kind = cfg.agent.kind;
     let (light, heavy) = match kind {
         AgentKind::Claude => (Some("haiku".to_string()), Some("opus".to_string())),
-        AgentKind::Codex => (None, None),
+        AgentKind::Codex | AgentKind::Agy => (None, None),
     };
     let light = cfg.models.light.clone().or(light);
     let heavy = cfg.models.heavy.clone().or(heavy);

@@ -83,6 +83,7 @@ pub struct Config {
 pub struct CatalogConfig {
     pub claude: KindCatalog,
     pub codex: KindCatalog,
+    pub agy: KindCatalog,
 }
 
 /// One kind's `[catalog.<kind>]` table.
@@ -99,6 +100,7 @@ impl CatalogConfig {
         match kind {
             AgentKind::Claude => self.claude.models.as_deref(),
             AgentKind::Codex => self.codex.models.as_deref(),
+            AgentKind::Agy => self.agy.models.as_deref(),
         }
     }
 }
@@ -671,6 +673,7 @@ pub enum AgentKind {
     #[default]
     Claude,
     Codex,
+    Agy,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -850,8 +853,12 @@ impl Default for AgentConfig {
 impl Config {
     pub fn parse(text: &str) -> Result<Self> {
         let mut config: Self = toml::from_str(text).context("invalid harn.toml")?;
-        if config.agent.kind == AgentKind::Codex && config.agent.command == "claude" {
-            config.agent.command = "codex".into();
+        if config.agent.command == "claude" {
+            match config.agent.kind {
+                AgentKind::Claude => {}
+                AgentKind::Codex => config.agent.command = "codex".into(),
+                AgentKind::Agy => config.agent.command = "agy".into(),
+            }
         }
         if !valid_brief_path(&config.brief) {
             config.brief = DEFAULT_BRIEF.into();
@@ -1582,7 +1589,12 @@ provider = "openai"
         );
         assert_eq!(c.catalog.models(AgentKind::Claude), None);
         assert!(Config::parse("[catalog.codex]\nmodel = [\"m\"]\n").is_err());
-        assert!(Config::parse("[catalog.agy]\nmodels = [\"m\"]\n").is_err());
+        let c = Config::parse("[catalog.agy]\nmodels = [\"m\"]\n").unwrap();
+        assert_eq!(
+            c.catalog.models(AgentKind::Agy),
+            Some(&["m".to_string()][..])
+        );
+        assert!(Config::parse("[catalog.gemini]\nmodels = [\"m\"]\n").is_err());
     }
 
     #[test]
@@ -1599,6 +1611,15 @@ provider = "openai"
     fn agent_kind_parses_from_toml() {
         let c = Config::parse("[agent]\nkind = \"codex\"\n").unwrap();
         assert_eq!(c.agent.kind, AgentKind::Codex);
+        assert_eq!(c.agent.command, "codex");
+
+        let c = Config::parse("[agent]\nkind = \"agy\"\n").unwrap();
+        assert_eq!(c.agent.kind, AgentKind::Agy);
+        assert_eq!(c.agent.command, "agy");
+
+        let c = Config::parse("[agent]\nkind = \"agy\"\ncommand = \"/opt/agy\"\n").unwrap();
+        assert_eq!(c.agent.kind, AgentKind::Agy);
+        assert_eq!(c.agent.command, "/opt/agy");
     }
 
     #[test]

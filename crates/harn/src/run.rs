@@ -466,7 +466,14 @@ pub fn run_observed(
         .as_ref()
         .map(|r| r.name.clone())
         .unwrap_or_else(|| "implementer".into());
-    if let Some(note) = agent::effort_note(&*agent::adapter_for(agent_cfg.kind), &agent_cfg) {
+    let adapter = agent::adapter_for(agent_cfg.kind);
+    for note in [
+        agent::effort_note(&*adapter, &agent_cfg),
+        agent::allowed_tools_note(&*adapter, &agent_cfg),
+    ]
+    .into_iter()
+    .flatten()
+    {
         log.event("note", &json!({ "text": note }))?;
     }
     let mut prompt = task.to_string();
