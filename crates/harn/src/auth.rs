@@ -13,8 +13,11 @@ use sha2::{Digest, Sha256};
 /// True when `addr` (`host:port`) is a loopback address: `127.0.0.1`,
 /// `localhost` or `[::1]`.
 pub fn is_loopback(addr: &str) -> bool {
+    if let Ok(parsed) = addr.parse::<std::net::SocketAddr>() {
+        return parsed.ip().is_loopback();
+    }
     let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
-    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+    host.eq_ignore_ascii_case("localhost")
 }
 
 fn setup_token_path(home: &Path) -> PathBuf {
