@@ -2,7 +2,7 @@
 //! a worker that takes Ready tasks in order and runs them, up to
 //! `max_parallel` agents at once across all projects.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,8 +16,8 @@ use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::agent;
 use crate::assistant::{self, Action, Sessions};
-use crate::board::{self, Board, ChatEntry, Column, Kind, Source, Task};
-use crate::config::{self, Config};
+use crate::board::{self, Board, ChatEntry, Column, Kind, RouteRecord, Source, Task};
+use crate::config::{self, Config, RouteRole};
 use crate::container;
 use crate::deploy;
 use crate::errlog;
@@ -29,6 +29,7 @@ use crate::land;
 use crate::planner;
 use crate::projects::{AuthMode, Project, Registry, Settings};
 use crate::remote;
+use crate::routing;
 use crate::run::{self, Status};
 use crate::runs;
 use crate::secrets;
@@ -69,6 +70,9 @@ pub struct App {
     /// Set when an agent hit the provider's usage limit: no card starts
     /// until then.
     pause: Mutex<Pause>,
+    /// Routes cooling down after a usage limit, by route name: when the limit
+    /// lifts (epoch ms) and the limits hit in a row. Other routes keep going.
+    cooling: Mutex<BTreeMap<String, (u64, u32)>>,
     /// Forces finish mode on or off regardless of the usage-limit windows;
     /// `None` leaves the decision automatic.
     finish_override: Mutex<Option<bool>>,
@@ -353,6 +357,33 @@ fn land_backoff_ms(attempts: u32) -> u64 {
     60_000 * (1u64 << attempts.saturating_sub(1).min(5))
 }
 
+/// When a usage limit lifts: a minute after `reset` (epoch ms) when it is
+/// known, else a backoff of 15, 30, then 60 minutes by `strikes` in a row.
+fn lift_time(now: u64, reset: u64, strikes: u32) -> u64 {
+    if reset > now {
+        reset + 60_000
+    } else {
+        now + 15 * 60_000 * (1u64 << (strikes.max(1) - 1).min(2))
+    }
+}
+
+/// Stores the routes a run used on its card, one record per run and role.
+fn record_routes(t: &mut Task, s: &run::Summary) {
+    let run = s
+        .log
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    for r in &s.routes {
+        t.record_route(RouteRecord {
+            run: run.clone(),
+            role: r.role.clone(),
+            route: r.route.clone(),
+            reason: r.reason.clone(),
+        });
+    }
+}
+
 impl App {
     pub fn new(home: PathBuf) -> Arc<Self> {
         let app = Arc::new(Self {
@@ -365,6 +396,7 @@ impl App {
             live: Mutex::new(HashMap::new()),
             drafts: Mutex::new(HashMap::new()),
             pause: Mutex::new(Pause::default()),
+            cooling: Mutex::new(BTreeMap::new()),
             finish_override: Mutex::new(None),
             web: std::sync::OnceLock::new(),
             update: Mutex::new(update::State {
@@ -1217,6 +1249,7 @@ impl App {
             .lock()
             .unwrap()
             .insert(task.id.clone(), steer.clone());
+        let avail = self.route_availability();
         let outcome = cfg
             .and_then(|mut cfg| {
                 // The cap is per card: what earlier runs spent counts.
@@ -1244,6 +1277,7 @@ impl App {
                     Some(task),
                     cancel.as_ref(),
                     Some(&steer),
+                    Some(&avail),
                     &mut |s| {
                     let log = s.log.file_name().map(|n| n.to_string_lossy().into_owned());
                     let _ = self.update(p, &task.id, |t| {
@@ -1309,16 +1343,29 @@ impl App {
             if let Some(reset) = s.usage_limit {
                 let log = s.log.file_name().map(|n| n.to_string_lossy().into_owned());
                 post_run(&board, &task.id, &author, &s.log, log.as_deref());
-                let until = self.pause_for(reset, s.error.clone().unwrap_or_default());
-                note_limit_in_chat(p, until);
+                // Only the route that hit the limit cools down. The worker
+                // pauses only when no other route can take the card.
+                let cooled = s.limit_route.as_deref().map(|r| self.cool_route(r, reset));
+                let next = cooled.and_then(|_| self.next_route(p, task));
+                let pause_until = if next.is_some() {
+                    None
+                } else {
+                    let until = self.pause_for(reset, s.error.clone().unwrap_or_default());
+                    note_limit_in_chat(p, until);
+                    Some(until)
+                };
+                let text = match (&s.limit_route, &next) {
+                    (Some(from), Some(to)) => format!(
+                        "Route {from} hit its usage limit. Back in Ready; the next run uses route {}.",
+                        to.route
+                    ),
+                    _ => "Hit the usage limit. Back in Ready; harn starts it again after the reset."
+                        .to_string(),
+                };
                 let _ = board.post(
                     &task.id,
-                    &ChatEntry::new(
-                        "harn",
-                        "status",
-                        "Hit the usage limit. Back in Ready; harn starts it again after the reset.",
-                    )
-                    .with_meta(json!({ "resumeAt": until })),
+                    &ChatEntry::new("harn", "status", text)
+                        .with_meta(json!({ "resumeAt": pause_until })),
                 );
                 let (cost, usage, attempts) = (s.cost_usd, s.usage.total(), s.attempts);
                 let feedback = task.feedback.clone();
@@ -1334,6 +1381,7 @@ impl App {
                     t.attempts += attempts;
                     t.model = model.clone();
                     t.model_reason = model_reason.clone();
+                    record_routes(t, s);
                     // The card keeps its branch and worktree so the next run
                     // resumes the interrupted work instead of starting over.
                     t.feedback = feedback;
@@ -1346,6 +1394,12 @@ impl App {
                 return;
             }
             self.pause.lock().unwrap().strikes = 0;
+            let mut cooling = self.cooling.lock().unwrap();
+            for r in &s.routes {
+                if let Some(e) = cooling.get_mut(&r.route) {
+                    e.1 = 0;
+                }
+            }
         }
         let approved = matches!(&outcome, Ok(s) if s.status == Status::Passed
             && s.review.as_ref().is_some_and(|r| r.verdict == run::Verdict::Approve));
@@ -1400,6 +1454,7 @@ impl App {
                     t.cost_usd += s.cost_usd;
                     t.model = s.model.clone();
                     t.model_reason = s.model_reason.clone();
+                    record_routes(t, &s);
                     t.review = s.review.as_ref().map(|r| json!(r));
                     if s.status == Status::Passed {
                         t.column = Column::Review;
@@ -1547,15 +1602,49 @@ impl App {
         let now = crate::runlog::now_ms() as u64;
         let mut p = self.pause.lock().unwrap();
         p.strikes += 1;
-        let backoff = 15 * 60_000 * (1u64 << (p.strikes - 1).min(2));
-        let until = if reset > now {
-            reset + 60_000
-        } else {
-            now + backoff
-        };
+        let until = lift_time(now, reset, p.strikes);
         p.until = p.until.max(until);
         p.reason = reason;
         p.until
+    }
+
+    /// Marks only `route` as cooling down, until `reset` (epoch ms) or the
+    /// same backoff `pause_for` uses when the reset is unknown. Returns when.
+    fn cool_route(&self, route: &str, reset: u64) -> u64 {
+        let now = crate::runlog::now_ms() as u64;
+        let mut c = self.cooling.lock().unwrap();
+        let e = c.entry(route.to_string()).or_insert((0, 0));
+        e.1 += 1;
+        e.0 = e.0.max(lift_time(now, reset, e.1));
+        e.0
+    }
+
+    /// What can run now: the CLIs found, the providers with a key, and the
+    /// routes cooling down. The one place this is built.
+    fn route_availability(&self) -> routing::Availability {
+        let now = crate::runlog::now_ms() as u64;
+        let cooling = self
+            .cooling
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, (until, _))| (k.clone(), *until))
+            .collect();
+        routing::availability(Some(&self.reg), &self.catalog.lock().unwrap(), cooling, now)
+    }
+
+    /// The route the next run of `task` would take, if any is eligible.
+    fn next_route(&self, p: &Project, task: &Task) -> Option<routing::Choice> {
+        let cfg = Config::load(&p.path).ok()?;
+        let cfg = match &task.agent {
+            Some(a) => cfg.for_agent(a).ok()?,
+            None => cfg,
+        };
+        if !routing::active(&cfg, RouteRole::Implementer, task) {
+            return None;
+        }
+        let rq = routing::request(RouteRole::Implementer, task, 1, None);
+        routing::pick(&cfg, &rq, &self.route_availability())
     }
 
     /// Runs the planner on a backlog card in the background.
@@ -1636,9 +1725,21 @@ impl App {
                 .map(|(n, pr)| (n.clone(), pr.description.clone()))
                 .collect();
             let mut pcfg = cfg.for_agent("planner")?;
-            let choice = crate::models::choose(&pcfg, crate::models::Role::Planner, task, 1);
-            if let Some(m) = choice.model {
-                pcfg.agent.model = Some(m);
+            let routed = if routing::active(&pcfg, RouteRole::Planner, task) {
+                let rq = routing::request(RouteRole::Planner, task, 1, None);
+                routing::pick(&pcfg, &rq, &self.route_availability())
+            } else {
+                None
+            };
+            match &routed {
+                Some(c) => routing::apply(&mut pcfg.agent, c, Some(&self.reg)),
+                None => {
+                    let choice =
+                        crate::models::choose(&pcfg, crate::models::Role::Planner, task, 1);
+                    if let Some(m) = choice.model {
+                        pcfg.agent.model = Some(m);
+                    }
+                }
             }
             planner::plan(
                 &p.path,
@@ -1649,10 +1750,10 @@ impl App {
                 &sibling_names,
                 &mut |line| self.note_line(&task.id, line),
             )
-            .map(|o| (o, cfg))
+            .map(|o| (o, cfg, routed))
         });
         self.live.lock().unwrap().remove(&task.id);
-        if let Ok((o, _)) = &outcome {
+        if let Ok((o, _, _)) = &outcome {
             let _ = self.reg.spend(&p.id, "plan", o.agent.total_cost_usd);
         }
         let _g = self.lock.lock().unwrap();
@@ -1662,7 +1763,7 @@ impl App {
         let all_cards = self.group_tasks(&t.project).unwrap_or(all_cards);
         t.planning = false;
         match outcome {
-            Ok((o, cfg)) => {
+            Ok((o, cfg, routed)) => {
                 let valid = |a: &Option<String>| a.clone().filter(|n| cfg.agents.contains_key(n));
                 t.title = o.plan.task.title.trim().into();
                 t.body = o.plan.task.body.trim().into();
@@ -1673,6 +1774,18 @@ impl App {
                 t.runs
                     .extend(o.log.file_name().map(|n| n.to_string_lossy().into_owned()));
                 t.error = None;
+                if let Some(c) = &routed {
+                    t.record_route(RouteRecord {
+                        run: o
+                            .log
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        role: RouteRole::Planner.as_str().into(),
+                        route: c.route.clone(),
+                        reason: c.reason.clone(),
+                    });
+                }
                 t.depends_on = o
                     .plan
                     .task
@@ -1912,7 +2025,14 @@ impl App {
         text: &str,
     ) -> Result<(agent::AgentResult, String)> {
         let cfg = Config::load(&p.path)?;
-        let acfg = assistant::agent_config(&cfg);
+        let mut acfg = assistant::agent_config(&cfg);
+        let ask_card = Task::new(&p.id, text, "", Column::Backlog, 0.0);
+        if routing::active(&acfg, RouteRole::Chat, &ask_card) {
+            let rq = routing::request(RouteRole::Chat, &ask_card, 1, None);
+            if let Some(c) = routing::pick(&acfg, &rq, &self.route_availability()) {
+                routing::apply(&mut acfg.agent, &c, Some(&self.reg));
+            }
+        }
         let tasks = Board::open(&p.path).list()?;
         let snapshot = assistant::board_snapshot(&tasks, &|t| {
             let log = t.runs.last()?;
@@ -2593,6 +2713,7 @@ impl App {
                 let mut p = self.pause.lock().unwrap();
                 p.until = 0;
                 p.strikes = 0;
+                self.cooling.lock().unwrap().clear();
                 Ok(json!({ "ok": true }))
             }
             (Put, ["api", "settings"]) => {
@@ -5703,6 +5824,25 @@ pub fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lift_time_uses_the_reset_or_a_growing_backoff() {
+        assert_eq!(lift_time(1_000, 5_000, 1), 65_000);
+        assert_eq!(lift_time(1_000, 0, 1), 1_000 + 15 * 60_000);
+        assert_eq!(lift_time(1_000, 0, 2), 1_000 + 30 * 60_000);
+        assert_eq!(lift_time(1_000, 0, 9), 1_000 + 60 * 60_000);
+    }
+
+    #[test]
+    fn cooling_one_route_leaves_the_others_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(dir.path().to_path_buf());
+        let until = app.cool_route("a", 0);
+        let avail = app.route_availability();
+        assert_eq!(avail.cooling.get("a"), Some(&until));
+        assert!(!avail.cooling.contains_key("b"));
+        assert_eq!(app.pause.lock().unwrap().until, 0, "no worker pause");
+    }
 
     fn loopback(port: u16) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], port))
