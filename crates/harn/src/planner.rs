@@ -212,7 +212,8 @@ pub fn plan(
     );
     let mut log = RunLog::create(root, &slug)?;
     index::update(root)?;
-    let ctx = context::build(root, request);
+    let memory = crate::memory::render(root, context::MAX_MEMORY_BYTES);
+    let ctx = context::build_full(root, request, &[], &[], memory.as_deref());
     log.event(
         "run_start",
         &json!({

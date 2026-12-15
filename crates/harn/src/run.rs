@@ -218,12 +218,9 @@ pub fn run_observed(
         .as_ref()
         .map(|r| r.skills.clone())
         .unwrap_or_default();
-    let mut shared = reg.map(|r| shared_context(r, &root)).unwrap_or_default();
-    let memory = crate::memory::render(&root);
-    if !memory.is_empty() {
-        shared.push((crate::memory::MEMORY_FILE.to_string(), memory));
-    }
-    let ctx = context::build_with(&wt.path, task, &skills, &shared);
+    let shared = reg.map(|r| shared_context(r, &root)).unwrap_or_default();
+    let memory = crate::memory::render(&root, context::MAX_MEMORY_BYTES);
+    let ctx = context::build_full(&wt.path, task, &skills, &shared, memory.as_deref());
     eprintln!("harn: branch {} in {}", wt.branch, wt.path.display());
     if !ctx.files.is_empty() {
         let names: Vec<String> = ctx.files.iter().map(|p| p.display().to_string()).collect();
