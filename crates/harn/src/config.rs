@@ -39,6 +39,9 @@ pub struct Config {
     pub retrieval: RetrievalConfig,
     /// Model tiers, picked per role and per card (see `models.rs`).
     pub models: ModelsConfig,
+    /// Ordered routes that pick an agent CLI, provider, model and effort
+    /// (see `routing.rs`). Empty: the built-in default routes.
+    pub routing: RoutingConfig,
     /// Near the Claude plan's usage limit, hold new work and finish what is
     /// already running.
     pub limits: Limits,
@@ -267,6 +270,101 @@ pub struct ModelsConfig {
     pub light: Option<String>,
     pub standard: Option<String>,
     pub heavy: Option<String>,
+}
+
+/// `[routing]`: `[[routing.routes]]`, tried in order.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoutingConfig {
+    pub routes: Vec<Route>,
+}
+
+/// What the agent is doing, as a route condition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RouteRole {
+    Planner,
+    Implementer,
+    Reviewer,
+    Chat,
+}
+
+impl RouteRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RouteRole::Planner => "planner",
+            RouteRole::Implementer => "implementer",
+            RouteRole::Reviewer => "reviewer",
+            RouteRole::Chat => "chat",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CardSize {
+    Small,
+    Medium,
+    Large,
+}
+
+impl CardSize {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CardSize::Small => "small",
+            CardSize::Medium => "medium",
+            CardSize::Large => "large",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CardKind {
+    Docs,
+    Tests,
+    Frontend,
+    Research,
+    Code,
+}
+
+impl CardKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CardKind::Docs => "docs",
+            CardKind::Tests => "tests",
+            CardKind::Frontend => "frontend",
+            CardKind::Research => "research",
+            CardKind::Code => "code",
+        }
+    }
+}
+
+/// One route: what to run, and when. Unset conditions match anything.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    pub name: String,
+    /// The agent CLI kind.
+    pub agent: AgentKind,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    /// `low`, `medium` or `high`.
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub when: RouteWhen,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RouteWhen {
+    pub role: Option<RouteRole>,
+    pub size: Option<CardSize>,
+    pub kind: Option<CardKind>,
+    /// Globs (as in a profile's `paths`) matched against the files the card touches.
+    pub touches: Vec<String>,
+    /// Matches from this attempt on (1-based).
+    pub attempt: Option<u32>,
 }
 
 /// How the board shows this project's cards.
@@ -620,6 +718,7 @@ impl Default for Config {
             catalog: CatalogConfig::default(),
             retrieval: RetrievalConfig::default(),
             models: ModelsConfig::default(),
+            routing: RoutingConfig::default(),
             limits: Limits::default(),
             deploy: Deploy::default(),
             env: None,
@@ -676,6 +775,23 @@ impl Config {
         check_effort("agent.effort", &config.agent.effort)?;
         for (name, p) in &config.agents {
             check_effort(&format!("agents.{name}.effort"), &p.effort)?;
+        }
+        for (i, r) in config.routing.routes.iter().enumerate() {
+            anyhow::ensure!(
+                !r.name.trim().is_empty(),
+                "routing.routes[{i}].name cannot be empty"
+            );
+            anyhow::ensure!(
+                !config.routing.routes[..i].iter().any(|p| p.name == r.name),
+                "routing.routes: duplicate route name \"{}\"",
+                r.name
+            );
+            check_effort(&format!("routing.routes.{}.effort", r.name), &r.effort)?;
+            anyhow::ensure!(
+                r.when.attempt != Some(0),
+                "routing.routes.{}.when.attempt must be at least 1",
+                r.name
+            );
         }
         anyhow::ensure!(
             valid_threshold(config.agent.approver_threshold),
@@ -1143,6 +1259,63 @@ pub fn allow_local(root: &Path, agent: Option<&str>, rule: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn routing_routes_parse_in_order() {
+        let c = Config::parse(
+            r#"
+[[routing.routes]]
+name = "cheap"
+agent = "claude"
+model = "haiku"
+effort = "low"
+when = { role = "planner", size = "small", kind = "docs", touches = ["docs/**"], attempt = 2 }
+
+[[routing.routes]]
+name = "other"
+agent = "codex"
+provider = "openai"
+"#,
+        )
+        .unwrap();
+        let r = &c.routing.routes;
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].name, "cheap");
+        assert_eq!(r[0].when.role, Some(RouteRole::Planner));
+        assert_eq!(r[0].when.size, Some(CardSize::Small));
+        assert_eq!(r[0].when.kind, Some(CardKind::Docs));
+        assert_eq!(r[0].when.touches, vec!["docs/**".to_string()]);
+        assert_eq!(r[0].when.attempt, Some(2));
+        assert_eq!(r[1].agent, AgentKind::Codex);
+        assert_eq!(r[1].provider.as_deref(), Some("openai"));
+        assert_eq!(r[1].when, RouteWhen::default());
+        assert!(Config::parse("").unwrap().routing.routes.is_empty());
+    }
+
+    #[test]
+    fn routing_rejects_bad_values_and_names_them() {
+        let route =
+            |extra: &str| format!("[[routing.routes]]\nname = \"r\"\nagent = \"claude\"\n{extra}");
+        for (extra, needle) in [
+            ("bogus = 1", "bogus"),
+            ("when = { role = \"boss\" }", "boss"),
+            ("when = { size = \"huge\" }", "huge"),
+            ("when = { kind = \"art\" }", "art"),
+            ("when = { color = \"red\" }", "color"),
+            ("when = { attempt = 0 }", "attempt"),
+            ("effort = \"max\"", "effort"),
+        ] {
+            let err = format!("{:#}", Config::parse(&route(extra)).unwrap_err());
+            assert!(err.contains(needle), "{extra}: {err}");
+        }
+        let err =
+            Config::parse("[[routing.routes]]\nname = \"r\"\nagent = \"gemini\"\n").unwrap_err();
+        assert!(format!("{err:#}").contains("gemini"));
+        let err = Config::parse("[[routing.routes]]\nagent = \"claude\"\n").unwrap_err();
+        assert!(format!("{err:#}").contains("name"));
+        let dup = format!("{}{}", route(""), route(""));
+        assert!(format!("{:#}", Config::parse(&dup).unwrap_err()).contains("duplicate"));
+    }
+
     #[test]
     fn retrieval_defaults_and_parses() {
         let d = Config::parse("").unwrap().retrieval;
