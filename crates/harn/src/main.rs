@@ -46,6 +46,10 @@ enum Command {
         /// Override `review.enabled` from harn.toml for this run.
         #[arg(long, value_name = "BOOL")]
         review: Option<bool>,
+        /// Run every case once per route (an agent profile), repeatable, and
+        /// compare them.
+        #[arg(long = "route", value_name = "NAME")]
+        route: Vec<String>,
     },
     /// Build or update the repository's hash index.
     Index,
@@ -132,6 +136,7 @@ fn main() -> Result<()> {
             max_attempts,
             keep,
             review,
+            route,
         } => {
             let cwd = std::env::current_dir()?;
             let root = harn::git::repo_root(&cwd)?;
@@ -149,7 +154,7 @@ fn main() -> Result<()> {
             };
             let cases = eval::load(&resolved)?;
             let selected = eval::filter(&cases, &case)?;
-            let summary = eval::run_suite(&cwd, &selected, &config, keep)?;
+            let summary = eval::run_suite_routes(&cwd, &selected, &config, keep, &route)?;
             print!("{}", eval::render(&summary));
             if !summary.all_passed() {
                 std::process::exit(1);
@@ -310,6 +315,7 @@ mod tests {
             max_attempts,
             keep,
             review,
+            route,
         } = cli.command
         else {
             panic!("expected Eval");
@@ -319,6 +325,7 @@ mod tests {
         assert_eq!(max_attempts, None);
         assert!(!keep);
         assert_eq!(review, None);
+        assert!(route.is_empty());
     }
 
     #[test]
@@ -337,6 +344,10 @@ mod tests {
             "--keep",
             "--review",
             "true",
+            "--route",
+            "a",
+            "--route",
+            "b",
         ])
         .unwrap();
         let Command::Eval {
@@ -345,6 +356,7 @@ mod tests {
             max_attempts,
             keep,
             review,
+            route,
         } = cli.command
         else {
             panic!("expected Eval");
@@ -354,6 +366,7 @@ mod tests {
         assert_eq!(max_attempts, Some(2));
         assert!(keep);
         assert_eq!(review, Some(true));
+        assert_eq!(route, vec!["a".to_string(), "b".to_string()]);
     }
 
     #[test]
