@@ -397,7 +397,7 @@ function NotificationsToggle({ enabled, onChange }: { enabled: boolean; onChange
 
 /**
  * This server: pause the worker, check for and apply updates, restart.
- * An update pulls and builds the checkout harn runs from, then restarts once no agent is working.
+ * An update builds and checks the latest commits, installs them only if every gate passes, then restarts once no agent is working.
  */
 function ServerControls() {
   const { data: info, error: down, reload } = usePoll<ServerInfo>("/api/server", 2000);
@@ -429,14 +429,14 @@ function ServerControls() {
     <div className="field server">
       <span className="field-label">Server</span>
       <p className="small">
+        {info.version && <code>{info.version}</code>}
+        {info.dirty && <span className="muted"> · local edits</span>}
         {info.source ? (
-          <>
-            <code>{info.version}</code>
-            {info.dirty && <span className="muted"> · local edits</span>}
-            <span className="muted"> · {info.source}</span>
-          </>
+          <span className="muted"> · updates from {info.source}</span>
         ) : (
-          <span className="muted">Not running from a source checkout, so it cannot update itself.</span>
+          <span className="muted">
+            No source checkout is known, so it cannot update itself. Run <code>harn service install</code> from one.
+          </span>
         )}
       </p>
       <Actions start>
@@ -459,7 +459,7 @@ function ServerControls() {
             <Button size="sm" disabled={busy || working} onClick={act("/api/server/check")}>
               Check for updates
             </Button>
-            <Hint text="Pulls, builds harn and the web app, then restarts once no agent is working.">
+            <Hint text="Pulls, then builds and checks the new version, and only if it passes switches to it and restarts once no agent is working. A failure leaves the running version as it is.">
             <Button size="sm" disabled={busy || working} onClick={act("/api/server/update")}>
               Update and restart
             </Button>

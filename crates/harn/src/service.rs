@@ -10,6 +10,8 @@ use std::process::Command;
 
 use anyhow::{anyhow, bail, Context, Result};
 
+use crate::{git, update, versions};
+
 const LABEL: &str = "com.harnaissance.harn";
 const PLIST_TEMPLATE: &str = include_str!("../../../packaging/harn.plist.template");
 const SYSTEMD_TEMPLATE: &str = include_str!("../../../packaging/harn.service.template");
@@ -86,10 +88,63 @@ fn create_parent(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The service runs the installed `current` binary, never the checkout's
+/// build. With nothing installed yet, installs the running binary (and the
+/// web app of its checkout, if any) as the first version.
+fn ensure_installed(harn_home: &Path) -> Result<()> {
+    let src = update::Source::of_this_binary();
+    if let Some(src) = &src {
+        versions::record_source(harn_home, &src.repo)?;
+    }
+    if versions::current_binary(harn_home).is_file() {
+        return Ok(());
+    }
+    let exe = std::env::current_exe().context("current_exe")?;
+    let version = match &src {
+        Some(s) => git::head(&s.repo).unwrap_or_else(|_| "initial".into()),
+        None => "initial".into(),
+    };
+    let web_dist = src
+        .as_ref()
+        .map(|s| s.repo.join("web/dist"))
+        .filter(|d| d.is_dir());
+    versions::install_current(
+        harn_home,
+        &version,
+        &versions::Artifact {
+            binary: exe,
+            web_dist,
+        },
+    )
+}
+
+/// Restarts the installed service so it runs whatever `current` is now.
+/// Returns false when no service is installed.
+pub fn restart(user_home: &Path) -> Result<bool> {
+    if cfg!(target_os = "macos") {
+        let path = plist_path(user_home);
+        if !path.exists() {
+            return Ok(false);
+        }
+        let _ = run(Command::new("launchctl").args(["unload", &path.to_string_lossy()]));
+        run(Command::new("launchctl").args(["load", "-w", &path.to_string_lossy()]))?;
+        Ok(true)
+    } else if cfg!(target_os = "linux") {
+        if !systemd_unit_path(user_home).exists() {
+            return Ok(false);
+        }
+        run(Command::new("systemctl").args(["--user", "restart", "harn.service"]))?;
+        Ok(true)
+    } else {
+        bail!("harn service is supported on macOS and Linux only")
+    }
+}
+
 /// Writes the service file and registers it with launchd (macOS) or systemd
 /// (Linux), so `harn serve` starts now and on every login/boot.
 pub fn install(user_home: &Path, harn_home: &Path) -> Result<()> {
-    let bin = std::env::current_exe().context("current_exe")?;
+    ensure_installed(harn_home)?;
+    let bin = versions::current_binary(harn_home);
     let log = log_path(harn_home);
     create_parent(&log)?;
     let path_env = wide_path().to_string_lossy().into_owned();
@@ -169,6 +224,19 @@ mod tests {
         assert!(unit.contains("/usr/local/bin/harn serve"));
         assert!(unit.contains("Restart=on-failure"));
         assert!(!unit.contains("__HARN_"));
+    }
+
+    #[test]
+    fn the_service_runs_the_installed_current_binary() {
+        let home = Path::new("/Users/me/.harn");
+        let bin = versions::current_binary(home);
+        assert_eq!(bin, home.join("bin/current/harn"));
+        let log = log_path(home);
+        let plist = render_plist(&bin, home, &log, "/usr/bin");
+        assert!(plist.contains("<string>/Users/me/.harn/bin/current/harn</string>"));
+        assert!(!plist.contains("target/"));
+        let unit = render_systemd_unit(&bin, home, &log, "/usr/bin");
+        assert!(unit.contains("ExecStart=/Users/me/.harn/bin/current/harn serve"));
     }
 
     #[test]

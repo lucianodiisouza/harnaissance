@@ -190,6 +190,10 @@ impl From<anyhow::Error> for Fail {
     }
 }
 
+fn no_source() -> Fail {
+    conflict("no source checkout to update from: run `harn service install` from one")
+}
+
 fn bad(msg: impl Into<String>) -> Fail {
     Fail(400, msg.into())
 }
@@ -629,8 +633,44 @@ impl App {
         }
         self.set_update("restarting", "Restarting");
         errlog::info("restarting");
-        if let Err(e) = update::restart() {
+        // The swapped-in version, when one is installed; else this binary.
+        let installed = crate::versions::current_binary(self.reg.home());
+        let exe = if installed.is_file() {
+            installed
+        } else {
+            match std::env::current_exe() {
+                Ok(e) => e,
+                Err(e) => return self.fail_update(&e.into()),
+            }
+        };
+        if let Err(e) = update::restart_at(&exe) {
             self.fail_update(&e);
+        }
+    }
+
+    /// The checkout versions are built from: the one this binary was built
+    /// in, else the one recorded when the service was installed.
+    fn source(&self) -> Option<update::Source> {
+        update::Source::of_this_binary()
+            .or_else(|| crate::versions::recorded_source(self.reg.home()))
+    }
+
+    /// What a finished gated build means for the update: waiting to restart
+    /// onto the new version, or a failure that names the gate and leaves
+    /// the running version alone.
+    fn finish_update(&self, outcome: Result<crate::versions::Outcome>) {
+        match outcome {
+            Ok(crate::versions::Outcome::Swapped { .. }) => {
+                self.update.lock().unwrap().behind = Some(0);
+                self.set_update(
+                    "waiting",
+                    "Built and checked. Restarting once the running agents finish",
+                );
+            }
+            Ok(crate::versions::Outcome::Skipped { reason }) => {
+                self.fail_update(&anyhow!("{reason}"))
+            }
+            Err(e) => self.fail_update(&e),
         }
     }
 
@@ -652,8 +692,11 @@ impl App {
     }
 
     fn server_info(&self) -> Reply {
-        let src = update::Source::of_this_binary();
-        let version = src.as_ref().and_then(|s| update::version(&s.repo).ok());
+        let src = self.source();
+        let checkout = src.as_ref().and_then(|s| update::version(&s.repo).ok());
+        let installed = crate::versions::current_version(self.reg.home())
+            .map(|v| v.chars().take(7).collect::<String>());
+        let version = installed.or_else(|| checkout.as_ref().map(|v| v.0.clone()));
         let finish_override = match self.finish_override() {
             Some(true) => "on",
             Some(false) => "off",
@@ -661,8 +704,8 @@ impl App {
         };
         Ok(json!({
             "source": src.as_ref().map(|s| s.repo.display().to_string()),
-            "version": version.as_ref().map(|v| &v.0),
-            "dirty": version.as_ref().is_some_and(|v| v.1),
+            "version": version,
+            "dirty": checkout.as_ref().is_some_and(|v| v.1),
             "paused": self.reg.paused(),
             "reviewOnly": self.reg.review_only(),
             "update": *self.update.lock().unwrap(),
@@ -706,7 +749,7 @@ impl App {
         if let Some(id) = &s.project {
             return list.into_iter().find(|p| &p.id == id);
         }
-        let repo = update::Source::of_this_binary()?.repo;
+        let repo = self.source()?.repo;
         let repo = repo.canonicalize().unwrap_or(repo);
         list.into_iter()
             .find(|p| p.path.canonicalize().ok().as_deref() == Some(repo.as_path()))
@@ -788,8 +831,7 @@ impl App {
     }
 
     fn check_update(&self) -> Reply {
-        let src = update::Source::of_this_binary()
-            .ok_or_else(|| conflict("this harn does not run from a source checkout"))?;
+        let src = self.source().ok_or_else(no_source)?;
         let n = update::behind(&src.repo).map_err(|e| Fail(502, format!("{e:#}")))?;
         let mut u = self.update.lock().unwrap();
         u.behind = Some(n);
@@ -807,8 +849,7 @@ impl App {
     /// Pulls and builds in the background, then restarts once idle. With
     /// `pull` false it only restarts.
     fn start_update(&self, pull: bool) -> Reply {
-        let src = update::Source::of_this_binary()
-            .ok_or_else(|| conflict("this harn does not run from a source checkout"))?;
+        let src = self.source().ok_or_else(no_source)?;
         {
             let u = self.update.lock().unwrap();
             if !matches!(u.step.as_str(), "idle" | "failed") {
@@ -826,24 +867,28 @@ impl App {
             .and_then(|w| w.upgrade())
             .ok_or_else(|| Fail(500, "server not ready".into()))?;
         std::thread::spawn(move || {
-            let web = app.web.get().cloned();
-            let res = update::pull_and_build(&src, web.as_deref(), &mut |step, msg| {
-                app.set_update(step, msg)
-            });
-            match res {
-                Ok(()) => {
-                    let mut u = app.update.lock().unwrap();
-                    u.behind = Some(0);
-                    drop(u);
-                    app.set_update(
-                        "waiting",
-                        "Built. Restarting once the running agents finish",
-                    );
-                }
-                Err(e) => app.fail_update(&e),
-            }
+            let outcome = app.pull_gate_and_swap(&src);
+            app.finish_update(outcome);
         });
         self.server_info()
+    }
+
+    /// Pulls `src`, then builds the new revision and installs it as
+    /// `current` only if its build, checks and reference eval all pass.
+    fn pull_gate_and_swap(&self, src: &update::Source) -> Result<crate::versions::Outcome> {
+        update::pull(&src.repo)?;
+        self.set_update("building", "Building and checking the new version");
+        let cfg = Config::load(&src.repo)?;
+        let cases = crate::eval::load(&src.repo.join(crate::eval::DEFAULT_SUITE))?;
+        crate::versions::gate_and_swap_revision(
+            &src.repo,
+            self.reg.home(),
+            "HEAD",
+            src.release,
+            src.repo.join("web/package.json").is_file(),
+            &cfg,
+            &cases,
+        )
     }
 
     fn run_task(&self, p: &Project, task: &Task) {
@@ -4047,6 +4092,48 @@ mod tests {
             2,
             "q is not in finish mode, so its branchless card still runs"
         );
+    }
+
+    #[test]
+    fn a_failed_gate_is_named_and_leaves_the_installed_version_alone() {
+        use crate::versions::Outcome;
+        let (home, app) = test_app();
+        let bin = home.path().join("bin");
+        std::fs::create_dir_all(bin.join("v1")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(bin.join("v1"), bin.join("current")).unwrap();
+        for reason in [
+            "build failed: cargo exit 101",
+            "check failed: cargo test",
+            "eval case failed: add-feature",
+        ] {
+            app.set_update("building", "Building");
+            app.finish_update(Ok(Outcome::Skipped {
+                reason: reason.into(),
+            }));
+            let info = app.server_info().unwrap();
+            assert_eq!(info["update"]["step"], "failed");
+            assert_eq!(info["update"]["message"], reason);
+            #[cfg(unix)]
+            assert_eq!(
+                crate::versions::current_version(home.path()),
+                Some("v1".into())
+            );
+        }
+        app.finish_update(Ok(Outcome::Swapped {
+            version: "v2".into(),
+        }));
+        assert_eq!(app.server_info().unwrap()["update"]["step"], "waiting");
+    }
+
+    #[test]
+    fn updating_without_a_known_checkout_is_refused() {
+        let (_home, app) = test_app();
+        if app.source().is_none() {
+            assert_eq!(app.check_update().unwrap_err().0, 409);
+            assert_eq!(app.start_update(true).unwrap_err().0, 409);
+            assert_eq!(app.server_info().unwrap()["update"]["step"], "idle");
+        }
     }
 
     /// A server with one project (`p`) backed by a fresh board, under a

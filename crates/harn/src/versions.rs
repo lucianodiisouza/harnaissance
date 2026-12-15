@@ -60,6 +60,37 @@ pub fn previous_version(home: &Path) -> Option<String> {
     read_link_name(&versions_dir(home).join("previous"))
 }
 
+/// The binary `current` points at: what the OS service runs, whether or
+/// not anything is installed there yet.
+pub fn current_binary(home: &Path) -> PathBuf {
+    versions_dir(home).join("current").join("harn")
+}
+
+fn source_file(home: &Path) -> PathBuf {
+    versions_dir(home).join("source")
+}
+
+/// Remembers the checkout versions are built from, since the installed
+/// binary no longer sits inside it.
+pub fn record_source(home: &Path, repo: &Path) -> Result<()> {
+    std::fs::create_dir_all(versions_dir(home))?;
+    std::fs::write(source_file(home), repo.to_string_lossy().as_bytes())?;
+    Ok(())
+}
+
+/// The checkout recorded by [`record_source`], if it is still one.
+pub fn recorded_source(home: &Path) -> Option<update::Source> {
+    let text = std::fs::read_to_string(source_file(home)).ok()?;
+    update::Source::at(Path::new(text.trim()), true)
+}
+
+/// Installs `artifact` as `version` and makes it `current`, without gates:
+/// for the first install, when there is nothing to protect yet.
+pub fn install_current(home: &Path, version: &str, artifact: &Artifact) -> Result<()> {
+    install(home, version, artifact)?;
+    swap_current(home, version)
+}
+
 fn read_link_name(link: &Path) -> Option<String> {
     let target = std::fs::read_link(link).ok()?;
     target.file_name().map(|n| n.to_string_lossy().into_owned())
