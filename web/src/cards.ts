@@ -82,6 +82,13 @@ export function touchesOverlap(a: string[], b: string[]): boolean {
   return a.length > 0 && b.length > 0 && a.some((x) => b.some((y) => pathOverlap(x, y)));
 }
 
+/** `Waiting for #4: shares a.rs, b.rs` for a Ready card held by a Running one; null otherwise. */
+export function waitingText(t: Pick<Task, "waitingOn">, prefix?: string): string | null {
+  const w = t.waitingOn;
+  if (!w) return null;
+  return `Waiting for ${cardRef(w, prefix)}: shares ${w.files.join(", ")}`;
+}
+
 /** The card a route argument names: an id, or a number within `project`. */
 export function findCard(all: Task[], arg: string | undefined, project: string) {
   if (!arg) return undefined;

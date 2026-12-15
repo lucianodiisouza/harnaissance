@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useReveal } from "./reveal";
 import { api, useAgents, usePoll, type RunDetail, type ServerInfo, type Task } from "./api";
 import { AgentPicker, EpicPicker, PriorityChoice } from "./Dialogs";
-import { cardHref, cardRef, descendants, epicOf, landNote, progress } from "./cards";
+import { cardHref, cardRef, descendants, epicOf, landNote, progress, waitingText } from "./cards";
 import { ago, clock, tokens, usd } from "./format";
 import { COLUMNS } from "./Board";
 import { Markdown } from "./Markdown";
@@ -964,6 +964,13 @@ function Details({
         </p>
       )}
       {t.error && <ErrorBlock boxed>{t.error}</ErrorBlock>}
+      {waitingText(t, prefix) && <p className="muted small">{waitingText(t, prefix)}</p>}
+      {t.model && (
+        <p className="muted small">
+          Model <code>{t.model}</code>
+          {t.modelReason ? `: ${t.modelReason}` : ""}
+        </p>
+      )}
       {(() => {
         const n = landNote(t);
         if (!n) return null;
