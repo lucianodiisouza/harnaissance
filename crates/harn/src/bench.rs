@@ -383,8 +383,10 @@ fn write_harn_toml(repo: &Path, cfg: &Config) -> Result<()> {
     let strings = |v: &[String]| toml::Value::Array(v.iter().cloned().map(Into::into).collect());
     let a = section(&mut doc, "agent");
     a.insert("command".into(), cfg.agent.command.clone().into());
-    if cfg.agent.kind == AgentKind::Codex {
-        a.insert("kind".into(), "codex".into());
+    if cfg.agent.kind != AgentKind::default() {
+        if let Ok(kind) = toml::Value::try_from(cfg.agent.kind) {
+            a.insert("kind".into(), kind);
+        }
     }
     if let Some(m) = &cfg.agent.model {
         a.insert("model".into(), m.clone().into());

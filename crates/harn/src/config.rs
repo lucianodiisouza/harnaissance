@@ -86,6 +86,7 @@ pub struct CatalogConfig {
     pub claude: KindCatalog,
     pub codex: KindCatalog,
     pub agy: KindCatalog,
+    pub amp: KindCatalog,
 }
 
 /// One kind's `[catalog.<kind>]` table.
@@ -103,6 +104,7 @@ impl CatalogConfig {
             AgentKind::Claude => self.claude.models.as_deref(),
             AgentKind::Codex => self.codex.models.as_deref(),
             AgentKind::Agy => self.agy.models.as_deref(),
+            AgentKind::Amp => self.amp.models.as_deref(),
         }
     }
 }
@@ -698,6 +700,11 @@ pub fn builtin_profile(name: &str) -> Option<Profile> {
     }
 }
 
+/// The `permission_mode` values the Amp adapter can deliver: `acceptEdits`
+/// (Amp's own default in execute mode) and `bypassPermissions`
+/// (`--dangerously-allow-all`).
+pub const AMP_PERMISSION_MODES: [&str; 2] = ["acceptEdits", "bypassPermissions"];
+
 /// Which agent CLI protocol `command` speaks: picks the [`crate::agent::Adapter`]
 /// that builds its arguments and parses its output.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -707,6 +714,7 @@ pub enum AgentKind {
     Claude,
     Codex,
     Agy,
+    Amp,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -716,12 +724,13 @@ pub struct AgentConfig {
     pub command: String,
     /// Which CLI protocol `command` speaks.
     pub kind: AgentKind,
-    /// Passed as `--model` when set.
+    /// Passed as `--model` when set (claude, codex, agy; amp has no model flag).
     pub model: Option<String>,
     /// Reasoning effort: `low`, `medium` or `high`. Passed in the CLI's own
     /// way; ignored (with a note in the run log) where it has none.
     pub effort: Option<String>,
-    /// Passed as `--permission-mode`.
+    /// Passed as `--permission-mode` (claude), or mapped to the CLI's own
+    /// flag; for amp only `acceptEdits` and `bypassPermissions` are valid.
     pub permission_mode: String,
     /// Passed as `--allowedTools`.
     pub allowed_tools: Vec<String>,
@@ -892,7 +901,16 @@ impl Config {
                 AgentKind::Claude => {}
                 AgentKind::Codex => config.agent.command = "codex".into(),
                 AgentKind::Agy => config.agent.command = "agy".into(),
+                AgentKind::Amp => config.agent.command = "amp".into(),
             }
+        }
+        if config.agent.kind == AgentKind::Amp {
+            anyhow::ensure!(
+                AMP_PERMISSION_MODES.contains(&config.agent.permission_mode.as_str()),
+                "agent.permission_mode \"{}\" is not supported by amp; use one of: {}",
+                config.agent.permission_mode,
+                AMP_PERMISSION_MODES.join(", ")
+            );
         }
         if !valid_brief_path(&config.brief) {
             config.brief = DEFAULT_BRIEF.into();
@@ -1667,6 +1685,29 @@ provider = "openai"
         assert_eq!(c.fixes, vec!["cargo fmt"]);
         assert_eq!(c.agent.command, "claude");
         assert_eq!(c.agent.kind, AgentKind::Claude);
+    }
+
+    #[test]
+    fn amp_kind_sets_command_and_checks_permission_mode() {
+        let c = Config::parse("[agent]\nkind = \"amp\"\n").unwrap();
+        assert_eq!(c.agent.kind, AgentKind::Amp);
+        assert_eq!(c.agent.command, "amp");
+        let c = Config::parse("[agent]\nkind = \"amp\"\ncommand = \"/opt/amp\"\n").unwrap();
+        assert_eq!(c.agent.command, "/opt/amp");
+        for m in AMP_PERMISSION_MODES {
+            Config::parse(&format!(
+                "[agent]\nkind = \"amp\"\npermission_mode = \"{m}\"\n"
+            ))
+            .unwrap();
+        }
+        let e = Config::parse("[agent]\nkind = \"amp\"\npermission_mode = \"plan\"\n").unwrap_err();
+        let e = format!("{e:#}");
+        assert!(e.contains("\"plan\"") && e.contains("acceptEdits"), "{e}");
+        let c = Config::parse("[catalog.amp]\nmodels = [\"m\"]\n").unwrap();
+        assert_eq!(
+            c.catalog.models(AgentKind::Amp),
+            Some(&["m".to_string()][..])
+        );
     }
 
     #[test]
