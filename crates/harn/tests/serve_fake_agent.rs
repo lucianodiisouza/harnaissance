@@ -1304,6 +1304,137 @@ fn stopping_a_running_card_ends_its_process_tree_and_keeps_the_work() {
     assert_eq!(code, 409, "{v}");
 }
 
+/// A project whose agent is a Claude-like script that logs its arguments to
+/// `args.log`: a first call prints the init event with session `sess-1`, then
+/// waits for `go` (after `started`) and prints a tool result before hanging;
+/// a call with `--resume` writes a file and finishes.
+fn steer_repo(stop_after_tool: bool) -> (tempfile::TempDir, std::sync::Arc<App>, String) {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let dir = d.path().display();
+    let result = r#"{"type":"result","is_error":false,"result":"ok","session_id":"sess-1","num_turns":1,"total_cost_usd":0.01,"usage":{"input_tokens":1,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}"#;
+    let tool = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"x"}]}}"#;
+    let first = if stop_after_tool {
+        format!("while [ ! -f '{dir}/go' ]; do sleep 0.05; done\necho '{tool}'\n")
+    } else {
+        String::new()
+    };
+    let agent = d.path().join("fake-agent");
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{dir}/args.log'\n\
+             case \"$*\" in *--resume*) echo fixed > done.txt; echo '{result}'; exit 0;; esac\n\
+             echo '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-1\"}}'\n\
+             sleep 1\ntouch '{dir}/started'\n{first}sleep 300\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = []\nfixes = []\nmax_attempts = 2\n[review]\nenabled = false\n\
+             [agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    let card = new_card(&app, "the card", "ready");
+    (d, app, card)
+}
+
+fn wait_for_file(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_message_to_a_running_card_reaches_the_agent_at_its_next_turn() {
+    let (d, app, card) = steer_repo(true);
+    app.tick().unwrap();
+    wait_for_file(&d.path().join("started"));
+    let r = chat(&app, &card, "also use tabs");
+    assert!(
+        r["chat"]
+            .to_string()
+            .contains("Queued; it goes to the agent at its next turn."),
+        "{r}"
+    );
+    std::fs::write(d.path().join("go"), "").unwrap();
+    let t = wait_until(&app, &card, |t| t["column"] != "running");
+    assert_eq!(t["column"], "review", "{t}");
+    assert_eq!(t["session"], "sess-1");
+    assert!(t.get("pending").is_none_or(|p| p.is_null()), "{t}");
+    let args = std::fs::read_to_string(d.path().join("args.log")).unwrap();
+    assert_eq!(args.matches("--resume").count(), 1, "{args}");
+    assert_eq!(args.matches("-p the card").count(), 1, "{args}");
+    assert!(
+        args.trim().ends_with("--resume sess-1 -p also use tabs"),
+        "{args}"
+    );
+    let chat = call(&app, Method::Get, &format!("{card}/chat"), json!(null));
+    let delivered = chat
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["text"] == "Delivered to the agent at its next turn.")
+        .unwrap_or_else(|| panic!("{chat}"));
+    assert!(delivered["meta"]["deliveredAt"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn pausing_a_card_keeps_its_session_and_resume_continues_it() {
+    let (d, app, card) = steer_repo(false);
+    let backlog = new_card(&app, "idle", "backlog");
+    let (code, v) = app.handle(&Method::Post, &format!("{backlog}/pause"), "{}");
+    assert_eq!(code, 409, "{v}");
+    app.tick().unwrap();
+    wait_for_file(&d.path().join("started"));
+    call(&app, Method::Post, &format!("{card}/pause"), json!({}));
+    let t = wait_until(&app, &card, |t| t["column"] != "running");
+    assert_eq!(t["column"], "ready", "{t}");
+    assert_eq!(t["paused"], true);
+    assert_eq!(t["session"], "sess-1");
+    assert!(t["branch"].is_string() && t["worktree"].is_string());
+    let (code, v) = app.handle(&Method::Post, &format!("{card}/pause"), "{}");
+    assert_eq!(code, 409, "{v}");
+    // The worker leaves a paused card alone.
+    assert_eq!(app.tick().unwrap(), 0);
+    let r = call(&app, Method::Post, &format!("{card}/resume"), json!({}));
+    assert!(r.get("paused").is_none_or(|p| p == false), "{r}");
+    assert_eq!(app.tick().unwrap(), 1);
+    let t = wait_until(&app, &card, |t| t["column"] != "running");
+    assert_eq!(t["column"], "review", "{t}");
+    let args = std::fs::read_to_string(d.path().join("args.log")).unwrap();
+    assert_eq!(args.matches("-p ").count(), 2, "{args}");
+    assert!(
+        args.trim()
+            .ends_with("--resume sess-1 -p Continue where you left off."),
+        "{args}"
+    );
+}
+
 /// A project (no agent needed: these tests call `recover` directly) with
 /// `autopilot.queue` on or off, for the restart-recovery tests below.
 fn recover_repo(

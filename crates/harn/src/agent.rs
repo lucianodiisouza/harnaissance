@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -56,6 +56,10 @@ pub struct AgentResult {
     /// `auto` classifier (haiku) silently starts in `default` instead.
     #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
+    /// Set when a queued [`Steer`] message stopped this call at a turn
+    /// boundary: the next call resumes `session_id` with it as the prompt.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub steered: Option<String>,
 }
 
 /// One refused tool call, as the CLI's `result` event lists it.
@@ -123,6 +127,8 @@ pub struct Collector {
     pub classifier_denials: Vec<Denial>,
     /// From the `system`/`init` event.
     pub permission_mode: Option<String>,
+    /// From the `system`/`init` event.
+    pub session_id: Option<String>,
 }
 
 impl Collector {
@@ -264,6 +270,7 @@ impl Adapter for ClaudeAdapter {
             Some("user") => push_user(collector, event),
             Some("system") if event["subtype"] == "init" => {
                 collector.permission_mode = event["permissionMode"].as_str().map(String::from);
+                collector.session_id = event["session_id"].as_str().map(String::from);
             }
             Some("result") => {
                 if let Ok(r) = serde_json::from_value::<AgentResult>(event.clone()) {
@@ -457,6 +464,92 @@ impl Cancel {
     pub fn is_set(&self) -> bool {
         self.0.load(Ordering::SeqCst)
     }
+}
+
+/// A message for a running agent, delivered at its next turn: when a tool call
+/// has just finished, the agent is stopped and the next call resumes the same
+/// session with the message as its prompt. Clones share one slot. It also
+/// carries the session id: given at the start for a resumed run, and set as
+/// soon as the agent's init event prints it.
+#[derive(Clone, Default)]
+pub struct Steer(Arc<SteerInner>);
+
+type OnDeliver = Box<dyn Fn(&str) + Send + Sync>;
+
+#[derive(Default)]
+struct SteerInner {
+    state: Mutex<SteerState>,
+    steerable: bool,
+    on_deliver: Option<OnDeliver>,
+}
+
+#[derive(Default)]
+struct SteerState {
+    message: Option<String>,
+    session: Option<String>,
+}
+
+impl Steer {
+    /// `steerable` is false for agents that cannot resume a session; their
+    /// messages stay in the slot for the caller to fall back on. `on_deliver`
+    /// runs with the text once it was handed to the agent.
+    pub fn new(session: Option<String>, steerable: bool, on_deliver: Option<OnDeliver>) -> Self {
+        Self(Arc::new(SteerInner {
+            state: Mutex::new(SteerState {
+                message: None,
+                session,
+            }),
+            steerable,
+            on_deliver,
+        }))
+    }
+
+    pub fn steerable(&self) -> bool {
+        self.0.steerable
+    }
+
+    /// Queues `text` after any message still waiting.
+    pub fn send(&self, text: &str) {
+        let mut st = self.0.state.lock().unwrap();
+        st.message = Some(match st.message.take() {
+            Some(old) => format!("{old}\n\n{text}"),
+            None => text.to_string(),
+        });
+    }
+
+    /// The message nobody took, leaving the slot empty.
+    pub fn take_unsent(&self) -> Option<String> {
+        self.0.state.lock().unwrap().message.take()
+    }
+
+    pub fn session(&self) -> Option<String> {
+        self.0.state.lock().unwrap().session.clone()
+    }
+
+    fn set_session(&self, id: &str) {
+        self.0.state.lock().unwrap().session = Some(id.to_string());
+    }
+
+    /// The waiting message, if the session is known and can be resumed.
+    fn deliver(&self) -> Option<String> {
+        if !self.0.steerable {
+            return None;
+        }
+        let msg = self.0.state.lock().unwrap().message.take()?;
+        if let Some(f) = &self.0.on_deliver {
+            f(&msg);
+        }
+        Some(msg)
+    }
+}
+
+/// True when `event` is a `user` event carrying a tool result: a tool call
+/// just ended.
+fn ends_tool_call(event: &Value) -> bool {
+    event["type"] == "user"
+        && event["message"]["content"]
+            .as_array()
+            .is_some_and(|c| c.iter().any(|b| b["type"] == "tool_result"))
 }
 
 /// Makes `cmd` the leader of its own process group (Unix), so a cancel can
@@ -954,6 +1047,19 @@ pub fn run_cancel(
     on_feed: &mut dyn FnMut(&str),
     cancel: Option<&Cancel>,
 ) -> Result<AgentResult> {
+    run_steered(dir, cfg, req, on_feed, cancel, None)
+}
+
+/// [`run_cancel`] that also hands a message from `steer` to the agent at its
+/// next turn: the call ends early with `AgentResult::steered` set.
+pub fn run_steered(
+    dir: &Path,
+    cfg: &AgentConfig,
+    req: &Request,
+    on_feed: &mut dyn FnMut(&str),
+    cancel: Option<&Cancel>,
+    steer: Option<&Steer>,
+) -> Result<AgentResult> {
     let min = |m: u64| Duration::from_secs(m * 60);
     let adapter = adapter_for(cfg.kind);
     let mut on_event = |event: &Value| {
@@ -969,6 +1075,7 @@ pub fn run_cancel(
         min(cfg.timeout_minutes),
         min(cfg.idle_minutes),
         cancel,
+        steer,
     )
 }
 
@@ -995,7 +1102,7 @@ pub fn run_limited(
             on_feed(&l);
         }
     };
-    run_events(dir, cfg, req, &mut on_event, total, idle, None)
+    run_events(dir, cfg, req, &mut on_event, total, idle, None, None)
 }
 
 /// Like [`run`], handing over every `stream-json` event as it arrives
@@ -1014,6 +1121,7 @@ pub fn run_streaming(
         on_event,
         min(cfg.timeout_minutes),
         min(cfg.idle_minutes),
+        None,
         None,
     )
 }
@@ -1056,6 +1164,7 @@ impl Draft {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_events(
     dir: &Path,
     cfg: &AgentConfig,
@@ -1064,6 +1173,7 @@ fn run_events(
     total: Duration,
     idle: Duration,
     cancel: Option<&Cancel>,
+    steer: Option<&Steer>,
 ) -> Result<AgentResult> {
     let start = Instant::now();
     let adapter = adapter_for(cfg.kind);
@@ -1091,10 +1201,10 @@ fn run_events(
             .env("HARN_APPROVER_TASK", run.task)
             .env("HARN_APPROVER_LOG", run.log);
     }
-    if cancel.is_some() {
+    let grouped = cancel.is_some() || steer.is_some();
+    if grouped {
         own_group(&mut cmd);
     }
-    let grouped = cancel.is_some();
     let mut child = cmd
         .args(args)
         .current_dir(dir)
@@ -1118,6 +1228,7 @@ fn run_events(
     });
     let mut last = Instant::now();
     let mut killed = None;
+    let mut steered = None;
     // Codex prints plain text, not `stream-json` events: there is nothing to
     // feed the collector or `on_event`, so its lines are just kept for the
     // final result.
@@ -1141,6 +1252,16 @@ fn run_events(
                 };
                 collector.push(adapter.as_ref(), &event);
                 on_event(&event);
+                if let (Some(st), Some(id)) = (steer, collector.session_id.as_deref()) {
+                    st.set_session(id);
+                    if ends_tool_call(&event) {
+                        if let Some(msg) = st.deliver() {
+                            kill_tree(&mut child, grouped);
+                            steered = Some(msg);
+                            break;
+                        }
+                    }
+                }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -1160,6 +1281,14 @@ fn run_events(
         }
     }
     let status = child.wait()?;
+    if let Some(msg) = steered {
+        let mut res = collector.result.take().unwrap_or_default();
+        res.session_id = collector.session_id.clone();
+        res.steered = Some(msg);
+        res.duration_ms = start.elapsed().as_millis();
+        collector.finish(&mut res);
+        return Ok(res);
+    }
     if let Some(why) = killed {
         let mut res = collector.result.take().unwrap_or_default();
         res.is_error = true;
@@ -1649,6 +1778,68 @@ mod tests {
         }
         assert!(!alive(&child), "the child survived the cancel");
         assert!(!alive(&agent), "the agent survived the cancel");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_steer_message_stops_the_agent_after_a_tool_call_and_resumes_the_session() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("args.log");
+        let script = d.path().join("agent");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\ncase \"$*\" in *--resume*) echo '{{\"type\":\"result\",\"is_error\":false,\"result\":\"ok\",\"session_id\":\"s1\"}}'; exit 0;; esac\necho '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\"}}'\necho '{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"x\"}}]}}}}'\nsleep 30\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = AgentConfig {
+            command: script.display().to_string(),
+            ..AgentConfig::default()
+        };
+        let delivered = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&delivered);
+        let steer = Steer::new(
+            None,
+            true,
+            Some(Box::new(move |m| seen.lock().unwrap().push(m.to_string()))),
+        );
+        steer.send("use tabs");
+        let req = Request {
+            prompt: "x",
+            system: "",
+            resume: None,
+            approver: None,
+        };
+        let t = Instant::now();
+        let res = run_steered(d.path(), &cfg, &req, &mut |_| {}, None, Some(&steer)).unwrap();
+        assert!(t.elapsed() < Duration::from_secs(10));
+        assert_eq!(res.steered.as_deref(), Some("use tabs"));
+        assert_eq!(res.session_id.as_deref(), Some("s1"));
+        assert_eq!(steer.session().as_deref(), Some("s1"));
+        assert_eq!(*delivered.lock().unwrap(), vec!["use tabs".to_string()]);
+        let req = Request {
+            prompt: "use tabs",
+            resume: Some("s1"),
+            ..req
+        };
+        let res = run_steered(d.path(), &cfg, &req, &mut |_| {}, None, Some(&steer)).unwrap();
+        assert_eq!(res.steered, None);
+        let args = std::fs::read_to_string(&log).unwrap();
+        assert!(args.lines().nth(1).unwrap().contains("--resume s1"));
+        assert!(args.lines().nth(1).unwrap().ends_with("-p use tabs"));
+    }
+
+    #[test]
+    fn a_steer_message_for_an_agent_that_cannot_resume_stays_queued() {
+        let steer = Steer::new(None, false, None);
+        steer.send("a");
+        steer.send("b");
+        assert_eq!(steer.deliver(), None);
+        assert_eq!(steer.take_unsent().as_deref(), Some("a\n\nb"));
     }
 
     #[test]

@@ -61,6 +61,9 @@ pub struct Summary {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_reason: Option<String>,
+    /// The agent's session id after the last call, for a later resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 /// The cost cap for this run is spent (`max_cost_usd`, 0 meaning none).
@@ -183,7 +186,18 @@ fn read_decisions(path: &Path) -> Vec<serde_json::Value> {
 /// Runs `task` in the repo containing `cwd`. `base` is the revision the task
 /// branch starts from (defaults to HEAD when `None`). Progress goes to stderr.
 pub fn run(cwd: &Path, task: &str, cfg: &Config, base: Option<&str>) -> Result<Summary> {
-    run_observed(cwd, task, cfg, base, None, None, None, None, &mut |_| {})
+    run_observed(
+        cwd,
+        task,
+        cfg,
+        base,
+        None,
+        None,
+        None,
+        None,
+        None,
+        &mut |_| {},
+    )
 }
 
 /// Like [`run`], calling `on_start` once the branch and run log exist, so a
@@ -203,6 +217,7 @@ pub fn run_observed(
     reg: Option<&Registry>,
     card: Option<&Task>,
     cancel: Option<&Cancel>,
+    steer: Option<&agent::Steer>,
     on_start: &mut dyn FnMut(&Started),
 ) -> Result<Summary> {
     let made;
@@ -335,6 +350,7 @@ pub fn run_observed(
         usage_limit: None,
         model: None,
         model_reason: None,
+        session: None,
     };
     // With `[env]`, the agent and the checks run in this card's container.
     // It goes with the run, except across a usage-limit pause that resumes it.
@@ -383,7 +399,8 @@ pub fn run_observed(
         log.event("note", &json!({ "text": note }))?;
     }
     let mut prompt = task.to_string();
-    let mut session: Option<String> = None;
+    // A resumed card continues its agent session.
+    let mut session: Option<String> = steer.and_then(|s| s.session());
     let mut review_rounds = 0;
 
     for attempt in 1..=cfg.max_attempts {
@@ -421,43 +438,56 @@ pub fn run_observed(
             "model_tier": choice.tier.map(|t| t.as_str()),
             "model_reason": choice.reason,
         });
-        let req = agent::Request {
-            prompt: &prompt,
-            // The first call carries the context; resumed sessions already have it.
-            system: if session.is_none() { &system } else { "" },
-            resume: session.as_deref(),
-            approver: Some(agent::ApproverRun {
-                task: &approver_task,
-                log: &approver_log,
-            }),
+        // A message sent to the running agent ends a call at a turn boundary;
+        // the next call resumes the session with it, within the same attempt.
+        let res = loop {
+            let req = agent::Request {
+                prompt: &prompt,
+                // The first call carries the context; resumed sessions already have it.
+                system: if session.is_none() { &system } else { "" },
+                resume: session.as_deref(),
+                approver: Some(agent::ApproverRun {
+                    task: &approver_task,
+                    log: &approver_log,
+                }),
+            };
+            // The feed goes to stderr and, line by line, to the run log, so a
+            // dashboard can follow the run while it happens.
+            let res = agent::run_steered(
+                &wt.path,
+                &agent_cfg,
+                &req,
+                &mut |line| {
+                    eprintln!("{line}");
+                    let _ = log.event(
+                        "feed",
+                        &json!({ "attempt": attempt, "role": role_name, "line": line.trim_start() }),
+                    );
+                },
+                cancel,
+                steer,
+            )?;
+            for d in read_decisions(&approver_log) {
+                let mut d = d;
+                d["attempt"] = json!(attempt);
+                let _ = log.event("approver", &d);
+            }
+            let _ = std::fs::remove_file(&approver_log);
+            summary.usage.add(&res.usage);
+            summary.cost_usd += res.total_cost_usd;
+            summary.tools.extend(res.tools.iter().cloned());
+            if res.session_id.is_some() {
+                session = res.session_id.clone();
+            }
+            match &res.steered {
+                Some(msg) if !stopped(cancel) => {
+                    log.event("steer", &json!({ "attempt": attempt, "text": msg }))?;
+                    prompt = msg.clone();
+                }
+                _ => break res,
+            }
         };
-        // The feed goes to stderr and, line by line, to the run log, so a
-        // dashboard can follow the run while it happens.
-        let res = agent::run_cancel(
-            &wt.path,
-            &agent_cfg,
-            &req,
-            &mut |line| {
-                eprintln!("{line}");
-                let _ = log.event(
-                    "feed",
-                    &json!({ "attempt": attempt, "role": role_name, "line": line.trim_start() }),
-                );
-            },
-            cancel,
-        )?;
-        for d in read_decisions(&approver_log) {
-            let mut d = d;
-            d["attempt"] = json!(attempt);
-            let _ = log.event("approver", &d);
-        }
-        let _ = std::fs::remove_file(&approver_log);
-        summary.usage.add(&res.usage);
-        summary.cost_usd += res.total_cost_usd;
-        summary.tools.extend(res.tools.iter().cloned());
-        if res.session_id.is_some() {
-            session = res.session_id.clone();
-        }
+        summary.session = session.clone();
         if stopped(cancel) {
             summary.status = Status::Stopped;
             summary.error = Some(STOPPED.into());
@@ -952,6 +982,7 @@ mod tests {
             usage_limit: None,
             model: None,
             model_reason: None,
+            session: None,
         };
         assert!(render(&s).contains("tools:    Bash 2, Edit 1 (1 failed)\n"));
         assert!(!render(&Summary {

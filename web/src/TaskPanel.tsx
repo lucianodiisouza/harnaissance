@@ -62,6 +62,8 @@ export type ChatEntry = {
     round?: number;
     subtasks?: { id: string; title: string }[];
     cards?: { id: string; title: string }[];
+    /** Epoch ms when a message sent mid-run reached the agent. */
+    deliveredAt?: number;
   };
 };
 
@@ -221,7 +223,17 @@ function Body({
               Discard to backlog
             </Button>
           )}
+          {t.column === "ready" && t.paused && (
+            <Button variant="primary" disabled={busy} onClick={() => act("POST", "/resume")}>
+              Resume
+            </Button>
+          )}
           <span className="spacer" />
+          {t.column === "running" && !t.paused && (
+            <Button disabled={busy} onClick={() => act("POST", "/pause", undefined, true)}>
+              Pause
+            </Button>
+          )}
           {t.column === "running" && (
             <ConfirmButton
               label="Stop"
@@ -406,6 +418,7 @@ export function Entry({
       {!grouped && (
         <MessageHead who={w} name={mine ? "You" : e.author}>
           {label && <Kind>{label}</Kind>}
+          {e.meta?.deliveredAt && <Kind>delivered {clock(e.meta.deliveredAt)}</Kind>}
           {streaming ? <Kind>writing</Kind> : <time>{clock(e.ts)}</time>}
           {e.meta?.run && (
             <a className="run-link" href={`#/p/${proj}/runs/${encodeURIComponent(e.meta.run)}`}>

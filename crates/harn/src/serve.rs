@@ -60,6 +60,8 @@ pub struct App {
     running: Mutex<HashSet<String>>,
     /// The cancel handle of each running card, by id, set by `stop`.
     cancels: Mutex<HashMap<String, agent::Cancel>>,
+    /// Messages for running agents, by card id.
+    steers: Mutex<HashMap<String, agent::Steer>>,
     /// What each answering chat session or planning card is doing, by id.
     live: Mutex<HashMap<String, Live>>,
     /// The reply each chat session is writing right now.
@@ -359,6 +361,7 @@ impl App {
             landing: Mutex::new(HashMap::new()),
             running: Mutex::new(HashSet::new()),
             cancels: Mutex::new(HashMap::new()),
+            steers: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
             drafts: Mutex::new(HashMap::new()),
             pause: Mutex::new(Pause::default()),
@@ -691,7 +694,7 @@ impl App {
                     if t.column == Column::Running {
                         running_touches.push(t.touches.clone());
                     }
-                    if t.column == Column::Ready && !t.is_epic() {
+                    if t.column == Column::Ready && !t.is_epic() && !t.paused {
                         if !review_only || is_rework(&t) {
                             ready.push((p.clone(), t));
                         }
@@ -1147,6 +1150,8 @@ impl App {
                 task.prompt(),
                 wt.base
             ),
+            // A session to continue, with nothing new to say.
+            (None, Some(_)) if task.session.is_some() => "Continue where you left off.".to_string(),
             _ => task.prompt(),
         };
         let cfg = Config::load(&p.path).and_then(|cfg| match &task.agent {
@@ -1177,6 +1182,33 @@ impl App {
             );
         }
         let cancel = self.cancels.lock().unwrap().get(&task.id).cloned();
+        // Only a branch already worked on has a session to resume.
+        let session = existing.as_ref().and(task.session.clone());
+        let steerable = cfg
+            .as_ref()
+            .is_ok_and(|c| c.agent.kind == config::AgentKind::Claude);
+        let steer = {
+            let (board, id) = (Board::open(&p.path), task.id.clone());
+            agent::Steer::new(
+                session,
+                steerable,
+                Some(Box::new(move |_| {
+                    let _ = board.post(
+                        &id,
+                        &ChatEntry::new(
+                            "harn",
+                            "status",
+                            "Delivered to the agent at its next turn.",
+                        )
+                        .with_meta(json!({ "deliveredAt": crate::runlog::now_ms() as u64 })),
+                    );
+                })),
+            )
+        };
+        self.steers
+            .lock()
+            .unwrap()
+            .insert(task.id.clone(), steer.clone());
         let outcome = cfg
             .and_then(|mut cfg| {
                 // The cap is per card: what earlier runs spent counts.
@@ -1203,6 +1235,7 @@ impl App {
                     Some(&self.reg),
                     Some(task),
                     cancel.as_ref(),
+                    Some(&steer),
                     &mut |s| {
                     let log = s.log.file_name().map(|n| n.to_string_lossy().into_owned());
                     let _ = self.update(p, &task.id, |t| {
@@ -1224,20 +1257,40 @@ impl App {
             if s.status == Status::Stopped {
                 let log = s.log.file_name().map(|n| n.to_string_lossy().into_owned());
                 post_run(&board, &task.id, &author, &s.log, log.as_deref());
+                let paused = board.get(&task.id).ok().flatten().is_some_and(|t| t.paused);
                 let _ = board.post(
                     &task.id,
-                    &ChatEntry::new("harn", "error", "Stopped by you."),
+                    &ChatEntry::new(
+                        "harn",
+                        if paused { "status" } else { "error" },
+                        if paused {
+                            "Paused. Resume continues the same session."
+                        } else {
+                            "Stopped by you."
+                        },
+                    ),
                 );
                 let (cost, usage, attempts) = (s.cost_usd, s.usage.total(), s.attempts);
+                let session = s.session.clone();
                 let _ = self.update(p, &task.id, |t| {
                     t.tokens += usage;
                     t.cost_usd += cost;
                     t.attempts += attempts;
-                    t.column = Column::Failed;
-                    t.error = Some(run::STOPPED.to_string());
+                    if session.is_some() {
+                        t.session = session;
+                    }
+                    self.drain_steer(t);
+                    if t.paused {
+                        // Out of the run, not out of the queue: Resume
+                        // continues the same session on the same worktree.
+                        t.column = Column::Ready;
+                        t.error = None;
+                    } else {
+                        t.column = Column::Failed;
+                        t.error = Some(run::STOPPED.to_string());
+                    }
                 });
-                self.running.lock().unwrap().remove(&task.id);
-                self.cancels.lock().unwrap().remove(&task.id);
+                self.forget_run(&task.id);
                 return;
             }
         }
@@ -1261,7 +1314,12 @@ impl App {
                 let (cost, usage, attempts) = (s.cost_usd, s.usage.total(), s.attempts);
                 let feedback = task.feedback.clone();
                 let (model, model_reason) = (s.model.clone(), s.model_reason.clone());
+                let session = s.session.clone();
                 let _ = self.update(p, &task.id, |t| {
+                    if session.is_some() {
+                        t.session = session;
+                    }
+                    self.drain_steer(t);
                     t.tokens += usage;
                     t.cost_usd += cost;
                     t.attempts += attempts;
@@ -1275,8 +1333,7 @@ impl App {
                     }
                     t.column = Column::Ready;
                 });
-                self.running.lock().unwrap().remove(&task.id);
-                self.cancels.lock().unwrap().remove(&task.id);
+                self.forget_run(&task.id);
                 return;
             }
             self.pause.lock().unwrap().strikes = 0;
@@ -1323,8 +1380,12 @@ impl App {
         let mut resent = false;
         let mut reached: Option<Column> = None;
         let _ = self.update(p, &task.id, |t| {
+            self.drain_steer(t);
             match outcome {
                 Ok(s) => {
+                    if s.session.is_some() {
+                        t.session = s.session.clone();
+                    }
                     t.attempts += s.attempts;
                     t.tokens += s.usage.total();
                     t.cost_usd += s.cost_usd;
@@ -1400,8 +1461,29 @@ impl App {
                 );
             }
         }
-        self.running.lock().unwrap().remove(&task.id);
-        self.cancels.lock().unwrap().remove(&task.id);
+        self.forget_run(&task.id);
+    }
+
+    /// Drops what a finished run left in the in-memory maps.
+    fn forget_run(&self, id: &str) {
+        self.running.lock().unwrap().remove(id);
+        self.cancels.lock().unwrap().remove(id);
+        self.steers.lock().unwrap().remove(id);
+    }
+
+    /// A message the agent never took (the run ended first, or it cannot
+    /// resume a session) goes through `pending`, so nothing is lost or sent
+    /// twice.
+    fn drain_steer(&self, t: &mut Task) {
+        let left = self
+            .steers
+            .lock()
+            .unwrap()
+            .get(&t.id)
+            .and_then(|s| s.take_unsent());
+        if let Some(text) = left {
+            t.pending = Some(join_notes(t.pending.take(), &text));
+        }
     }
 
     /// For a card that reached Review in a project with no `checks`: looks
@@ -2543,6 +2625,8 @@ impl App {
             }
             (Post, ["api", "tasks", id, "discard"]) => self.discard_task(id),
             (Post, ["api", "tasks", id, "stop"]) => self.stop_task(id),
+            (Post, ["api", "tasks", id, "pause"]) => self.pause_task(id),
+            (Post, ["api", "tasks", id, "resume"]) => self.resume_task(id),
             (Get, ["api", "tasks", id, "denials"]) => self.denials(id),
             (Post, ["api", "tasks", id, "allow"]) => self.allow(id, body),
             (Post, ["api", "tasks", id, "plan"]) => self.start_plan(id),
@@ -4319,16 +4403,35 @@ impl App {
                 let _g = self.lock.lock().unwrap();
                 let (_, board, mut t) = self.task(id)?;
                 board.post(id, &ChatEntry::new("you", "message", &text))?;
-                t.pending = Some(join_notes(t.pending.take(), &text));
-                board.save(&mut t)?;
-                board.post(
-                    id,
-                    &ChatEntry::new(
-                        "harn",
-                        "status",
-                        "Saved; it goes to the agent when this run reaches Review.",
-                    ),
-                )?;
+                let steer = self
+                    .steers
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .filter(|s| s.steerable() && s.session().is_some())
+                    .cloned();
+                if let Some(s) = steer {
+                    s.send(&text);
+                    board.post(
+                        id,
+                        &ChatEntry::new(
+                            "harn",
+                            "status",
+                            "Queued; it goes to the agent at its next turn.",
+                        ),
+                    )?;
+                } else {
+                    t.pending = Some(join_notes(t.pending.take(), &text));
+                    board.save(&mut t)?;
+                    board.post(
+                        id,
+                        &ChatEntry::new(
+                            "harn",
+                            "status",
+                            "Saved; it goes to the agent when this run reaches Review.",
+                        ),
+                    )?;
+                }
             }
             Column::Done => return Err(conflict("this card is done; open a new one")),
         }
@@ -4525,6 +4628,53 @@ impl App {
         }
     }
 
+    /// Like stop, but the card goes back to Ready, paused, with its session,
+    /// branch and worktree kept.
+    fn pause_task(&self, id: &str) -> Reply {
+        let _g = self.lock.lock().unwrap();
+        let (_, board, mut t) = self.task(id)?;
+        let cancel = self.cancels.lock().unwrap().get(id).cloned();
+        match cancel {
+            Some(c) if t.column == Column::Running && !t.paused => {
+                if let Some(s) = self
+                    .steers
+                    .lock()
+                    .unwrap()
+                    .get(id)
+                    .and_then(|s| s.session())
+                {
+                    t.session = Some(s);
+                }
+                t.paused = true;
+                board.save(&mut t)?;
+                c.cancel();
+                Ok(json!(t))
+            }
+            _ => Err(conflict("this card is not running")),
+        }
+    }
+
+    /// Queues a paused card first in its priority; the next run resumes its
+    /// session.
+    fn resume_task(&self, id: &str) -> Reply {
+        let _g = self.lock.lock().unwrap();
+        let (_, board, mut t) = self.task(id)?;
+        if !t.paused || t.column != Column::Ready {
+            return Err(conflict("this card is not paused"));
+        }
+        t.paused = false;
+        if let Some(notes) = t.pending.take() {
+            t.feedback = Some(join_notes(t.feedback.take(), &notes));
+        }
+        t.order = board.front_order(t.priority, &t.id)?;
+        board.save(&mut t)?;
+        board.post(
+            id,
+            &ChatEntry::new("harn", "status", "Resumed. First in line for its priority."),
+        )?;
+        Ok(json!(t))
+    }
+
     fn discard_task(&self, id: &str) -> Reply {
         let _g = self.lock.lock().unwrap();
         let (p, board, mut t) = self.task(id)?;
@@ -4669,6 +4819,8 @@ fn clear_branch(p: &Project, t: &mut Task) -> Result<()> {
     }
     t.base = None;
     t.error = None;
+    t.session = None;
+    t.paused = false;
     Ok(())
 }
 

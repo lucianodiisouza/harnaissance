@@ -126,6 +126,10 @@ export type Task = {
   feedback: string | null;
   /** Notes left while it ran; they send it back to Ready when the run ends. */
   pending?: string | null;
+  /** Paused by a person: in Ready but skipped by the worker until resumed. */
+  paused?: boolean;
+  /** The agent's session id, resumed by the next run. */
+  session?: string | null;
   /** The epic this card is in, or the card the planner split it from. */
   parent: string | null;
   /** Files or folders the planner expects this card to change. */
