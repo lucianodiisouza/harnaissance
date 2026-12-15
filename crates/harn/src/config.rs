@@ -39,6 +39,8 @@ pub struct Config {
     pub catalog: CatalogConfig,
     /// Related code put in the context pack.
     pub retrieval: RetrievalConfig,
+    /// Project memory: lessons from landed cards.
+    pub memory: MemoryConfig,
     /// Model tiers, picked per role and per card (see `models.rs`).
     pub models: ModelsConfig,
     /// Ordered routes that pick an agent CLI, provider, model and effort
@@ -270,6 +272,25 @@ impl Default for RetrievalConfig {
             enabled: true,
             max_bytes: 24 * 1024,
             max_files: 8,
+        }
+    }
+}
+
+/// `[memory]`: lessons distilled from landed cards into `.harn/memory.md`,
+/// and handed to every agent with the context pack. Off: neither happens.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MemoryConfig {
+    pub enabled: bool,
+    /// At most this many entries are kept.
+    pub max_entries: usize,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_entries: crate::memory::MAX_ENTRIES,
         }
     }
 }
@@ -774,6 +795,7 @@ impl Default for Config {
             board: BoardConfig::default(),
             catalog: CatalogConfig::default(),
             retrieval: RetrievalConfig::default(),
+            memory: MemoryConfig::default(),
             models: ModelsConfig::default(),
             routing: RoutingConfig::default(),
             limits: Limits::default(),
@@ -859,6 +881,10 @@ impl Config {
         anyhow::ensure!(
             valid_threshold(config.agent.approver_threshold),
             "agent.approver_threshold must be between 0 and 1"
+        );
+        anyhow::ensure!(
+            config.memory.max_entries >= 1,
+            "memory.max_entries must be at least 1"
         );
         anyhow::ensure!(
             config.deploy.timeout_minutes >= 1,
@@ -1394,6 +1420,19 @@ provider = "openai"
         assert!(format!("{err:#}").contains("name"));
         let dup = format!("{}{}", route(""), route(""));
         assert!(format!("{:#}", Config::parse(&dup).unwrap_err()).contains("duplicate"));
+    }
+
+    #[test]
+    fn memory_defaults_and_parses() {
+        let d = Config::parse("").unwrap().memory;
+        assert!(d.enabled);
+        assert_eq!(d.max_entries, crate::memory::MAX_ENTRIES);
+        let c = Config::parse("[memory]\nenabled = false\nmax_entries = 5\n")
+            .unwrap()
+            .memory;
+        assert!(!c.enabled);
+        assert_eq!(c.max_entries, 5);
+        assert!(Config::parse("[memory]\nmax_entries = 0\n").is_err());
     }
 
     #[test]

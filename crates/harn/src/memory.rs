@@ -203,10 +203,10 @@ fn rank(entries: &mut [Entry]) {
 
 /// Ranks `entries` and drops the lowest-ranked ones over the caps. Pinned
 /// entries are never dropped.
-fn cap(entries: &mut Vec<Entry>) {
+fn cap(entries: &mut Vec<Entry>, max_entries: usize) {
     rank(entries);
     let mut bytes = entries.iter().map(|e| line_of(e).len() + 1).sum::<usize>();
-    while entries.len() > MAX_ENTRIES || bytes > MAX_BYTES {
+    while entries.len() > max_entries || bytes > MAX_BYTES {
         match entries.last() {
             Some(e) if !e.pinned => {
                 bytes -= line_of(e).len() + 1;
@@ -221,6 +221,11 @@ fn cap(entries: &mut Vec<Entry>) {
 /// existing entry's text bumps that entry's `hits` instead. Then the caps
 /// are applied and the file saved; returns the entries kept.
 pub fn add(root: &Path, new: Vec<Entry>) -> Result<Vec<Entry>> {
+    add_capped(root, new, MAX_ENTRIES)
+}
+
+/// Like [`add`], keeping at most `max_entries` entries.
+pub fn add_capped(root: &Path, new: Vec<Entry>, max_entries: usize) -> Result<Vec<Entry>> {
     let mut all = load(root);
     for mut e in new {
         e.text = clean(&e.text);
@@ -237,7 +242,7 @@ pub fn add(root: &Path, new: Vec<Entry>) -> Result<Vec<Entry>> {
             all.push(e);
         }
     }
-    cap(&mut all);
+    cap(&mut all, max_entries);
     save(root, &all)?;
     Ok(all)
 }
@@ -287,9 +292,246 @@ pub fn render(root: &Path, max_bytes: usize) -> Option<String> {
     (!out.is_empty()).then(|| out.trim_end().to_string())
 }
 
+/// The marker the distilling agent ends its answer with, followed by JSON.
+pub const LESSONS_MARKER: &str = "LESSONS:";
+/// At most this many lessons come out of one card.
+pub const MAX_LESSONS: usize = 3;
+/// The input handed to the agent stays under this many characters.
+const MAX_INPUT_CHARS: usize = 6000;
+/// The distilling step is given this long, at most.
+const DISTILL_TIMEOUT_MINUTES: u64 = 5;
+
+/// What a card's run logs hold worth learning from.
+#[derive(Debug, Default, PartialEq)]
+pub struct Evidence {
+    /// Failed checks: the command and its (compressed) output.
+    pub failed: Vec<(String, String)>,
+    /// What the reviewer asked to change.
+    pub comments: Vec<String>,
+    /// Check commands that passed.
+    pub passed: Vec<String>,
+}
+
+impl Evidence {
+    /// Reads the `attempt` and `review` events of the run logs `events` came from.
+    pub fn from_events(events: &[serde_json::Value]) -> Evidence {
+        let mut ev = Evidence::default();
+        let push_unique = |list: &mut Vec<String>, s: String| {
+            if !list.contains(&s) {
+                list.push(s);
+            }
+        };
+        for e in events {
+            match e["event"].as_str() {
+                Some("attempt") => {
+                    for c in e["checks"].as_array().into_iter().flatten() {
+                        let command = c["command"].as_str().unwrap_or("").to_string();
+                        if command.is_empty() {
+                            continue;
+                        }
+                        if c["ok"].as_bool() == Some(true) {
+                            push_unique(&mut ev.passed, command);
+                        } else {
+                            let out = crate::compress::compress(c["errors"].as_str().unwrap_or(""));
+                            ev.failed.push((command, out));
+                        }
+                    }
+                }
+                Some("review") => {
+                    for c in e["comments"].as_array().into_iter().flatten() {
+                        if let Some(c) = c.as_str().filter(|c| !c.starts_with("reviewer error:")) {
+                            push_unique(&mut ev.comments, c.to_string());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        ev
+    }
+
+    /// The compact input for the agent; None when there is nothing to learn
+    /// (no failed check and no review comment).
+    pub fn input(&self) -> Option<String> {
+        if self.failed.is_empty() && self.comments.is_empty() {
+            return None;
+        }
+        let mut out = String::new();
+        if !self.failed.is_empty() {
+            out.push_str("Checks that failed:\n");
+            for (cmd, errs) in &self.failed {
+                out.push_str(&format!("- `{cmd}`\n{}\n", errs.trim()));
+            }
+        }
+        if !self.comments.is_empty() {
+            out.push_str("\nReviewer comments:\n");
+            for c in &self.comments {
+                out.push_str(&format!("- {c}\n"));
+            }
+        }
+        if !self.passed.is_empty() {
+            out.push_str("\nCommands that passed:\n");
+            for c in &self.passed {
+                out.push_str(&format!("- `{c}`\n"));
+            }
+        }
+        Some(out.chars().take(MAX_INPUT_CHARS).collect())
+    }
+}
+
+/// Reads `LESSONS: {"lessons": [{"kind": "...", "text": "..."}]}` from the
+/// agent's reply (the last marker wins). Extra text is ignored, at most
+/// [`MAX_LESSONS`] come back, and garbage is no lessons.
+pub fn parse_lessons(reply: &str) -> Vec<(Kind, String)> {
+    #[derive(serde::Deserialize)]
+    struct L {
+        #[serde(default)]
+        kind: String,
+        #[serde(default)]
+        text: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct R {
+        #[serde(default)]
+        lessons: Vec<L>,
+    }
+    let Some(i) = reply.rfind(LESSONS_MARKER) else {
+        return Vec::new();
+    };
+    let rest = &reply[i + LESSONS_MARKER.len()..];
+    let json = match (rest.find('{'), rest.rfind('}')) {
+        (Some(a), Some(b)) if b > a => &rest[a..=b],
+        _ => return Vec::new(),
+    };
+    let Ok(r) = serde_json::from_str::<R>(json) else {
+        return Vec::new();
+    };
+    r.lessons
+        .into_iter()
+        .filter_map(|l| {
+            let text = clean(&l.text);
+            (!text.is_empty())
+                .then(|| (Kind::parse(l.kind.trim()).unwrap_or(Kind::Convention), text))
+        })
+        .take(MAX_LESSONS)
+        .collect()
+}
+
+pub fn distill_system_prompt() -> String {
+    format!(
+        "You are running under harn (Harnaissance), an orchestrator for coding agents.\n\
+         A card has just landed. Below are the failed checks, the reviewer's comments and \
+         the commands that passed during its runs. Distill at most {MAX_LESSONS} lessons \
+         worth keeping in the project's memory so the same mistakes are not repeated.\n\
+         - Each lesson is one short sentence, with a kind: \"convention\" (a rule the \
+         reviewer enforced), \"failure\" (the cause of a failed check and how to avoid it) \
+         or \"command\" (a command that works).\n\
+         - Drop one-off details: the file names of this card, specific values, what the \
+         card was about. Keep only what applies to future cards.\n\
+         - Fewer lessons, or none, is better than a weak one.\n\
+         End your answer with one line: {LESSONS_MARKER} followed by JSON, \
+         {{\"lessons\": [{{\"kind\": \"convention\", \"text\": \"...\"}}]}}."
+    )
+}
+
+/// Distills lessons from the run logs `runs` (file names in `.harn/runs/`) of
+/// card `number` into the memory file under `root`, and returns the lessons
+/// found. Does nothing, without calling the agent, when memory is off or the
+/// card had no failed check and no review comment.
+pub fn distill(
+    root: &Path,
+    cfg: &crate::config::Config,
+    number: u64,
+    runs: &[String],
+) -> Result<Vec<(Kind, String)>> {
+    if !cfg.memory.enabled {
+        return Ok(Vec::new());
+    }
+    let mut events = Vec::new();
+    for name in runs {
+        if !crate::runs::valid_log_name(name) {
+            continue;
+        }
+        if let Ok(mut e) = crate::runs::read_jsonl(&crate::runs::runs_dir(root).join(name)) {
+            events.append(&mut e);
+        }
+    }
+    let Some(input) = Evidence::from_events(&events).input() else {
+        return Ok(Vec::new());
+    };
+    let mut dcfg = cfg.for_agent("reviewer")?;
+    dcfg.agent.timeout_minutes = dcfg.agent.timeout_minutes.min(DISTILL_TIMEOUT_MINUTES);
+    let system = distill_system_prompt();
+    let req = crate::agent::Request {
+        prompt: &input,
+        system: &system,
+        resume: None,
+        approver: None,
+    };
+    let res = crate::agent::run(root, &dcfg.agent, &req, &mut |_| {})?;
+    anyhow::ensure!(!res.is_error, "distilling failed: {}", res.result);
+    let lessons = parse_lessons(&res.result);
+    if !lessons.is_empty() {
+        let card = number.to_string();
+        let new = lessons
+            .iter()
+            .map(|(k, t)| Entry::new(*k, t, Some(&card)))
+            .collect();
+        add_capped(root, new, cfg.memory.max_entries)?;
+    }
+    Ok(lessons)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_lessons_reads_the_marked_json_and_caps_at_three() {
+        let reply = "Thinking...\nLESSONS: {\"lessons\": [\
+            {\"kind\": \"failure\", \"text\": \"a\"}, {\"kind\": \"command\", \"text\": \"b\"}, \
+            {\"kind\": \"nope\", \"text\": \"c\"}, {\"kind\": \"failure\", \"text\": \"d\"}, \
+            {\"kind\": \"failure\", \"text\": \"  \"}]}\nthanks";
+        let l = parse_lessons(reply);
+        assert_eq!(l.len(), 3);
+        assert_eq!(l[0], (Kind::Failure, "a".to_string()));
+        assert_eq!(l[2].0, Kind::Convention);
+    }
+
+    #[test]
+    fn parse_lessons_returns_nothing_on_garbage() {
+        assert!(parse_lessons("").is_empty());
+        assert!(parse_lessons("no marker {\"lessons\": []}").is_empty());
+        assert!(parse_lessons("LESSONS: not json").is_empty());
+        assert!(parse_lessons("LESSONS: {\"lessons\": 5}").is_empty());
+    }
+
+    #[test]
+    fn a_card_with_nothing_to_learn_skips_the_agent() {
+        let ok = serde_json::json!({"event": "attempt", "checks": [{"command": "cargo test", "ok": true, "errors": ""}]});
+        assert_eq!(
+            Evidence::from_events(std::slice::from_ref(&ok)).input(),
+            None
+        );
+        let failed = serde_json::json!({"event": "attempt", "checks": [{"command": "cargo test", "ok": false, "errors": "error: boom"}]});
+        let input = Evidence::from_events(&[failed, ok]).input().unwrap();
+        assert!(input.contains("cargo test") && input.contains("boom"));
+
+        // No agent is started: this command does not exist, so a call would fail.
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.agent.command = "/nonexistent/agent".into();
+        let dir = crate::runs::runs_dir(d.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("a.jsonl"),
+            "{\"event\":\"attempt\",\"checks\":[{\"command\":\"x\",\"ok\":true,\"errors\":\"\"}]}\n",
+        )
+        .unwrap();
+        let got = distill(d.path(), &cfg, 1, &["a.jsonl".to_string()]).unwrap();
+        assert!(got.is_empty());
+        assert!(load(d.path()).is_empty());
+    }
 
     fn entry(text: &str) -> Entry {
         Entry::new(Kind::Convention, text, None)

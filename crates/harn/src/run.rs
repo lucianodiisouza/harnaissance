@@ -318,7 +318,11 @@ pub fn run_observed(
         .map(|r| r.skills.clone())
         .unwrap_or_default();
     let shared = reg.map(|r| shared_context(r, &root)).unwrap_or_default();
-    let memory = crate::memory::render(&root, context::MAX_MEMORY_BYTES);
+    let memory = if cfg.memory.enabled {
+        crate::memory::render(&root, context::MAX_MEMORY_BYTES)
+    } else {
+        None
+    };
     let ctx = context::build_retrieving(
         &wt.path,
         task,

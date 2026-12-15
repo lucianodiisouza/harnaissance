@@ -4441,7 +4441,7 @@ impl App {
             .entry(project_id)
             .or_default()
             .clone();
-        let _landing = gate.lock().unwrap();
+        let landing = gate.lock().unwrap();
 
         // Snapshot under the global lock; the slow work runs without it.
         let (p, branch, cfg) = {
@@ -4506,6 +4506,17 @@ impl App {
         close_epics(&board);
         notify_unblocked(&board, id, &t.title);
         drop(g);
+        drop(landing);
+        // Lessons for the project's memory, off every lock; whatever happens
+        // there never touches the merge.
+        if cfg.memory.enabled {
+            let (root, cfg, number, runs) = (p.path.clone(), cfg.clone(), t.number, t.runs.clone());
+            std::thread::spawn(move || {
+                if let Err(e) = crate::memory::distill(&root, &cfg, number, &runs) {
+                    errlog::error_of("memory", &e);
+                }
+            });
+        }
         // Deploy after the push when there is one; without a push, right here.
         let mut deploy_now =
             cfg.deploy.when == config::DeployWhen::Auto && cfg.deploy.command.is_some();
