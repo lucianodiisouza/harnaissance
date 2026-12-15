@@ -100,6 +100,12 @@ export type Column = "backlog" | "ready" | "running" | "review" | "failed" | "do
 
 export type Priority = 0 | 1 | 2 | 3;
 
+/** The route a role ran on in one run, and what its calls cost. */
+export type RouteRecord = { run: string; role: string; route: string; reason: string; costUsd: number };
+
+/** One route's total: cards that ran on it and what they cost. */
+export type RouteTotal = { route: string; cards: number; costUsd: number };
+
 export type Task = {
   id: string;
   /** Short number within the project, shown as #12 or PREFIX-12. */
@@ -154,6 +160,8 @@ export type Task = {
   /** The commit the card landed as, and when (ms). */
   landedSha?: string | null;
   landedAt?: number | null;
+  /** The route each role ran on, one record per run and role; absent when none was routed. */
+  routes?: RouteRecord[];
   /** GitHub's cached view of the PR; absent when there is none or the lookup failed. */
   pr?: {
     title: string;

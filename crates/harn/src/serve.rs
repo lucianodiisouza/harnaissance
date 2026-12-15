@@ -380,8 +380,29 @@ fn record_routes(t: &mut Task, s: &run::Summary) {
             role: r.role.clone(),
             route: r.route.clone(),
             reason: r.reason.clone(),
+            cost_usd: r.cost_usd,
         });
     }
+}
+
+/// Per route: how many cards ran on it and what it cost, dearest first.
+fn route_totals(tasks: &[Task]) -> Vec<Value> {
+    let mut by: HashMap<&str, (usize, f64)> = HashMap::new();
+    for t in tasks {
+        let mut seen = HashSet::new();
+        for r in &t.routes {
+            let e = by.entry(r.route.as_str()).or_default();
+            if seen.insert(r.route.as_str()) {
+                e.0 += 1;
+            }
+            e.1 += r.cost_usd;
+        }
+    }
+    let mut rows: Vec<_> = by.into_iter().collect();
+    rows.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1).then(a.0.cmp(b.0)));
+    rows.into_iter()
+        .map(|(name, (cards, cost))| json!({"route": name, "cards": cards, "costUsd": cost}))
+        .collect()
 }
 
 impl App {
@@ -1784,6 +1805,7 @@ impl App {
                         role: RouteRole::Planner.as_str().into(),
                         route: c.route.clone(),
                         reason: c.reason.clone(),
+                        cost_usd: o.agent.total_cost_usd,
                     });
                 }
                 t.depends_on = o
@@ -2760,6 +2782,7 @@ impl App {
             (Get, ["api", "inbox"]) => self.inbox(),
             (Post, ["api", "inbox", id, "merge"]) => self.merge_pr(id),
             (Get, ["api", "tasks"]) => self.tasks(query_param(query, "project").as_deref()),
+            (Get, ["api", "routes"]) => self.route_usage(query_param(query, "project").as_deref()),
             (Post, ["api", "tasks"]) => self.create_task(body),
             (Get, ["api", "tasks", id, "group"]) => self.group_cards(id),
             (Get, ["api", "tasks", id]) => Ok(self.task_json(&self.task(id)?.2)),
@@ -3775,6 +3798,18 @@ impl App {
             }
         }
         v
+    }
+
+    fn route_usage(&self, project: Option<&str>) -> Reply {
+        let _g = self.lock.lock().unwrap();
+        let mut all = Vec::new();
+        for p in self.reg.list()? {
+            if project.is_some_and(|id| id != p.id && id != "all") {
+                continue;
+            }
+            all.extend(Board::open(&p.path).list()?);
+        }
+        Ok(json!(route_totals(&all)))
     }
 
     fn tasks(&self, project: Option<&str>) -> Reply {
@@ -5834,6 +5869,31 @@ pub fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_totals_count_cards_and_sum_cost_per_route() {
+        let rec = |run: &str, role: &str, route: &str, cost: f64| RouteRecord {
+            run: run.into(),
+            role: role.into(),
+            route: route.into(),
+            reason: String::new(),
+            cost_usd: cost,
+        };
+        let mut a = Task::new("p", "a", "", Column::Done, 1.0);
+        a.record_route(rec("r1", "implementer", "cheap", 0.5));
+        a.record_route(rec("r1", "reviewer", "cheap", 0.25));
+        a.record_route(rec("r2", "implementer", "big", 2.0));
+        let mut b = Task::new("p", "b", "", Column::Done, 2.0);
+        b.record_route(rec("r3", "implementer", "cheap", 0.25));
+        let rows = route_totals(&[a, b, Task::new("p", "c", "", Column::Ready, 3.0)]);
+        assert_eq!(
+            rows,
+            vec![
+                json!({"route": "big", "cards": 1, "costUsd": 2.0}),
+                json!({"route": "cheap", "cards": 2, "costUsd": 1.0}),
+            ]
+        );
+    }
 
     #[test]
     fn lift_time_uses_the_reset_or_a_growing_backoff() {

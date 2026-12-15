@@ -1,9 +1,9 @@
 import type { ReactNode } from "react";
-import type { AgentsInfo, Task } from "./api";
+import { usePoll, type AgentsInfo, type RouteTotal, type Task } from "./api";
 import { go } from "./App";
 import { LiveLine } from "./Board";
 import { cardHref, cardRef, progress, queueCmp } from "./cards";
-import { ago } from "./format";
+import { ago, usd } from "./format";
 import { Card, Dot, List, ListEmpty, Priority, Progress, Pulse, Row, Tag } from "./ui";
 import "./Team.css";
 
@@ -15,17 +15,20 @@ const NEXT_SHOWN = 8;
  * latest step, what comes next from Ready, and what waits on a person.
  */
 export function Team({
+  project,
   tasks,
   prefixes,
   names,
   agents,
 }: {
+  project: string;
   tasks: Task[];
   prefixes: Record<string, string>;
   /** Project names, on the All board; null on a project's own. */
   names: Record<string, string> | null;
   agents: AgentsInfo | null;
 }) {
+  const { data: routeTotals } = usePoll<RouteTotal[]>(`/api/routes?project=${encodeURIComponent(project)}`, 5000);
   const work = tasks.filter((t) => t.kind !== "epic");
   const running = work.filter((t) => t.column === "running");
   const ready = work.filter((t) => t.column === "ready").sort(queueCmp);
@@ -176,6 +179,25 @@ export function Team({
             <List variant="menu">{failed.map((t) => row(t, <Tag>{who(t)}</Tag>, t.error?.split("\n")[0] ?? "failed"))}</List>
           )}
         </Card>
+
+        {routeTotals && routeTotals.length > 0 && (
+          <Card className="team-section">
+            <h2>
+              Routes <span className="count">{routeTotals.length}</span>
+            </h2>
+            <List variant="divided">
+              {routeTotals.map((r) => (
+                <li key={r.route} className="team-epic">
+                  <span className="ellip">{r.route}</span>
+                  <span className="muted small">
+                    {r.cards} card{r.cards === 1 ? "" : "s"}
+                  </span>
+                  <span>{usd(r.costUsd)}</span>
+                </li>
+              ))}
+            </List>
+          </Card>
+        )}
 
         {epics.length > 0 && (
           <Card className="team-section team-epics">

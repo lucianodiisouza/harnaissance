@@ -79,17 +79,32 @@ pub struct RouteUse {
     pub role: String,
     pub route: String,
     pub reason: String,
+    /// What the role's calls cost in this run.
+    pub cost_usd: f64,
 }
 
 impl Summary {
     /// Notes the route `role` ran on, replacing an earlier one of that role.
     fn note_route(&mut self, role: RouteRole, c: &routing::Choice) {
+        let spent = self
+            .routes
+            .iter()
+            .find(|r| r.role == role.as_str())
+            .map_or(0.0, |r| r.cost_usd);
         self.routes.retain(|r| r.role != role.as_str());
         self.routes.push(RouteUse {
             role: role.as_str().into(),
             route: c.route.clone(),
             reason: c.reason.clone(),
+            cost_usd: spent,
         });
+    }
+
+    /// Adds a call's cost to the route `role` ran on, when it was routed.
+    fn add_route_cost(&mut self, role: RouteRole, cost: f64) {
+        if let Some(r) = self.routes.iter_mut().find(|r| r.role == role.as_str()) {
+            r.cost_usd += cost;
+        }
     }
 }
 
@@ -548,6 +563,7 @@ pub fn run_observed(
             let _ = std::fs::remove_file(&approver_log);
             summary.usage.add(&res.usage);
             summary.cost_usd += res.total_cost_usd;
+            summary.add_route_cost(RouteRole::Implementer, res.total_cost_usd);
             summary.tools.extend(res.tools.iter().cloned());
             if res.session_id.is_some() {
                 session = res.session_id.clone();
@@ -747,6 +763,7 @@ pub fn run_observed(
             }
             summary.usage.add(&rres.usage);
             summary.cost_usd += rres.total_cost_usd;
+            summary.add_route_cost(RouteRole::Reviewer, rres.total_cost_usd);
             summary.tools.extend(rres.tools.iter().cloned());
             let send_back = verdict.verdict == Verdict::Changes && attempt < cfg.max_attempts;
             summary.review = Some(verdict.clone());
@@ -1126,7 +1143,10 @@ mod tests {
         };
         s.note_route(RouteRole::Implementer, &choice("a"));
         s.note_route(RouteRole::Reviewer, &choice("b"));
+        s.add_route_cost(RouteRole::Implementer, 0.5);
         s.note_route(RouteRole::Implementer, &choice("c"));
+        s.add_route_cost(RouteRole::Implementer, 0.25);
+        assert_eq!(s.routes[1].cost_usd, 0.75, "cost carries over per role");
         let got: Vec<(&str, &str)> = s
             .routes
             .iter()

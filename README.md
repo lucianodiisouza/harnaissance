@@ -584,3 +584,23 @@ Commits are small: one logical change each, every one building and passing tests
 ## License
 
 Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
+
+## `[routing]`
+
+Routes choose the agent, provider, model and effort for each call. They go in `harn.toml` as `[[routing.routes]]`, tried in order; the first one whose conditions match wins.
+
+```toml
+[[routing.routes]]
+name = "cheap-docs"
+agent = "claude"          # claude or codex
+provider = "openai"       # optional: a provider with a stored key
+model = "haiku"           # optional
+effort = "low"            # optional: low, medium or high
+when = { role = "implementer", size = "small", kind = "docs", touches = ["docs/**"], attempt = 1 }
+```
+
+- Fields: `name` (unique), `agent`, and optionally `provider`, `model`, `effort`, `when`.
+- Conditions in `when` (all unset conditions match anything): `role` (`planner`, `implementer`, `reviewer`, `chat`), `size`, `kind`, `touches` (globs against the files the card touches) and `attempt` (matches from that attempt on, 1-based).
+- Defaults: with no `[[routing.routes]]`, nothing is routed and the `[agent]` settings run as before.
+- Fallback: when a route hits a usage limit it cools down and the next matching route takes over; the worker pauses only when every route is limited.
+- The board card shows the route a card ran on, the card panel shows each role's route, reason and cost, and the Team view's Routes section totals cards and cost per route.
