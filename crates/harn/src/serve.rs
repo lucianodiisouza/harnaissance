@@ -4232,7 +4232,34 @@ impl App {
         let (p, _, t) = self.task(id)?;
         config::allow_local(&p.path, t.agent.as_deref(), &rule)
             .map_err(|e| bad(format!("{e:#}")))?;
-        Ok(json!({ "rule": rule, "agent": t.agent, "file": config::LOCAL_ALLOW }))
+        // Was the last run blocked? Only then does the card resume.
+        let blocked = matches!(t.column, Column::Review | Column::Failed)
+            && self
+                .denials(id)
+                .map(|d| d["denials"].as_array().is_some_and(|a| !a.is_empty()))
+                .unwrap_or(false);
+        let _g = self.lock.lock().unwrap();
+        let (_, board, mut t) = self.task(id)?;
+        if blocked && matches!(t.column, Column::Review | Column::Failed) {
+            let note = format!("{rule} is now allowed; continue where you stopped.");
+            t.feedback = Some(note.clone());
+            board.post(id, &ChatEntry::new("harn", "status", &note))?;
+            t.column = Column::Ready;
+            t.order = board.front_order(t.priority, &t.id)?;
+            board.save(&mut t)?;
+        } else if t.column == Column::Running {
+            board.post(
+                id,
+                &ChatEntry::new(
+                    "harn",
+                    "status",
+                    format!("{rule} is now allowed; it applies to the next run."),
+                ),
+            )?;
+        }
+        Ok(json!({
+            "rule": rule, "agent": t.agent, "file": config::LOCAL_ALLOW, "task": t,
+        }))
     }
 
     fn discard_task(&self, id: &str) -> Reply {

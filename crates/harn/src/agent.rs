@@ -1430,8 +1430,9 @@ mod tests {
         );
         let s = a.join(" ");
         assert!(s.starts_with(
-            "--allowedTools Bash(cargo *) Bash(git status *) Bash(git diff *) --output-format stream-json --verbose"
+            "--allowedTools Bash(cargo *) Bash(git status *) Bash(git diff *) Bash(git log *)"
         ));
+        assert!(s.contains("Bash(git ls-files *) --output-format stream-json --verbose"));
         assert!(s.ends_with("--model sonnet --resume s1 --append-system-prompt ctx -p do it"));
         let a = ClaudeAdapter.args(
             &AgentConfig::default(),

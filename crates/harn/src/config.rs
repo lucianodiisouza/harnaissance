@@ -478,6 +478,13 @@ impl Default for AgentConfig {
                 "Bash(cargo *)".into(),
                 "Bash(git status *)".into(),
                 "Bash(git diff *)".into(),
+                "Bash(git log *)".into(),
+                "Bash(git show *)".into(),
+                "Bash(git merge-tree *)".into(),
+                "Bash(git rev-list *)".into(),
+                "Bash(git merge-base *)".into(),
+                "Bash(git branch --list *)".into(),
+                "Bash(git ls-files *)".into(),
             ],
             extra_args: Vec::new(),
             env: BTreeMap::new(),
@@ -947,6 +954,33 @@ pub fn allow_local(root: &Path, agent: Option<&str>, rule: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn default_allow_list_has_read_only_git_and_nothing_that_writes() {
+        let tools = AgentConfig::default().allowed_tools;
+        for r in [
+            "Bash(git log *)",
+            "Bash(git show *)",
+            "Bash(git merge-tree *)",
+            "Bash(git rev-list *)",
+            "Bash(git merge-base *)",
+            "Bash(git branch --list *)",
+            "Bash(git ls-files *)",
+        ] {
+            assert!(tools.contains(&r.to_string()), "{r}");
+        }
+        for r in &tools {
+            for bad in [
+                "Bash(git *)",
+                "git push",
+                "git commit",
+                "git reset",
+                "git rebase",
+            ] {
+                assert!(!r.contains(bad), "{r}");
+            }
+        }
+    }
+
     use super::*;
 
     #[test]
