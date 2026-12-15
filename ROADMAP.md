@@ -62,7 +62,7 @@ A role is not a persona: it is what the agent gets and may do. Profiles live in 
 - ✅ Mobile layout: one column at a time with a column switcher, full-screen card thread
 - ✅ Project chat ("harn" itself) with past sessions: create and move cards, ask what is running, what it cost; its tools are harn's API, it does not touch code
 - ⬜ Installable (PWA) and a notification when a card reaches Review
-- ⬜ Remote access, pluggable: more than one provider at a time, each with its own auth story. Evaluated in [docs/remote-access.md](docs/remote-access.md): default to Tailscale (`serve` mode); harn needs a shared-token check in `serve.rs::route` before any exposure beyond `localhost`
+- ⬜ Remote access, pluggable: more than one provider at a time, each with its own auth story. Evaluated in [docs/remote-access.md](docs/remote-access.md): default to Tailscale (`serve` mode); harn needs a shared-token check in `serve.rs::route` before any exposure beyond `localhost`. Update: that prerequisite is now built (`[auth]` modes `password`/`proxy`, setup token, sessions, TOTP, API tokens); the VPS deployment recipe is in [docs/deploying-vps.md](docs/deploying-vps.md)
 
 ## Stage 2 · it runs on its own 🔄
 
