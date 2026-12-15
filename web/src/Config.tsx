@@ -127,7 +127,7 @@ type TrackerStatus = {
   project?: string | null;
   label?: string | null;
   done?: boolean;
-  keyStored?: boolean;
+  hasKey?: boolean;
 };
 
 /** The [tracker] section as read-only facts, the key as a write-only field, and the import button. */
@@ -159,8 +159,8 @@ function TrackerCard({ project }: { project: string }) {
   const doImport = async () => {
     setBusy(true);
     try {
-      const r = await api<{ imported: number; skipped: number }>("POST", `${url}/import`);
-      setMsg({ ok: true, text: `Imported ${r.imported}, skipped ${r.skipped}` });
+      const r = await api<{ created: number; skipped: number }>("POST", `${url}/import`);
+      setMsg({ ok: true, text: `Imported ${r.created}, skipped ${r.skipped}` });
     } catch (e) {
       setMsg({ ok: false, text: (e as Error).message });
     } finally {
@@ -177,22 +177,22 @@ function TrackerCard({ project }: { project: string }) {
         {t.kind} · team {t.team}
         {t.project ? ` · project ${t.project}` : ""}
         {t.label ? ` · label ${t.label}` : ""} · {t.done ? "moves issues to done when a card lands" : "leaves issues open"}{" "}
-        <Pill tone={t.keyStored ? "ok" : "warn"}>{t.keyStored ? "Key stored" : "No key"}</Pill>
+        <Pill tone={t.hasKey ? "ok" : "warn"}>{t.hasKey ? "Key stored" : "No key"}</Pill>
       </p>
       <Field label="API key" optional="never shown again">
         <Input
           type="password"
           autoComplete="off"
           value={key}
-          placeholder={t.keyStored ? "Enter a new key to replace it" : "Linear API key"}
+          placeholder={t.hasKey ? "Enter a new key to replace it" : "Linear API key"}
           onChange={(e) => setKey(e.target.value)}
         />
       </Field>
       <Actions start>
         <Button variant="primary" disabled={busy || !key.trim()} onClick={saveKey}>
-          {t.keyStored ? "Replace key" : "Save key"}
+          {t.hasKey ? "Replace key" : "Save key"}
         </Button>
-        <Button disabled={busy || !t.keyStored} onClick={doImport}>
+        <Button disabled={busy || !t.hasKey} onClick={doImport}>
           Import issues
         </Button>
         {msg && (msg.ok ? <span className="ok small">{msg.text}</span> : <FieldError as="span">{msg.text}</FieldError>)}

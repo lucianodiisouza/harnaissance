@@ -2803,9 +2803,12 @@ impl App {
                         "project": t.project,
                         "label": t.label,
                         "done": t.done,
-                        "keyStored": crate::tracker::has_api_key(self.reg.home()),
+                        "hasKey": crate::tracker::has_api_key(self.reg.home()),
                     }),
-                    None => json!({ "configured": false }),
+                    None => json!({
+                        "configured": false,
+                        "hasKey": crate::tracker::has_api_key(self.reg.home()),
+                    }),
                 })
             }
             (Put, ["api", "projects", id, "tracker", "key"]) => {
@@ -2849,7 +2852,7 @@ impl App {
                         .to_string(),
                     )?;
                 }
-                Ok(json!({ "imported": imported, "skipped": total - imported }))
+                Ok(json!({ "created": imported, "skipped": total - imported }))
             }
             (Put, ["api", "projects", id, "knobs"]) => {
                 let p = self.project(id)?;
@@ -4679,7 +4682,49 @@ impl App {
         if deploy_now {
             let _ = self.start_deploy(&p, Some(id), false);
         }
+        self.report_to_tracker(
+            &p,
+            &t,
+            &crate::tracker::landing_comment(&t, &head, None),
+            true,
+        );
         Ok(json!({ "task": t, "head": head, "checkout": landed.checkout_note() }))
+    }
+
+    /// Tells the tracker about a card that came from it: a comment, and the
+    /// done state when asked and configured. Runs without any lock held; a
+    /// failure only leaves a `status` entry on the card.
+    fn report_to_tracker(&self, p: &Project, task: &Task, text: &str, mark_done: bool) {
+        use crate::tracker::Client;
+        if task.source.kind != "linear" {
+            return;
+        }
+        let Some(ext) = task.source.external_id.clone() else {
+            return;
+        };
+        let Some(t) = Config::load(&p.path).ok().and_then(|c| c.tracker) else {
+            return;
+        };
+        let result = (|| -> Result<()> {
+            let client = crate::tracker::Linear::from_home(self.reg.home())
+                .ok_or_else(|| anyhow!("no Linear API key stored"))?;
+            client.comment(&ext, text)?;
+            if mark_done && t.done {
+                client.set_done(&t, &ext)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            let _g = self.lock.lock().unwrap();
+            let _ = Board::open(&p.path).post(
+                &task.id,
+                &ChatEntry::new(
+                    "harn",
+                    "status",
+                    format!("Could not report to the tracker: {e:#}"),
+                ),
+            );
+        }
     }
 
     /// Pushes the card's branch and opens a pull request for it, instead of
@@ -4715,6 +4760,9 @@ impl App {
             id,
             &ChatEntry::new("harn", "status", format!("Opened a pull request: {url}")),
         )?;
+        drop(_g);
+        let text = format!("harn opened a pull request for this.\nPull request: {url}");
+        self.report_to_tracker(&_p, &t, &text, false);
         Ok(json!({ "task": t, "url": url }))
     }
 
