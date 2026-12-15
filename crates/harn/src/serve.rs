@@ -1754,7 +1754,20 @@ impl App {
             d["summary"]["lastLine"].as_str().map(String::from)
         });
         let max = self.reg.settings()?.max_parallel;
-        let system = assistant::system_prompt(&p.name, &cfg, max, &snapshot);
+        let mut system = assistant::system_prompt(&p.name, &cfg, max, &snapshot);
+        match std::fs::read_to_string(p.path.join(&cfg.brief)) {
+            Ok(brief) if !brief.trim().is_empty() => {
+                system.push_str(&format!(
+                    "\n\nThe current project brief ({}):\n{}",
+                    cfg.brief,
+                    brief.trim()
+                ));
+            }
+            _ => system.push_str(&format!(
+                "\n\nThere is no project brief yet (it would live at {}).",
+                cfg.brief
+            )),
+        }
         let mut draft = agent::Draft::default();
         let mut on_event = |event: &Value| {
             self.note(&session.id, event);
@@ -1885,6 +1898,41 @@ impl App {
                     ),
                     Some(card(&t)),
                 ))
+            }
+            Action::Brief { content } => {
+                if content.trim().is_empty() {
+                    return Err(bad("the brief is empty"));
+                }
+                let path = Config::load(&p.path)
+                    .map(|c| c.brief)
+                    .unwrap_or_else(|_| Config::default().brief);
+                let body = brief_card_body(&path, &content);
+                let open = Board::open(&p.path).list()?.into_iter().find(|t| {
+                    t.title == BRIEF_CARD_TITLE
+                        && matches!(t.column, Column::Backlog | Column::Ready | Column::Running)
+                });
+                match open {
+                    Some(t) if t.column == Column::Running => Err(conflict(
+                        "the brief card is running; send the brief again once it is done",
+                    )),
+                    Some(t) => {
+                        let t = self.patch_task(&t.id, &json!({ "body": body }).to_string())?;
+                        Ok((
+                            format!("Updated the \"{BRIEF_CARD_TITLE}\" card for {path}."),
+                            Some(card(&t)),
+                        ))
+                    }
+                    None => {
+                        let t = self.create_task(
+                            &json!({ "project": p.id, "title": BRIEF_CARD_TITLE, "body": body, "column": Column::Ready, "priority": 1 })
+                                .to_string(),
+                        )?;
+                        Ok((
+                            format!("Created \"{BRIEF_CARD_TITLE}\" in Ready to write {path}."),
+                            Some(card(&t)),
+                        ))
+                    }
+                }
             }
             Action::Plan { id } => {
                 let id = resolve(made, &id)?;
@@ -4437,6 +4485,20 @@ fn complete_via_pr(p: &Project, board: &Board, t: &mut Task) -> Result<()> {
 #[derive(Deserialize)]
 struct TextBody {
     text: String,
+}
+
+const BRIEF_CARD_TITLE: &str = "Update the project brief";
+
+/// The spec of the card that writes the confirmed brief to `path`.
+fn brief_card_body(path: &str, content: &str) -> String {
+    format!(
+        "## Goal\nSave the confirmed project scope as the brief at `{path}`, so later chats, plans and cards read it.\n\n\
+         ## Context\nThe person confirmed this scope in the project chat. The brief below is complete and replaces the current file.\n\n\
+         ## Acceptance criteria\n- [ ] `{path}` contains exactly the text between the markers below, verbatim; create the folders as needed.\n- [ ] No other file changes.\n\n\
+         ## Out of scope\nRewording, reformatting or extending the brief; any other file.\n\n\
+         <!-- brief:start -->\n{}\n<!-- brief:end -->",
+        content.trim()
+    )
 }
 
 fn col_label(c: Column) -> &'static str {

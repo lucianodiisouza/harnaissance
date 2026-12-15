@@ -109,6 +109,8 @@ pub enum Action {
     Move { id: String, column: Column },
     /// Sends a Backlog card to the planner.
     Plan { id: String },
+    /// Saves the confirmed scope as the project brief, through a card.
+    Brief { content: String },
 }
 
 pub struct Sessions {
@@ -449,6 +451,7 @@ pub fn system_prompt(project: &str, cfg: &Config, max_parallel: u32, snapshot: &
          {{\"do\": \"edit\", \"id\": \"...\", \"title\": \"...\", \"body\": \"...\", \"agent\": \"...\", \"priority\": 1}}\n\
          {{\"do\": \"move\", \"id\": \"...\", \"column\": \"ready\"}}  (backlog or ready only)\n\
          {{\"do\": \"plan\", \"id\": \"...\"}}  (backlog cards)\n\
+         {{\"do\": \"brief\", \"content\": \"# Brief\\n...\"}}  (the whole brief, in markdown)\n\
          {{\"do\": \"ask\", \"questions\": [{{\"id\": \"hosting\", \"text\": \"Where will it be hosted?\", \"why\": \"It decides the build setup.\", \"options\": [\"Vercel\", \"Netlify\"], \"suggested\": \"Vercel\", \"multi\": false, \"free_text\": true}}]}}  (at most 5 questions; `suggested` is one of `options`)\n\
          Ask when open decisions would change the plan (stack, hosting, providers, style, what \
          content exists). Do not ask for scoped tasks or for things that can be a placeholder. \
@@ -456,6 +459,12 @@ pub fn system_prompt(project: &str, cfg: &Config, max_parallel: u32, snapshot: &
          one-line `why`. Stop asking as soon as no remaining answer would change the plan; then \
          end with a short scope summary and ask the person to confirm before creating cards. \
          Never mix an `ask` with board changes in one answer.\n\
+         Send the `brief` action only after the person has confirmed a scope summary, never \
+         for guesses. Its `content` is the complete brief and replaces the file (default \
+         `{brief}`): start from the current brief if one is shown below and keep the decisions \
+         that still hold. Use the sections Audience, Stack, Hosting, Providers, Style, Out of \
+         scope and Placeholders; put what is still unknown under Placeholders. A card writes \
+         the file; you never do.\n\
          `kind` is `task` (default) or `epic`; `parent` and `dependsOn` name an existing card id \
          or the exact title of a card created earlier in the same answer.\n\
          Priority goes from 0 (P0, urgent) to 3 (P3, low); agents take Ready cards by \
@@ -481,12 +490,29 @@ pub fn system_prompt(project: &str, cfg: &Config, max_parallel: u32, snapshot: &
          The board now:{snapshot}",
         spec = crate::board::SPEC_FORMAT,
         setup = setup,
+        brief = cfg.brief,
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brief_action_parses_and_the_prompt_says_when_to_send_it() {
+        let (_, a) = split_reply("ok\nACTIONS: [{\"do\": \"brief\", \"content\": \"# B\"}]");
+        assert_eq!(
+            a,
+            vec![Action::Brief {
+                content: "# B".into()
+            }]
+        );
+        let p = system_prompt("p", &Config::default(), 1, "");
+        assert!(p.contains("\"do\": \"brief\""), "{p}");
+        assert!(p.contains("only after the person has confirmed a scope summary"));
+        assert!(p.contains("Placeholders"));
+        assert!(p.contains("docs/brief.md"));
+    }
 
     #[test]
     fn the_chat_reads_without_subagents_and_streams() {
