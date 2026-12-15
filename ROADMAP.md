@@ -116,7 +116,7 @@ What is really left, as board cards:
 - ⬜ #82 Fewer permission blocks: with #83, #84
 - ⬜ #86 Task sources: pull cards from Linear, Jira, Monday
 - ⬜ #89 Disk use: worktrees and logs
-- ⬜ #90 Harness parity: containers (#91), memory (#93), retrieval (#94), model per card (#95), team triggers (#96), benchmark (#97)
+- ⬜ #90 Harness parity: containers (#91, documented in the README), memory (#93), retrieval (#94), model per card (#95), team triggers (#96), benchmark (#97)
 - ⬜ #87 Re-run the evals (context pack v2, reviewer on vs off) and update `evals/BASELINE.md`
 
 ## Small follow-ups

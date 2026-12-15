@@ -137,6 +137,18 @@ Those files are 0600, which stops other users, not processes running as the same
 
 This guide only documents the constraint. Neither mitigation is implemented or enforced by harn itself yet; until one is in place, assume an agent that can read your home directory can read these files.
 
+## Running cards in containers
+
+With `[env]` in a project's `harn.toml`, each card's agent and checks run in a docker container (see "Isolated environments" in the [README](../README.md#isolated-environments)). That also answers the section above for most cases: the agent no longer sees `~/.harn`, since only the card's worktree is mounted.
+
+1. **Install Docker Engine** on the server from [docs.docker.com/engine/install](https://docs.docker.com/engine/install/) (it includes the `docker compose` plugin that `[env] services` needs).
+2. **Let the harn user use it.** `usermod -aG docker harn`, then log the user out and in (and restart the service: `systemctl --user restart harn`). Membership of the `docker` group is root-equivalent on that machine: anyone who can start containers can mount the host's filesystem. That is acceptable for a box that exists to run harn, but do not share it with users you do not trust.
+3. **Check it** as the harn user: `docker version --format '{{.Server.Version}}'` prints a version.
+4. **Build or pull the image** named in `[env] image` on this server; harn does not build it.
+5. **Disk.** Images, per-card containers, service volumes and the shared `harn-cache-*` volumes all live in `/var/lib/docker`. Give the server at least 40 GB, and put `/var/lib/docker` on a disk with room if you run several cards at once. Card containers and service volumes are removed when a card finishes, lands or is discarded; images and cache volumes stay. Prune now and then: `docker image prune`, and `docker volume rm` on stale `harn-cache-*` volumes. Check use with `docker system df`.
+
+**harn in Docker or on the host?** Prefer the host, as in this guide. Cards start containers through the `docker` CLI and mount the worktree at the same path on the host, so harn needs the host's docker and the worktree paths to mean the same thing to the daemon and to harn. If you run harn itself in the Compose setup of the README, it would have to talk to the host's daemon (by mounting `/var/run/docker.sock`, which hands the harn container root on the host) and every repository path would have to be identical inside the harn container and on the host. That works only with extra care and gives up the isolation you wanted. Run harn on the host with a systemd service, and use containers for the cards.
+
 ## 10. Backups
 
 Back up `~/.harn` (or `$HARN_HOME`) regularly. It holds:
