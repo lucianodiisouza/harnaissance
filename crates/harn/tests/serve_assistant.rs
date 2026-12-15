@@ -444,3 +444,89 @@ fn an_ask_round_stores_questions_and_the_answers_lead_to_cards() {
     assert_eq!(cards.len(), 1, "{cards:?}");
     assert_eq!(cards[0]["title"], "Deploy to Vercel");
 }
+
+#[test]
+fn a_brief_action_creates_one_ready_card_and_updates_it_while_open() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let reply = |content: &str| {
+        let actions =
+            serde_json::to_string(&json!([{ "do": "brief", "content": content }])).unwrap();
+        reply_line(&format!("Saved.\nACTIONS: {actions}"))
+    };
+    std::fs::write(
+        d.path().join("first.json"),
+        reply("# Brief\n\nAudience: teachers"),
+    )
+    .unwrap();
+    std::fs::write(
+        d.path().join("second.json"),
+        reply("# Brief\n\nAudience: students"),
+    )
+    .unwrap();
+    let agent = d.path().join("fake-agent");
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *\"--resume\"*) cat {dir}/second.json ;;\n  *) cat {dir}/first.json ;;\nesac\n",
+            dir = d.path().display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "brief = \"notes/scope.md\"\n[agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+         && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    let s = call(
+        &app,
+        Method::Post,
+        "/api/projects/demo/sessions",
+        json!({ "text": "Confirmed, save it" }),
+    );
+    let url = format!("/api/projects/demo/sessions/{}", s["id"].as_str().unwrap());
+    settle(&app, &url);
+    let cards = |app: &App| {
+        call(app, Method::Get, "/api/tasks?project=demo", json!(null))
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let all = cards(&app);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0]["title"], "Update the project brief");
+    assert_eq!(all[0]["priority"], 1);
+    let body = all[0]["body"].as_str().unwrap();
+    assert!(body.contains("notes/scope.md"), "{body}");
+    assert!(body.contains("Audience: teachers"), "{body}");
+
+    call(
+        &app,
+        Method::Post,
+        &url,
+        json!({ "text": "Change the audience" }),
+    );
+    settle(&app, &url);
+    let all = cards(&app);
+    assert_eq!(all.len(), 1, "{all:?}");
+    let body = all[0]["body"].as_str().unwrap();
+    assert!(body.contains("Audience: students"), "{body}");
+    assert!(!body.contains("teachers"), "{body}");
+}

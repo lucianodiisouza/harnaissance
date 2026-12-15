@@ -41,6 +41,8 @@ pub struct Config {
     /// When set, each card's agent and checks run in a container from this
     /// image (`[env]`). Unset: they run on the host.
     pub env: Option<EnvConfig>,
+    /// Where the project brief lives, relative to the repository.
+    pub brief: String,
     /// The role this run plays, set by [`Config::for_agent`]; not read from the file.
     #[serde(skip)]
     pub role: Option<Role>,
@@ -461,6 +463,7 @@ impl Default for Config {
             limits: Limits::default(),
             deploy: Deploy::default(),
             env: None,
+            brief: "docs/brief.md".into(),
             role: None,
             local_allow: BTreeMap::new(),
         }
