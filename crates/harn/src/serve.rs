@@ -1708,6 +1708,7 @@ impl App {
                 | ["api", "auth", "oidc", "callback"]
                 | ["api", "auth", "github", "login"]
                 | ["api", "auth", "github", "callback"]
+                | ["api", "auth", "providers"]
         ) || (matches!(
             seg.as_slice(),
             ["api", "auth", "totp", "enroll"] | ["api", "auth", "totp", "confirm"]
@@ -1740,6 +1741,8 @@ impl App {
         }
 
         match (method, seg.as_slice()) {
+            (Get, ["api", "auth", "providers"]) => self.auth_providers(&settings),
+            (Get, ["api", "auth", "session"]) => self.auth_session(auth),
             (Post, ["api", "auth", "setup"]) => self.auth_setup(body),
             (Post, ["api", "auth", "login"]) => self.auth_login(body, &settings, extra),
             (Post, ["api", "auth", "login", "totp"]) => {
@@ -2128,6 +2131,34 @@ impl App {
             fetched_at: std::time::Instant::now(),
         });
         Ok(json)
+    }
+
+    /// Which login methods the login page may offer. Public (the page is
+    /// shown before anyone is logged in) and secret-free: only booleans.
+    fn auth_providers(&self, settings: &Settings) -> Reply {
+        let auth = &settings.auth;
+        let oidc = auth.mode == AuthMode::Oidc
+            && !auth.oidc.issuer.trim().is_empty()
+            && !auth.oidc.client_id.trim().is_empty();
+        let github =
+            auth.mode == AuthMode::Password && github::configured(self.reg.home(), &auth.github);
+        Ok(json!({
+            "mode": auth.mode,
+            "password": matches!(auth.mode, AuthMode::Password | AuthMode::Oidc),
+            "github": github,
+            "oidc": oidc,
+        }))
+    }
+
+    /// The CSRF token of the caller's own session (behind the login gate), so
+    /// the app can read it after a redirect-based sign-in (SSO, GitHub).
+    fn auth_session(&self, auth: &Auth) -> Reply {
+        let session = auth
+            .cookie
+            .and_then(|c| cookie_value(c, "harn_session"))
+            .and_then(|id| self.valid_session(&id))
+            .ok_or_else(not_found)?;
+        Ok(json!({ "csrf": session.csrf }))
     }
 
     fn auth_setup(&self, body: &str) -> Reply {
@@ -4011,12 +4042,14 @@ fn respond(app: &App, bound: &SocketAddr, web: Option<&Path>, mut req: Request) 
         // app), so the reply must be a redirect back into the app, not a
         // JSON body: a 302 to "/" carrying the session cookie on success,
         // or to "/" with an error message to show on failure.
-        if url.starts_with("/api/auth/github/callback") {
-            let location = if code == 200 {
+        if url.starts_with("/api/auth/github/callback")
+            || url.starts_with("/api/auth/oidc/callback")
+        {
+            let location = if code == 200 || code == 302 {
                 "/".to_string()
             } else {
                 let msg = value["error"].as_str().unwrap_or("sign-in failed");
-                format!("/?githubError={}", github::urlencode(msg))
+                format!("/?loginError={}", github::urlencode(msg))
             };
             let mut res = Response::empty(302)
                 .with_header(header("Location", &location))
@@ -4869,6 +4902,17 @@ mod tests {
 
     fn id_claims(fake: &crate::oidc::support::Fake, email: &str) -> Value {
         json!({ "iss": fake.base, "aud": "cid", "exp": 9_999_999_999u64, "email": email })
+    }
+
+    #[test]
+    fn providers_lists_only_what_is_configured_without_a_login() {
+        let (_home, app, _fake) = oidc_app(&["alice@example.com"]);
+        let (code, v, _) =
+            app.handle_authed(&Method::Get, "/api/auth/providers", "", Auth::default());
+        assert_eq!(code, 200);
+        assert_eq!(v["password"], true);
+        assert_eq!(v["oidc"], true);
+        assert_eq!(v["github"], false);
     }
 
     #[test]
