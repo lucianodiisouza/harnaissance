@@ -213,6 +213,32 @@ pub fn hash_object_batch(root: &Path, paths: &[PathBuf]) -> Result<HashMap<PathB
         .collect())
 }
 
+/// Creates `dir` if needed and runs `git init -b main` in it.
+pub fn init(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    git(dir, &["init", "-q", "-b", "main"])?;
+    Ok(())
+}
+
+/// Stages everything and makes the first commit, with a fallback identity
+/// so it works where git has no global `user.name`/`user.email`. A real
+/// configured identity wins. Returns the commit hash.
+pub fn first_commit(dir: &Path, message: &str) -> Result<String> {
+    git(dir, &["add", "-A"])?;
+    let name = git(dir, &["config", "user.name"]).unwrap_or_default();
+    let email = git(dir, &["config", "user.email"]).unwrap_or_default();
+    let mut args: Vec<&str> = Vec::new();
+    if name.is_empty() {
+        args.extend(["-c", "user.name=harn"]);
+    }
+    if email.is_empty() {
+        args.extend(["-c", "user.email=harn@localhost"]);
+    }
+    args.extend(["commit", "-q", "--allow-empty", "-m", message]);
+    git(dir, &args)?;
+    head(dir)
+}
+
 /// Stages everything and commits. Returns the new commit hash.
 pub fn commit_all(dir: &Path, message: &str) -> Result<String> {
     git(dir, &["add", "-A"])?;
@@ -265,6 +291,20 @@ pub(crate) mod tests {
         std::fs::write(p.join("README.md"), "hi\n").unwrap();
         commit_all(p, "init").unwrap();
         dir
+    }
+
+    #[test]
+    fn init_makes_a_repo_on_main_with_one_commit() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("a").join("b");
+        init(&dir).unwrap();
+        std::fs::write(dir.join("README.md"), "# b\n").unwrap();
+        first_commit(&dir, "Initial commit").unwrap();
+        assert_eq!(
+            git(&dir, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap(),
+            "main"
+        );
+        assert_eq!(git(&dir, &["rev-list", "--count", "HEAD"]).unwrap(), "1");
     }
 
     #[test]

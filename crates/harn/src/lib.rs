@@ -36,5 +36,6 @@ pub mod serve;
 pub mod service;
 pub mod sidebar;
 pub mod slug;
+pub mod start;
 pub mod update;
 pub mod versions;

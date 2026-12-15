@@ -1842,6 +1842,7 @@ impl App {
             (Get, ["api", "projects"]) => self.projects(),
             (Post, ["api", "projects"]) => self.add_project(body),
             (Post, ["api", "projects", "inspect"]) => self.inspect_project(body),
+            (Post, ["api", "projects", "start"]) => self.start_project(body),
             (Patch, ["api", "projects", id]) => self.patch_project(id, body),
             (Delete, ["api", "projects", id]) => {
                 if self.reg.remove(id)? {
@@ -2928,13 +2929,110 @@ impl App {
             }
             _ => false,
         };
-        // The repository map agents get, built now so the first card doesn't wait for it.
-        crate::git::exclude_harn_dir(&p.path)?;
-        Board::open(&p.path).backfill()?;
-        let (_, stats) = crate::index::update(&p.path)?;
-        let mut v = json!(p);
-        v["wroteToml"] = json!(wrote_toml);
-        v["indexed"] = json!({ "files": stats.files, "symbols": stats.symbols });
+        finish_add(&p, wrote_toml)
+    }
+
+    /// Starts a project from an empty (or new) folder: creates it, `git init`,
+    /// starter files, the first commit, registers it, and queues a setup card.
+    fn start_project(&self, body: &str) -> Reply {
+        #[derive(Deserialize)]
+        struct Gh {
+            #[serde(default)]
+            enabled: bool,
+            #[serde(default = "yes")]
+            private: bool,
+        }
+        fn yes() -> bool {
+            true
+        }
+        #[derive(Deserialize)]
+        struct B {
+            parent: Option<String>,
+            name: String,
+            #[serde(default)]
+            description: String,
+            kind: Option<String>,
+            github: Option<Gh>,
+        }
+        let b: B = parse(body)?;
+        let name = b.name.trim().to_string();
+        if name.is_empty() {
+            return Err(bad("name is required"));
+        }
+        let folder = crate::slug::slugify(&name);
+        let parent = b
+            .parent
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(expand_home)
+            .unwrap_or_else(|| home_dir().join("Documents").join("projects"));
+        let target = parent.join(&folder);
+        if let Some(p) = self.reg.list()?.into_iter().find(|p| p.path == target) {
+            return Err(bad(format!(
+                "{} is already registered as {}",
+                target.display(),
+                p.id
+            )));
+        }
+        crate::start::check_target(&target).map_err(|e| bad(format!("{e:#}")))?;
+
+        git::init(&target).map_err(|e| bad(format!("{e:#}")))?;
+        crate::start::write_starter_files(&target, &name, &b.description)?;
+        git::exclude_harn_dir(&target)?;
+        let toml_path = target.join(config::FILE_NAME);
+        let wrote_toml = if toml_path.exists() {
+            false
+        } else {
+            let found = crate::inspect::inspect(&target)?;
+            std::fs::write(&toml_path, found.toml).map_err(anyhow::Error::from)?;
+            true
+        };
+        git::first_commit(&target, "Initial commit")?;
+        let p = self
+            .reg
+            .add(&target, Some(&name))
+            .map_err(|e| bad(format!("{e:#}")))?;
+        let mut v = finish_add(&p, wrote_toml)?;
+
+        let description = b.description.trim();
+        if !description.is_empty() {
+            let _g = self.lock.lock().unwrap();
+            let board = Board::open(&p.path);
+            let spec = crate::start::first_card_spec(&name, description, b.kind.as_deref());
+            let mut t = Task::new(
+                &p.id,
+                "Set up the project",
+                &spec,
+                Column::Backlog,
+                board.next_order(Column::Backlog)?,
+            );
+            board.save(&mut t)?;
+            board.post(&t.id, &ChatEntry::new("you", "message", t.prompt()))?;
+            v["task"] = json!(t);
+        }
+
+        if let Some(gh) = b.github.filter(|g| g.enabled) {
+            let vis = if gh.private { "--private" } else { "--public" };
+            let out = Command::new("gh")
+                .args([
+                    "repo", "create", &folder, vis, "--source", ".", "--remote", "origin",
+                ])
+                .current_dir(&p.path)
+                .output();
+            let error = match out {
+                Ok(o) if o.status.success() => None,
+                Ok(o) => Some(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+                Err(e) => Some(format!("could not run gh: {e}")),
+            };
+            if let Some(msg) = error {
+                v["githubError"] = json!(if msg.is_empty() {
+                    "gh repo create failed".to_string()
+                } else {
+                    msg
+                });
+            }
+        }
         Ok(v)
     }
 
@@ -3950,6 +4048,19 @@ fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// What follows registering a project: keep `.harn/` out of git, number old
+/// cards, and build the repository map agents get so the first card doesn't
+/// wait for it.
+fn finish_add(p: &Project, wrote_toml: bool) -> Reply {
+    crate::git::exclude_harn_dir(&p.path)?;
+    Board::open(&p.path).backfill()?;
+    let (_, stats) = crate::index::update(&p.path)?;
+    let mut v = json!(p);
+    v["wroteToml"] = json!(wrote_toml);
+    v["indexed"] = json!({ "files": stats.files, "symbols": stats.symbols });
+    Ok(v)
 }
 
 fn expand_home(p: &str) -> PathBuf {
