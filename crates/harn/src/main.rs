@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use harn::config::Config;
@@ -141,12 +141,24 @@ fn main() -> Result<()> {
             }
             apply_review_override(&mut config, review);
             let suite_path = suite.unwrap_or_else(|| eval::DEFAULT_SUITE.to_string());
-            let suite_path_buf = std::path::Path::new(&suite_path);
-            let resolved = if suite_path_buf.is_absolute() {
-                suite_path_buf.to_path_buf()
-            } else {
-                root.join(suite_path_buf)
-            };
+            let resolved = harn::bench::resolve_suite(&root, &suite_path);
+            let text = std::fs::read_to_string(&resolved)
+                .with_context(|| resolved.display().to_string())?;
+            if harn::bench::is_bench(&text) {
+                let cases =
+                    harn::bench::parse(&text).with_context(|| resolved.display().to_string())?;
+                let selected = harn::bench::filter(&cases, &case)?;
+                let name = resolved
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let summary = harn::bench::run_suite(&cwd, &name, &selected, &config)?;
+                print!("{}", harn::bench::render(&summary));
+                if !summary.all_passed() {
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
             let cases = eval::load(&resolved)?;
             let selected = eval::filter(&cases, &case)?;
             let summary = eval::run_suite(&cwd, &selected, &config, keep)?;
@@ -354,6 +366,15 @@ mod tests {
         assert_eq!(max_attempts, Some(2));
         assert!(keep);
         assert_eq!(review, Some(true));
+    }
+
+    #[test]
+    fn eval_takes_a_suite_name() {
+        let cli = parse(&["harn", "eval", "--suite", "bench"]).unwrap();
+        let Command::Eval { suite, .. } = cli.command else {
+            panic!("expected Eval");
+        };
+        assert_eq!(suite, Some("bench".to_string()));
     }
 
     #[test]

@@ -4,6 +4,7 @@ pub mod agent;
 pub mod approver;
 pub mod assistant;
 pub mod auth;
+pub mod bench;
 pub mod board;
 pub mod browse;
 pub mod cfaccess;
