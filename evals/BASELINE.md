@@ -126,3 +126,21 @@ cargo run -q -- eval --review false --route <a> --route <b> --case max-attempts-
 ```
 
 Then add a table (route, status, attempts, review rounds, tokens, cost, time) per case, read it with the one-run-per-cell noise caveat, and change the defaults only if a cheaper route passes on the first attempt for a card kind.
+
+## 2026-12-15 · retrieval on vs off on a large repository (case added, no numbers yet)
+
+harn `77e2d9a` plus this change. Two cases were added to `evals/suite.toml`, `large-repo-retrieval-on` and `large-repo-retrieval-off`. They are identical except for `retrieval = true|false`, which overrides `[retrieval].enabled` for the case. The fixture is `evals/gen-large-repo.sh`, a deterministic script that writes 400 small Python modules (`shop/mod_NNNN.py`, ten vocabularies, every 40th also mentioning tax) plus one module, `shop/mod_0237_receipt.py`, with `receipt_total`. The task describes it only in words ("the total printed at the bottom of a customer's receipt is one cent too low, tax is cut off instead of rounded half up") and gives no path. The fixture's own test finds the function by name across the package, so the test does not reveal the path either. `harn eval` runs a `fixture` case in a fresh git repo under `.harn/fixtures/`, so each run starts from identical bytes. The untouched fixture fails its check (the half-cent test), so an agent that changes nothing cannot pass.
+
+Command (from a normal terminal; repeat for more runs, mind `max_cost_usd = 6` per card in `harn.toml`):
+
+```
+cargo build
+cargo run -q -- eval --review false --case large-repo-retrieval-on --case large-repo-retrieval-off
+```
+
+| mode | runs | pass rate | turns | tokens | cost (USD) |
+|---|---|---|---|---|---|
+| retrieval on | not run | – | – | – | – |
+| retrieval off | not run | – | – | – | – |
+
+Conclusion: none yet. The real-agent runs were not made in this session (they spend money on the real `claude` agent and the session was not set up for that), so there are no turns, tokens, cost or pass rates to compare, and none are invented here. Whether retrieval helps on a large repository is still unmeasured. Fill in the table from the `.harn/evals/*.jsonl` result lines (and the run logs under `.harn/fixtures/*/.harn/runs/` for turn counts), with several runs per mode, and state the result as it is, including if retrieval did not help.
