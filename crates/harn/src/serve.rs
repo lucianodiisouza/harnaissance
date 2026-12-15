@@ -21,6 +21,7 @@ use crate::config::{self, Config};
 use crate::errlog;
 use crate::gh;
 use crate::git;
+use crate::github;
 use crate::inbox;
 use crate::land;
 use crate::planner;
@@ -93,6 +94,13 @@ pub struct App {
     /// When `check_prs` last ran: it shells out to `gh`, so it does not run
     /// on every tick.
     pr_checked: Mutex<std::time::Instant>,
+    /// Outstanding GitHub OAuth `state` values, by value, to their expiry
+    /// (epoch ms): CSRF protection for the login redirect, consumed once by
+    /// the callback.
+    oauth_states: Mutex<HashMap<String, u64>>,
+    /// What the callback route asks GitHub through: the real thing, unless
+    /// a test swaps in a fake with [`App::set_github_client`].
+    github_client: Mutex<Arc<dyn github::Client>>,
 }
 
 /// What `oidc_login` remembers until the provider redirects back.
@@ -309,6 +317,8 @@ impl App {
                     .checked_sub(PR_CHECK_INTERVAL)
                     .unwrap_or_else(std::time::Instant::now),
             ),
+            oauth_states: Mutex::new(HashMap::new()),
+            github_client: Mutex::new(Arc::new(github::Http)),
         });
         let _ = app.this.set(Arc::downgrade(&app));
         app
@@ -830,6 +840,9 @@ impl App {
             Some(false) => "off",
             None => "auto",
         };
+        let settings = self.reg.settings()?;
+        let github_enabled = settings.auth.mode == AuthMode::Password
+            && github::configured(self.reg.home(), &settings.auth.github);
         Ok(json!({
             "source": src.as_ref().map(|s| s.repo.display().to_string()),
             "version": version,
@@ -839,6 +852,7 @@ impl App {
             "update": *self.update.lock().unwrap(),
             "finishOverride": finish_override,
             "insecureNoAuth": *self.insecure.get().unwrap_or(&false),
+            "githubLoginEnabled": github_enabled,
         }))
     }
 
@@ -1769,6 +1783,9 @@ impl App {
                 | ["api", "auth", "login", "totp"]
                 | ["api", "auth", "oidc", "login"]
                 | ["api", "auth", "oidc", "callback"]
+                | ["api", "auth", "github", "login"]
+                | ["api", "auth", "github", "callback"]
+                | ["api", "auth", "providers"]
         ) || (matches!(
             seg.as_slice(),
             ["api", "auth", "totp", "enroll"] | ["api", "auth", "totp", "confirm"]
@@ -1801,6 +1818,8 @@ impl App {
         }
 
         match (method, seg.as_slice()) {
+            (Get, ["api", "auth", "providers"]) => self.auth_providers(&settings),
+            (Get, ["api", "auth", "session"]) => self.auth_session(auth),
             (Post, ["api", "auth", "setup"]) => self.auth_setup(body),
             (Post, ["api", "auth", "login"]) => self.auth_login(body, &settings, extra),
             (Post, ["api", "auth", "login", "totp"]) => {
@@ -1813,6 +1832,10 @@ impl App {
             (Post, ["api", "auth", "logout"]) => self.auth_logout(auth, extra),
             (Post, ["api", "auth", "totp", "enroll"]) => self.totp_enroll(body),
             (Post, ["api", "auth", "totp", "confirm"]) => self.totp_confirm(body, &settings, extra),
+            (Get, ["api", "auth", "github", "login"]) => self.github_login(&settings),
+            (Get, ["api", "auth", "github", "callback"]) => {
+                self.github_callback(query, &settings, extra)
+            }
             (Get, ["api", "auth", "tokens"]) => self.list_tokens(),
             (Post, ["api", "auth", "tokens"]) => self.create_token(body),
             (Delete, ["api", "auth", "tokens", id]) => self.revoke_token(id),
@@ -2187,6 +2210,34 @@ impl App {
         Ok(json)
     }
 
+    /// Which login methods the login page may offer. Public (the page is
+    /// shown before anyone is logged in) and secret-free: only booleans.
+    fn auth_providers(&self, settings: &Settings) -> Reply {
+        let auth = &settings.auth;
+        let oidc = auth.mode == AuthMode::Oidc
+            && !auth.oidc.issuer.trim().is_empty()
+            && !auth.oidc.client_id.trim().is_empty();
+        let github =
+            auth.mode == AuthMode::Password && github::configured(self.reg.home(), &auth.github);
+        Ok(json!({
+            "mode": auth.mode,
+            "password": matches!(auth.mode, AuthMode::Password | AuthMode::Oidc),
+            "github": github,
+            "oidc": oidc,
+        }))
+    }
+
+    /// The CSRF token of the caller's own session (behind the login gate), so
+    /// the app can read it after a redirect-based sign-in (SSO, GitHub).
+    fn auth_session(&self, auth: &Auth) -> Reply {
+        let session = auth
+            .cookie
+            .and_then(|c| cookie_value(c, "harn_session"))
+            .and_then(|id| self.valid_session(&id))
+            .ok_or_else(not_found)?;
+        Ok(json!({ "csrf": session.csrf }))
+    }
+
     fn auth_setup(&self, body: &str) -> Reply {
         let settings = self.reg.settings()?;
         if settings.auth.mode == AuthMode::Off {
@@ -2550,6 +2601,106 @@ impl App {
             "harn_session=; HttpOnly; Secure; SameSite=Strict; Max-Age=0".into(),
         ));
         Ok(json!({ "ok": true }))
+    }
+
+    /// Starts the GitHub OAuth flow: the browser follows the URL this
+    /// returns to GitHub's authorize page. Needs `[auth] mode = "password"`
+    /// (GitHub login is an extra way into the same sessions, not a
+    /// replacement for the gate that checks them) and `[auth.github]` fully
+    /// set up.
+    /// Swaps in a fake for the GitHub calls the callback route makes, so
+    /// tests can exercise it without a reachable network.
+    pub fn set_github_client(&self, client: impl github::Client + 'static) {
+        *self.github_client.lock().unwrap() = Arc::new(client);
+    }
+
+    fn github_login(&self, settings: &Settings) -> Reply {
+        if settings.auth.mode != AuthMode::Password
+            || !github::configured(self.reg.home(), &settings.auth.github)
+        {
+            return Err(not_found());
+        }
+        let client_id = github::client_id(self.reg.home()).ok_or_else(not_found)?;
+        let state = crate::auth::random_token();
+        let now = crate::runlog::now_ms() as u64;
+        self.oauth_states
+            .lock()
+            .unwrap()
+            .insert(state.clone(), now + 10 * 60_000);
+        let redirect_uri = github_redirect_uri(&settings.auth.github);
+        Ok(json!({ "url": github::authorize_url(&client_id, &state, &redirect_uri) }))
+    }
+
+    /// Where GitHub sends the browser back after the user approves (or
+    /// denies) the app: exchanges the code for a token, checks the
+    /// allowlist, and creates a session if it passes.
+    fn github_callback(
+        &self,
+        query: &str,
+        settings: &Settings,
+        extra: &mut Vec<(String, String)>,
+    ) -> Reply {
+        let cfg = &settings.auth.github;
+        if settings.auth.mode != AuthMode::Password || !github::configured(self.reg.home(), cfg) {
+            return Err(not_found());
+        }
+        let code = query_param(query, "code").ok_or_else(|| bad("missing code"))?;
+        let state = query_param(query, "state").ok_or_else(|| bad("missing state"))?;
+        let now = crate::runlog::now_ms() as u64;
+        let valid_state = {
+            let mut states = self.oauth_states.lock().unwrap();
+            states.retain(|_, exp| *exp > now);
+            states.remove(&state).is_some()
+        };
+        if !valid_state {
+            return Err(bad("invalid or expired state"));
+        }
+        let client_id = github::client_id(self.reg.home()).ok_or_else(not_found)?;
+        let client_secret = github::client_secret(self.reg.home()).ok_or_else(not_found)?;
+        let redirect_uri = github_redirect_uri(cfg);
+        let client = self.github_client.lock().unwrap().clone();
+        let token = client
+            .exchange_code(&client_id, &client_secret, &code, &redirect_uri)
+            .map_err(|e| Fail(502, format!("{e:#}")))?;
+        let username = client
+            .fetch_username(&token)
+            .map_err(|e| Fail(502, format!("{e:#}")))?;
+        let org = cfg.allowed_org.trim();
+        let orgs = if org.is_empty() {
+            Vec::new()
+        } else {
+            client
+                .fetch_org_logins(&token)
+                .map_err(|e| Fail(502, format!("{e:#}")))?
+        };
+        let team = cfg.allowed_team.trim();
+        let team_member = if !org.is_empty() && !team.is_empty() {
+            client
+                .is_team_member(&token, org, team, &username)
+                .map_err(|e| Fail(502, format!("{e:#}")))?
+        } else {
+            false
+        };
+        if !github::allowed(&username, &orgs, team_member, cfg) {
+            return Err(Fail(403, format!("{username} is not on the allowlist")));
+        }
+        let session_id = crate::auth::random_token();
+        let csrf = crate::auth::random_token();
+        let max_age = settings.auth.session_hours * 3600;
+        self.sessions.lock().unwrap().insert(
+            session_id.clone(),
+            Session {
+                csrf: csrf.clone(),
+                expires_at: now + max_age * 1000,
+            },
+        );
+        extra.push((
+            "Set-Cookie".into(),
+            format!(
+                "harn_session={session_id}; HttpOnly; Secure; SameSite=Strict; Max-Age={max_age}"
+            ),
+        ));
+        Ok(json!({ "ok": true, "csrf": csrf, "username": username }))
     }
 
     fn list_tokens(&self) -> Reply {
@@ -3913,6 +4064,15 @@ fn req_header<'a>(req: &'a Request, name: &'static str) -> Option<&'a str> {
         .map(|h| h.value.as_str())
 }
 
+/// The GitHub OAuth callback URL registered for this app, built from the
+/// configured `base_url`.
+fn github_redirect_uri(cfg: &crate::projects::GithubAuthSettings) -> String {
+    format!(
+        "{}/api/auth/github/callback",
+        cfg.base_url.trim_end_matches('/')
+    )
+}
+
 /// The value of one cookie (e.g. `name`) out of a `Cookie` header's
 /// `a=1; b=2` list.
 fn cookie_value(cookie_header: &str, name: &str) -> Option<String> {
@@ -4005,6 +4165,29 @@ fn respond(app: &App, bound: &SocketAddr, web: Option<&Path>, mut req: Request) 
             peer: req.remote_addr().map(|a| a.ip()),
         };
         let (code, value, extra) = app.handle_authed(req.method(), &url, &body, auth);
+        // GitHub lands the browser here with a real top-level navigation
+        // (the end of a redirect chain it started, not a fetch from the
+        // app), so the reply must be a redirect back into the app, not a
+        // JSON body: a 302 to "/" carrying the session cookie on success,
+        // or to "/" with an error message to show on failure.
+        if url.starts_with("/api/auth/github/callback")
+            || url.starts_with("/api/auth/oidc/callback")
+        {
+            let location = if code == 200 || code == 302 {
+                "/".to_string()
+            } else {
+                let msg = value["error"].as_str().unwrap_or("sign-in failed");
+                format!("/?loginError={}", github::urlencode(msg))
+            };
+            let mut res = Response::empty(302)
+                .with_header(header("Location", &location))
+                .with_header(header("Cache-Control", "no-store"));
+            for (k, v) in &extra {
+                res = res.with_header(header(k, v));
+            }
+            let _ = req.respond(res);
+            return;
+        }
         let mut res = Response::from_string(value.to_string())
             .with_status_code(code)
             .with_header(header("Content-Type", "application/json"))
@@ -4847,6 +5030,17 @@ mod tests {
 
     fn id_claims(fake: &crate::oidc::support::Fake, email: &str) -> Value {
         json!({ "iss": fake.base, "aud": "cid", "exp": 9_999_999_999u64, "email": email })
+    }
+
+    #[test]
+    fn providers_lists_only_what_is_configured_without_a_login() {
+        let (_home, app, _fake) = oidc_app(&["alice@example.com"]);
+        let (code, v, _) =
+            app.handle_authed(&Method::Get, "/api/auth/providers", "", Auth::default());
+        assert_eq!(code, 200);
+        assert_eq!(v["password"], true);
+        assert_eq!(v["oidc"], true);
+        assert_eq!(v["github"], false);
     }
 
     #[test]

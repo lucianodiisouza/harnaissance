@@ -5,7 +5,7 @@ import { go } from "./App";
 import { NewTask } from "./Dialogs";
 import { TaskPanel } from "./TaskPanel";
 import { Team } from "./Team";
-import { cardHref, cardRef, epicOf, findCard, matches, PRIORITIES, progress, QUEUED, queueCmp, touchesOverlap } from "./cards";
+import { cardHref, cardRef, epicOf, findCard, landNote, matches, PRIORITIES, progress, QUEUED, queueCmp, touchesOverlap } from "./cards";
 import { Button, ChoicePill, Dot, EmptyState, Hint, Input, Picker, Pill, Priority as PriorityTag, Progress, Pulse, Tabs, Tag, Toast } from "./ui";
 import "./Board.css";
 export const COLUMNS: { id: Column; label: string; hint: string }[] = [
@@ -86,7 +86,7 @@ export function Board({
   const [fEpic, setFEpic] = useState<string>("any");
   const [view, setView] = useStored<View>("view", "board", ["board", "team"]);
   const [sort, setSort] = useStored<Sort>("sort", "board", ["board", "priority", "created", "updated"]);
-  const [group, setGroup] = useStored<"on" | "off">("group", "off", ["on", "off"]);
+  const [groupBy, setGroupBy] = useStored<"on" | "off">("group", "off", ["on", "off"]);
   const agents = useAgents(project === "all" ? null : project);
   const all = project === "all";
   const names = Object.fromEntries(projects.map((p) => [p.id, p.name]));
@@ -146,7 +146,7 @@ export function Board({
             : (a: Task, b: Task) => a.order - b.order;
   const byCol = (c: Column) => visible.filter((t) => t.column === c).sort(cmp(c));
   // Dragging sets the queue's order, so it works only while the board shows that order.
-  const canReorder = sort === "board" && group === "off";
+  const canReorder = sort === "board" && groupBy === "off";
 
   async function drop(col: Column, before: string | null) {
     const t = dragging;
@@ -196,7 +196,7 @@ export function Board({
           t={t}
           prefix={prefixes[t.project] ?? ""}
           project={all ? (names[t.project] ?? t.project) : null}
-          epic={group === "on" || t.kind === "epic" ? null : epicOf(t, byId)}
+          epic={groupBy === "on" || t.kind === "epic" ? null : epicOf(t, byId)}
           epicProgress={t.kind === "epic" ? progress(data, t.id) : null}
           waitingOn={t.dependsOn
             .map((id) => byId.get(id))
@@ -342,7 +342,7 @@ export function Board({
             <Picker label="Sort" value={sort} onChange={setSort} active={sort !== "board"} options={SORTS} />
             {epics.length > 0 && (
               <Hint text="Show each column's cards under their epic">
-                <ChoicePill className="group-toggle" aria-pressed={group === "on"} on={group === "on"} onClick={() => setGroup(group === "on" ? "off" : "on")}>
+                <ChoicePill className="group-toggle" aria-pressed={groupBy === "on"} on={groupBy === "on"} onClick={() => setGroupBy(groupBy === "on" ? "off" : "on")}>
                   Group by epic
                 </ChoicePill>
               </Hint>
@@ -398,7 +398,7 @@ export function Board({
                     </header>
                   </Hint>
                   <div className="cards">
-                    {group === "on"
+                    {groupBy === "on"
                       ? grouped(cards).map((g) => (
                           <div key={g.epic?.id ?? "none"} className="epic-group">
                             <div className="epic-head">
@@ -585,6 +585,11 @@ function Card({
               ? `reviewer still has ${t.review.comments.length} comment${t.review.comments.length === 1 ? "" : "s"}`
               : "reviewer gave no verdict"}
         </div>
+      )}
+      {t.column === "review" && landNote(t) && (
+        <Pill tone="warn" outline compact className="hold-chip">
+          {landNote(t)?.retry ?? landNote(t)?.label}
+        </Pill>
       )}
       {running && <LiveLine t={t} />}
       {t.column === "failed" && t.error && <p className="card-err">{t.error}</p>}

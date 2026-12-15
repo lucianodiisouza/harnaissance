@@ -175,6 +175,9 @@ pub struct AuthSettings {
     pub proxy: ProxySettings,
     /// Config for `AuthMode::Oidc`.
     pub oidc: OidcSettings,
+    /// "Sign in with GitHub", on top of the password login above. The
+    /// client id and secret are not here: see [`crate::github::client_id`].
+    pub github: GithubAuthSettings,
 }
 
 impl Default for AuthSettings {
@@ -185,8 +188,29 @@ impl Default for AuthSettings {
             session_hours: 24 * 7,
             proxy: ProxySettings::default(),
             oidc: OidcSettings::default(),
+            github: GithubAuthSettings::default(),
         }
     }
+}
+
+/// The non-secret half of `[auth.github]`: who is allowed in, and where this
+/// server is reachable at (to build the OAuth callback URL). The client id
+/// and secret live outside settings.json, in an env var or a 0600 file under
+/// `home` (see [`crate::github`]), so they are never written to disk in
+/// plain settings or shipped to the browser.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GithubAuthSettings {
+    /// GitHub usernames (case-insensitive) let in regardless of org/team.
+    pub allowed_users: Vec<String>,
+    /// If set, a user must belong to this GitHub org.
+    pub allowed_org: String,
+    /// If set (with `allowed_org`), a user must also belong to this team
+    /// (its slug) within that org.
+    pub allowed_team: String,
+    /// This server's own base URL, e.g. `https://harn.example.com`, used to
+    /// build the OAuth callback URL registered with the GitHub app.
+    pub base_url: String,
 }
 
 /// One charge in `~/.harn/spend.jsonl`.
@@ -613,7 +637,8 @@ impl Registry {
             }
             Backend::Postgres(client) => {
                 let row = client.lock().unwrap().query_opt(
-                    "SELECT max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings, oidc_settings, notifications_enabled, digest_enabled, digest_hour \
+                    "SELECT max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings, oidc_settings, notifications_enabled, digest_enabled, digest_hour, \
+                     github_allowed_users, github_allowed_org, github_allowed_team, github_base_url \
                      FROM settings WHERE id = 1",
                     &[],
                 )?;
@@ -633,6 +658,12 @@ impl Registry {
                             session_hours: r.get::<_, i64>(4) as u64,
                             proxy: serde_json::from_str(&r.get::<_, String>(5)).unwrap_or_default(),
                             oidc: serde_json::from_str(&r.get::<_, String>(6)).unwrap_or_default(),
+                            github: GithubAuthSettings {
+                                allowed_users: r.get(10),
+                                allowed_org: r.get(11),
+                                allowed_team: r.get(12),
+                                base_url: r.get(13),
+                            },
                         },
                         digest_enabled: r.get(8),
                         digest_hour: r.get::<_, i16>(9) as u8,
@@ -670,11 +701,13 @@ impl Registry {
                 let proxy = serde_json::to_string(&s.auth.proxy)?;
                 let oidc = serde_json::to_string(&s.auth.oidc)?;
                 client.lock().unwrap().execute(
-                    "INSERT INTO settings (id, max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings, oidc_settings, notifications_enabled, digest_enabled, digest_hour) \
-                     VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+                    "INSERT INTO settings (id, max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings, oidc_settings, notifications_enabled, digest_enabled, digest_hour, \
+                     github_allowed_users, github_allowed_org, github_allowed_team, github_base_url) \
+                     VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
                      ON CONFLICT (id) DO UPDATE SET max_parallel = $1, daily_budget_usd = $2, \
                      auth_mode = $3, require_totp = $4, session_hours = $5, proxy_settings = $6, oidc_settings = $7, \
-                     notifications_enabled = $8, digest_enabled = $9, digest_hour = $10",
+                     notifications_enabled = $8, digest_enabled = $9, digest_hour = $10, \
+                     github_allowed_users = $11, github_allowed_org = $12, github_allowed_team = $13, github_base_url = $14",
                     &[
                         &(s.max_parallel as i32),
                         &s.daily_budget_usd,
@@ -686,6 +719,10 @@ impl Registry {
                         &s.notifications_enabled,
                         &s.digest_enabled,
                         &(s.digest_hour as i16),
+                        &s.auth.github.allowed_users,
+                        &s.auth.github.allowed_org,
+                        &s.auth.github.allowed_team,
+                        &s.auth.github.base_url,
                     ],
                 )?;
                 Ok(())
@@ -923,6 +960,29 @@ mod tests {
                 ..s(2)
             })
             .is_err());
+
+        reg.save_settings(&Settings {
+            auth: AuthSettings {
+                github: GithubAuthSettings {
+                    allowed_users: vec!["alice".into(), "bob".into()],
+                    allowed_org: "acme-org".into(),
+                    allowed_team: "platform".into(),
+                    base_url: "https://harn.example.com".into(),
+                },
+                ..AuthSettings::default()
+            },
+            ..s(2)
+        })
+        .unwrap();
+        assert_eq!(
+            reg.settings().unwrap().auth.github,
+            GithubAuthSettings {
+                allowed_users: vec!["alice".into(), "bob".into()],
+                allowed_org: "acme-org".into(),
+                allowed_team: "platform".into(),
+                base_url: "https://harn.example.com".into(),
+            }
+        );
     }
 
     #[test]
@@ -1110,6 +1170,29 @@ mod tests {
                 ..s(2)
             })
             .is_err());
+
+        reg.save_settings(&Settings {
+            auth: AuthSettings {
+                github: GithubAuthSettings {
+                    allowed_users: vec!["alice".into(), "bob".into()],
+                    allowed_org: "acme-org".into(),
+                    allowed_team: "platform".into(),
+                    base_url: "https://harn.example.com".into(),
+                },
+                ..AuthSettings::default()
+            },
+            ..s(2)
+        })
+        .unwrap();
+        assert_eq!(
+            reg.settings().unwrap().auth.github,
+            GithubAuthSettings {
+                allowed_users: vec!["alice".into(), "bob".into()],
+                allowed_org: "acme-org".into(),
+                allowed_team: "platform".into(),
+                base_url: "https://harn.example.com".into(),
+            }
+        );
     }
 
     #[test]

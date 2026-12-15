@@ -17,6 +17,7 @@ pub mod feed;
 pub mod finish;
 pub mod gh;
 pub mod git;
+pub mod github;
 pub mod inbox;
 pub mod index;
 pub mod inspect;

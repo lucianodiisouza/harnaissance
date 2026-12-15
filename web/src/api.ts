@@ -113,6 +113,10 @@ export type Task = {
   dependsOn: string[];
   /** 1-based position among this project's Ready cards; null off the Ready column. */
   queuePosition: number | null;
+  /** Automatic land attempts (rebase requeues and retries) since the last passing run. */
+  landAttempts?: number;
+  /** Epoch ms when autopilot retries landing again; absent when not waiting. */
+  landRetryAt?: number | null;
   /** The card's pull request, when it has one (omitted by the server otherwise). */
   prUrl?: string | null;
   /** The commit the card landed as, and when (ms). */
@@ -192,6 +196,8 @@ export type ServerInfo = {
   };
   /** The manual override of finish mode: forced on/off, or left to the usual detection. */
   finishOverride: "auto" | "on" | "off";
+  /** Whether `[auth.github]` is set up: the login page can show the button. */
+  githubLoginEnabled: boolean;
 };
 /** What the Claude CLI last said about the plan's usage limit (its rate_limit_event). */
 export type RateLimit = {
@@ -215,11 +221,38 @@ export type ServerStatus = {
   reviewOnly?: boolean;
 };
 
+/** What the login page may offer: from the public `GET /api/auth/providers`. */
+export type AuthProviders = {
+  mode: "off" | "password" | "proxy" | "oidc";
+  /** The admin password login: always on when harn itself does the login. */
+  password: boolean;
+  github: boolean;
+  oidc: boolean;
+};
+
+/** The session's CSRF token, kept after a password login and sent on every call. */
+let csrf = sessionStorage.getItem("harn.csrf") ?? "";
+export function setCsrf(token: string) {
+  csrf = token;
+  sessionStorage.setItem("harn.csrf", token);
+}
+
+export const hasCsrf = () => csrf !== "";
+
+/** After a redirect sign-in (SSO, GitHub) the token is not in hand: ask the server for this session's. */
+export async function loadCsrf() {
+  const r = await fetch("/api/auth/session");
+  if (r.ok) setCsrf(((await r.json()) as { csrf: string }).csrf);
+}
+
 /** Calls the harn serve API; throws the server's error message on failure. */
 export async function api<T = unknown>(method: string, url: string, body?: unknown): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (body !== undefined) headers["content-type"] = "application/json";
+  if (csrf) headers["X-CSRF-Token"] = csrf;
   const r = await fetch(url, {
     method,
-    headers: body === undefined ? undefined : { "content-type": "application/json" },
+    headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const json = await r.json().catch(() => ({}));
