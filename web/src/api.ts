@@ -436,3 +436,20 @@ export type DeployState = {
   /** The tail of the latest log (the overview's copy omits it). */
   log?: string | null;
 };
+
+export type ApproverDecision = {
+  command: string;
+  verdict: "approved" | "refused_scores" | "denied_list" | "error" | string;
+  scores: Record<string, number>;
+  reason: string;
+  at: number | null;
+};
+
+export type ApproverStatus = {
+  on: boolean;
+  threshold: number;
+  profiles: string[];
+  keyPresent: boolean;
+  keySource: "env" | "file" | null;
+  recent: ApproverDecision[];
+};

@@ -2120,6 +2120,11 @@ impl App {
                 let cfg = Config::load(&p.path).map_err(|e| bad(format!("{e:#}")))?;
                 Ok(json!(cfg.knobs()))
             }
+            (Get, ["api", "projects", id, "approver"]) => {
+                let p = self.project(id)?;
+                let cfg = Config::load(&p.path).map_err(|e| bad(format!("{e:#}")))?;
+                Ok(crate::approver::status(&cfg, &p.path, self.reg.home()))
+            }
             (Put, ["api", "projects", id, "knobs"]) => {
                 let p = self.project(id)?;
                 let k: config::Knobs = parse(body)?;

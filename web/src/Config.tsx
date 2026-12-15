@@ -1,8 +1,63 @@
 import { useEffect, useState } from "react";
-import { api, useAgents } from "./api";
+import { api, useAgents, usePoll, type ApproverStatus } from "./api";
 import { useDeploy } from "./Deploy";
-import { Actions, Button, Card, Choice, CodeBlock, ConfirmButton, Field, FieldError, Input, MoneyInput, Textarea } from "./ui";
+import { Actions, Button, Card, Choice, CodeBlock, ConfirmButton, Field, FieldError, Hint, Input, MoneyInput, Pill, Textarea } from "./ui";
 import "./Config.css";
+
+const VERDICT_TONE: Record<string, "ok" | "bad" | "warn"> = {
+  approved: "ok",
+  refused_scores: "bad",
+  denied_list: "bad",
+  error: "warn",
+};
+
+function ApproverCard({ project }: { project: string }) {
+  const { data: a } = usePoll<ApproverStatus>(`/api/projects/${encodeURIComponent(project)}/approver`, 15000);
+  if (!a) return null;
+  const key = a.keySource === "env" ? "key found in the environment" : a.keySource === "file" ? "key found in harn's home" : "key missing";
+  return (
+    <Card>
+      <h2>
+        Approver <span className="muted">judges tool calls no allow rule covers</span>
+      </h2>
+      <p className="small">
+        <Pill tone={a.on ? "ok" : "neutral"}>{a.on ? "on" : "off"}</Pill> threshold {a.threshold} ·{" "}
+        <span className={a.keyPresent ? "ok" : "bad"}>{key}</span>
+        {a.profiles.length > 0 && <span className="muted"> · overridden by {a.profiles.join(", ")}</span>}
+      </p>
+      {a.on && !a.keyPresent && (
+        <p className="bad small">
+          No OpenRouter key: every call the approver judges will be refused. Set OPENROUTER_API_KEY or store the key in Settings.
+        </p>
+      )}
+      {!a.on && (
+        <>
+          <p className="muted small">Turn it on in harn.toml:</p>
+          <CodeBlock>{`[agent]
+approver = "jev"`}</CodeBlock>
+        </>
+      )}
+      {a.recent.length > 0 && (
+        <div className="agent-list">
+          {a.recent.map((d, i) => (
+            <div key={i} className="agent-item">
+              <Hint text={d.reason || undefined}>
+                <Pill tone={VERDICT_TONE[d.verdict] ?? "neutral"}>{d.verdict}</Pill>
+              </Hint>
+              <code>{d.command}</code>
+              <span className="muted small">
+                {Object.entries(d.scores ?? {})
+                  .map(([k, v]) => `${k} ${v}`)
+                  .join(" · ")}
+                {d.at ? ` · ${new Date(d.at).toLocaleString()}` : ""}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </Card>
+  );
+}
 
 export function ConfigPage({ project, onRemoved }: { project: string; onRemoved: () => void }) {
   const url = `/api/projects/${encodeURIComponent(project)}/config`;
@@ -120,6 +175,7 @@ model = "sonnet"
 enabled = true                    # the reviewer reads the diff after the checks
 max_rounds = 1`}</CodeBlock>
       </Card>
+      <ApproverCard project={project} />
       <Card>
         <h2>
           Deploy <span className="muted">[deploy] in harn.toml</span>
