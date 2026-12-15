@@ -58,6 +58,8 @@ pub struct App {
     landing: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Ids of tasks whose agent is running in this process.
     running: Mutex<HashSet<String>>,
+    /// The cancel handle of each running card, by id, set by `stop`.
+    cancels: Mutex<HashMap<String, agent::Cancel>>,
     /// What each answering chat session or planning card is doing, by id.
     live: Mutex<HashMap<String, Live>>,
     /// The reply each chat session is writing right now.
@@ -356,6 +358,7 @@ impl App {
             lock: Mutex::new(()),
             landing: Mutex::new(HashMap::new()),
             running: Mutex::new(HashSet::new()),
+            cancels: Mutex::new(HashMap::new()),
             live: Mutex::new(HashMap::new()),
             drafts: Mutex::new(HashMap::new()),
             pause: Mutex::new(Pause::default()),
@@ -691,6 +694,10 @@ impl App {
                 t.column = Column::Running;
                 t.error = None;
                 Board::open(&p.path).save(&mut t)?;
+                self.cancels
+                    .lock()
+                    .unwrap()
+                    .insert(t.id.clone(), agent::Cancel::new());
                 self.running.lock().unwrap().insert(t.id.clone());
                 picked.push((p, t));
             }
@@ -1158,6 +1165,7 @@ impl App {
                 ),
             );
         }
+        let cancel = self.cancels.lock().unwrap().get(&task.id).cloned();
         let outcome = cfg
             .and_then(|mut cfg| {
                 // The cap is per card: what earlier runs spent counts.
@@ -1183,6 +1191,7 @@ impl App {
                     existing.as_ref(),
                     Some(&self.reg),
                     Some(task),
+                    cancel.as_ref(),
                     &mut |s| {
                     let log = s.log.file_name().map(|n| n.to_string_lossy().into_owned());
                     let _ = self.update(p, &task.id, |t| {
@@ -1198,6 +1207,28 @@ impl App {
         let board = Board::open(&p.path);
         if let Ok(s) = &outcome {
             let _ = self.reg.spend(&p.id, "run", s.cost_usd);
+        }
+        // A stop keeps the work and the branch: Failed, nothing else.
+        if let Ok(s) = &outcome {
+            if s.status == Status::Stopped {
+                let log = s.log.file_name().map(|n| n.to_string_lossy().into_owned());
+                post_run(&board, &task.id, &author, &s.log, log.as_deref());
+                let _ = board.post(
+                    &task.id,
+                    &ChatEntry::new("harn", "error", "Stopped by you."),
+                );
+                let (cost, usage, attempts) = (s.cost_usd, s.usage.total(), s.attempts);
+                let _ = self.update(p, &task.id, |t| {
+                    t.tokens += usage;
+                    t.cost_usd += cost;
+                    t.attempts += attempts;
+                    t.column = Column::Failed;
+                    t.error = Some(run::STOPPED.to_string());
+                });
+                self.running.lock().unwrap().remove(&task.id);
+                self.cancels.lock().unwrap().remove(&task.id);
+                return;
+            }
         }
         // The provider's usage limit is not the card's fault: back to the
         // queue, and the worker waits for the reset.
@@ -1234,6 +1265,7 @@ impl App {
                     t.column = Column::Ready;
                 });
                 self.running.lock().unwrap().remove(&task.id);
+                self.cancels.lock().unwrap().remove(&task.id);
                 return;
             }
             self.pause.lock().unwrap().strikes = 0;
@@ -1260,6 +1292,7 @@ impl App {
                             if s.attempts == 1 { "" } else { "s" }
                         ),
                     },
+                    Status::Stopped => run::STOPPED.to_string(),
                     Status::AgentError => format!(
                         "The agent stopped with an error: {}",
                         s.error.clone().unwrap_or_default()
@@ -1357,6 +1390,7 @@ impl App {
             }
         }
         self.running.lock().unwrap().remove(&task.id);
+        self.cancels.lock().unwrap().remove(&task.id);
     }
 
     /// For a card that reached Review in a project with no `checks`: looks
@@ -2497,6 +2531,7 @@ impl App {
                 )
             }
             (Post, ["api", "tasks", id, "discard"]) => self.discard_task(id),
+            (Post, ["api", "tasks", id, "stop"]) => self.stop_task(id),
             (Get, ["api", "tasks", id, "denials"]) => self.denials(id),
             (Post, ["api", "tasks", id, "allow"]) => self.allow(id, body),
             (Post, ["api", "tasks", id, "plan"]) => self.start_plan(id),
@@ -4463,6 +4498,20 @@ impl App {
         Ok(json!({
             "rule": rule, "agent": t.agent, "file": config::LOCAL_ALLOW, "task": t,
         }))
+    }
+
+    /// Ends a running card's agent and checks; `run_task` then moves it to
+    /// Failed with its work kept.
+    fn stop_task(&self, id: &str) -> Reply {
+        let (_, _, t) = self.task(id)?;
+        let cancel = self.cancels.lock().unwrap().get(id).cloned();
+        match cancel {
+            Some(c) if t.column == Column::Running => {
+                c.cancel();
+                Ok(json!(t))
+            }
+            _ => Err(conflict("this card is not running")),
+        }
     }
 
     fn discard_task(&self, id: &str) -> Reply {

@@ -8,7 +8,9 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -436,6 +438,52 @@ impl Usage {
         self.cache_creation_input_tokens += other.cache_creation_input_tokens;
         self.cache_read_input_tokens += other.cache_read_input_tokens;
     }
+}
+
+/// A handle to stop a running call: clones share one flag. Setting it makes
+/// the agent loop and any running check kill their process group.
+#[derive(Debug, Clone, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Makes `cmd` the leader of its own process group (Unix), so a cancel can
+/// end its descendants too.
+pub fn own_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
+/// Kills `child`, and its whole process group when it leads one.
+pub fn kill_tree(child: &mut Child, grouped: bool) {
+    #[cfg(unix)]
+    if grouped {
+        let _ = Command::new("sh")
+            .arg("-c")
+            .arg(format!("kill -KILL -- -{}", child.id()))
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(unix))]
+    let _ = grouped;
+    let _ = child.kill();
 }
 
 pub struct Request<'a> {
@@ -894,14 +942,33 @@ pub fn run(
     req: &Request,
     on_feed: &mut dyn FnMut(&str),
 ) -> Result<AgentResult> {
+    run_cancel(dir, cfg, req, on_feed, None)
+}
+
+/// [`run`] that also stops, killing the agent's process group, once `cancel`
+/// is set.
+pub fn run_cancel(
+    dir: &Path,
+    cfg: &AgentConfig,
+    req: &Request,
+    on_feed: &mut dyn FnMut(&str),
+    cancel: Option<&Cancel>,
+) -> Result<AgentResult> {
     let min = |m: u64| Duration::from_secs(m * 60);
-    run_limited(
+    let adapter = adapter_for(cfg.kind);
+    let mut on_event = |event: &Value| {
+        for l in adapter.feed(event) {
+            on_feed(&l);
+        }
+    };
+    run_events(
         dir,
         cfg,
         req,
-        on_feed,
+        &mut on_event,
         min(cfg.timeout_minutes),
         min(cfg.idle_minutes),
+        cancel,
     )
 }
 
@@ -928,7 +995,7 @@ pub fn run_limited(
             on_feed(&l);
         }
     };
-    run_events(dir, cfg, req, &mut on_event, total, idle)
+    run_events(dir, cfg, req, &mut on_event, total, idle, None)
 }
 
 /// Like [`run`], handing over every `stream-json` event as it arrives
@@ -947,6 +1014,7 @@ pub fn run_streaming(
         on_event,
         min(cfg.timeout_minutes),
         min(cfg.idle_minutes),
+        None,
     )
 }
 
@@ -995,6 +1063,7 @@ fn run_events(
     on_event: &mut dyn FnMut(&Value),
     total: Duration,
     idle: Duration,
+    cancel: Option<&Cancel>,
 ) -> Result<AgentResult> {
     let start = Instant::now();
     let adapter = adapter_for(cfg.kind);
@@ -1022,6 +1091,10 @@ fn run_events(
             .env("HARN_APPROVER_TASK", run.task)
             .env("HARN_APPROVER_LOG", run.log);
     }
+    if cancel.is_some() {
+        own_group(&mut cmd);
+    }
+    let grouped = cancel.is_some();
     let mut child = cmd
         .args(args)
         .current_dir(dir)
@@ -1050,6 +1123,11 @@ fn run_events(
     // final result.
     let mut raw_output = String::new();
     loop {
+        if cancel.is_some_and(Cancel::is_set) {
+            kill_tree(&mut child, grouped);
+            killed = Some("stopped by you".to_string());
+            break;
+        }
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(line) => {
                 last = Instant::now();
@@ -1074,7 +1152,7 @@ fn run_events(
                     None
                 };
                 if why.is_some() {
-                    let _ = child.kill();
+                    kill_tree(&mut child, grouped);
                     killed = why;
                     break;
                 }
@@ -1502,6 +1580,75 @@ mod tests {
         )
         .unwrap();
         assert!(res.result.contains("still running"), "{}", res.result);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_cancel_kills_the_agent_and_its_children() {
+        use std::os::unix::fs::PermissionsExt;
+        let alive = |pid: &str| {
+            Command::new("sh")
+                .arg("-c")
+                .arg(format!("kill -0 {pid} 2>/dev/null"))
+                .status()
+                .unwrap()
+                .success()
+        };
+        let d = tempfile::tempdir().unwrap();
+        let pidfile = d.path().join("child.pid");
+        let script = d.path().join("agent");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nsleep 300 &\necho $! > '{}'\necho $$ > '{}.agent'\nwait\n",
+                pidfile.display(),
+                pidfile.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = AgentConfig {
+            command: script.display().to_string(),
+            ..AgentConfig::default()
+        };
+        let cancel = Cancel::new();
+        let handle = {
+            let (cancel, pidfile) = (cancel.clone(), pidfile.clone());
+            std::thread::spawn(move || {
+                let agent = pidfile.with_extension("pid.agent");
+                while std::fs::read_to_string(&pidfile).is_err() || !agent.exists() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                cancel.cancel();
+            })
+        };
+        let req = Request {
+            prompt: "x",
+            system: "",
+            resume: None,
+            approver: None,
+        };
+        let t = Instant::now();
+        let res = run_cancel(d.path(), &cfg, &req, &mut |_| {}, Some(&cancel)).unwrap();
+        handle.join().unwrap();
+        assert!(res.is_error);
+        assert_eq!(res.result, "stopped by you");
+        assert!(t.elapsed() < Duration::from_secs(3));
+        let child = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .to_string();
+        let agent = std::fs::read_to_string(pidfile.with_extension("pid.agent"))
+            .unwrap()
+            .trim()
+            .to_string();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while (alive(&child) || alive(&agent)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!alive(&child), "the child survived the cancel");
+        assert!(!alive(&agent), "the agent survived the cancel");
     }
 
     #[test]

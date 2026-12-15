@@ -1225,6 +1225,85 @@ fn a_comment_while_running_is_the_retry_when_the_run_fails() {
     assert!(t["error"].is_null());
 }
 
+#[test]
+fn stopping_a_running_card_ends_its_process_tree_and_keeps_the_work() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let agent = d.path().join("fake-agent");
+    let pidfile = d.path().join("child.pid");
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\necho wip > wip.txt\nsleep 300 &\necho $! > '{}'\nwait\n",
+            pidfile.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = []\nfixes = []\nmax_attempts = 1\n[review]\nenabled = false\n\
+             [agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    let card = new_card(&app, "the card", "backlog");
+    let (code, v) = app.handle(&Method::Post, &format!("{card}/stop"), "{}");
+    assert_eq!(code, 409, "{v}");
+    call(&app, Method::Patch, &card, json!({ "column": "ready" }));
+    app.tick().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::read_to_string(&pidfile).is_err() {
+        assert!(Instant::now() < deadline, "the agent never started");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let child = std::fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .to_string();
+    let alive = |pid: &str| {
+        Command::new("sh")
+            .arg("-c")
+            .arg(format!("kill -0 {pid} 2>/dev/null"))
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(alive(&child));
+    call(&app, Method::Post, &format!("{card}/stop"), json!({}));
+    let t = wait_until(&app, &card, |t| t["column"] != "running");
+    assert_eq!(t["column"], "failed", "{t}");
+    assert_eq!(t["error"], "stopped by you");
+    let chat = call(&app, Method::Get, &format!("{card}/chat"), json!(null)).to_string();
+    assert!(chat.contains("Stopped by you."), "{chat}");
+    let branch = t["branch"].as_str().unwrap();
+    sh(&repo, &format!("git rev-parse --verify {branch}"));
+    let wt = t["worktree"].as_str().unwrap();
+    assert!(Path::new(wt).join("wip.txt").exists());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while alive(&child) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!alive(&child), "the agent's child survived the stop");
+    let (code, v) = app.handle(&Method::Post, &format!("{card}/stop"), "{}");
+    assert_eq!(code, 409, "{v}");
+}
+
 /// A project (no agent needed: these tests call `recover` directly) with
 /// `autopilot.queue` on or off, for the restart-recovery tests below.
 fn recover_repo(

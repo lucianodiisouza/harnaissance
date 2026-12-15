@@ -222,6 +222,14 @@ function Body({
             </Button>
           )}
           <span className="spacer" />
+          {t.column === "running" && (
+            <ConfirmButton
+              label="Stop"
+              question="Stop the agent now? The work so far is kept."
+              disabled={busy}
+              onConfirm={() => act("POST", "/stop", undefined, true)}
+            />
+          )}
           {t.column !== "running" && (
             <ConfirmButton
               label="Delete"

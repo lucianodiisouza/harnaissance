@@ -1,12 +1,14 @@
 //! The executable definition of done: shell commands that must all pass.
 
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
-use std::time::Instant;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use serde::Serialize;
 
+use crate::agent::{kill_tree, own_group, Cancel};
 use crate::compress::compress;
 use crate::container::{self, Container};
 
@@ -50,12 +52,23 @@ pub fn run_all(
     commands: &[String],
     container: Option<&Container>,
 ) -> Result<Vec<CheckResult>> {
+    run_all_cancel(dir, commands, container, None)
+}
+
+/// [`run_all`] that also stops, killing the running check's process group,
+/// once `cancel` is set.
+pub fn run_all_cancel(
+    dir: &Path,
+    commands: &[String],
+    container: Option<&Container>,
+    cancel: Option<&Cancel>,
+) -> Result<Vec<CheckResult>> {
     let mut results = Vec::new();
     for cmd in commands {
-        let r = run_one(dir, cmd, container)?;
+        let r = run_one_cancel(dir, cmd, container, cancel)?;
         let ok = r.ok;
         results.push(r);
-        if !ok {
+        if !ok || cancel.is_some_and(Cancel::is_set) {
             break;
         }
     }
@@ -63,14 +76,58 @@ pub fn run_all(
 }
 
 pub fn run_one(dir: &Path, command: &str, container: Option<&Container>) -> Result<CheckResult> {
+    run_one_cancel(dir, command, container, None)
+}
+
+fn drain<R: Read + Send + 'static>(r: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = r {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    })
+}
+
+/// [`run_one`] that kills the check's process group once `cancel` is set.
+pub fn run_one_cancel(
+    dir: &Path,
+    command: &str,
+    container: Option<&Container>,
+    cancel: Option<&Cancel>,
+) -> Result<CheckResult> {
     let start = Instant::now();
     let (program, args) = check_command(command, container);
-    let out = Command::new(&program)
-        .args(&args)
+    let mut cmd = Command::new(&program);
+    cmd.args(&args)
         .current_dir(dir)
         .envs(CHECK_ENV)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if cancel.is_some() {
+        own_group(&mut cmd);
+    }
+    let mut child = cmd
+        .spawn()
         .with_context(|| format!("failed to start check `{command}`"))?;
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if cancel.is_some_and(Cancel::is_set) {
+            kill_tree(&mut child, true);
+            break child.wait()?;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let out = std::process::Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    };
     let ok = out.status.success();
     let errors = if ok {
         String::new()
