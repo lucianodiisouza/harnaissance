@@ -221,6 +221,23 @@ pub trait Adapter {
     /// process exited successfully, for a CLI with no event stream to
     /// collect from (`push`/`feed` are not called for it).
     fn parse(&self, stdout: &str, exit_ok: bool) -> Result<AgentResult>;
+    /// The arguments that set reasoning effort to `level`, or `None` when
+    /// this CLI has no such setting (the value is then ignored).
+    fn effort_args(&self, _level: &str) -> Option<Vec<String>> {
+        None
+    }
+}
+
+/// A note for the run log when `cfg` sets an effort the adapter cannot pass.
+pub fn effort_note(adapter: &dyn Adapter, cfg: &AgentConfig) -> Option<String> {
+    let level = cfg.effort.as_deref()?;
+    if adapter.effort_args(level).is_some() {
+        return None;
+    }
+    Some(format!(
+        "effort = \"{level}\" is ignored: {} has no effort setting",
+        cfg.command
+    ))
 }
 
 /// The adapter for this project's configured agent.
@@ -268,6 +285,10 @@ impl Adapter for ClaudeAdapter {
     fn parse(&self, stdout: &str, _exit_ok: bool) -> Result<AgentResult> {
         parse(stdout)
     }
+
+    fn effort_args(&self, level: &str) -> Option<Vec<String>> {
+        Some(vec!["--effort".into(), level.into()])
+    }
 }
 
 /// The Codex CLI (`codex exec`), in non-interactive mode. Codex prints plain
@@ -291,6 +312,9 @@ impl Adapter for CodexAdapter {
         });
         if let Some(m) = &cfg.model {
             a.extend(["--model".into(), m.clone()]);
+        }
+        if let Some(e) = cfg.effort.as_deref().and_then(|l| self.effort_args(l)) {
+            a.extend(e);
         }
         a.extend(cfg.extra_args.iter().cloned());
         // Codex exec has no flag for extra system instructions, so they are
@@ -317,6 +341,14 @@ impl Adapter for CodexAdapter {
             total_cost_usd: 0.0,
             ..Default::default()
         })
+    }
+
+    /// Codex takes effort as a config override (`-c model_reasoning_effort=...`).
+    fn effort_args(&self, level: &str) -> Option<Vec<String>> {
+        Some(vec![
+            "-c".into(),
+            format!("model_reasoning_effort=\"{level}\""),
+        ])
     }
 }
 
@@ -493,6 +525,13 @@ fn claude_args(cfg: &AgentConfig, req: &Request) -> Vec<String> {
     a.extend(["--permission-mode".into(), cfg.permission_mode.clone()]);
     if let Some(m) = &cfg.model {
         a.extend(["--model".into(), m.clone()]);
+    }
+    if let Some(e) = cfg
+        .effort
+        .as_deref()
+        .and_then(|l| ClaudeAdapter.effort_args(l))
+    {
+        a.extend(e);
     }
     if let Some(id) = req.resume {
         a.extend(["--resume".into(), id.into()]);
@@ -1110,6 +1149,55 @@ mod tests {
             resume: None,
             approver: None,
         }
+    }
+
+    #[test]
+    fn effort_reaches_each_adapter_in_its_own_flag() {
+        let mut cfg = AgentConfig::default();
+        let has = |a: &[String], pair: [&str; 2]| a.windows(2).any(|w| w == pair);
+        let plain = ClaudeAdapter.args(&cfg, &plain_req());
+        assert!(!plain.iter().any(|s| s == "--effort"));
+        cfg.effort = Some("high".into());
+        assert!(has(
+            &ClaudeAdapter.args(&cfg, &plain_req()),
+            ["--effort", "high"]
+        ));
+
+        let mut cfg = AgentConfig {
+            kind: AgentKind::Codex,
+            ..AgentConfig::default()
+        };
+        let plain = CodexAdapter.args(&cfg, &plain_req());
+        assert!(!plain.iter().any(|s| s.contains("model_reasoning_effort")));
+        cfg.effort = Some("low".into());
+        assert!(has(
+            &CodexAdapter.args(&cfg, &plain_req()),
+            ["-c", "model_reasoning_effort=\"low\""]
+        ));
+    }
+
+    struct NoEffort;
+    impl Adapter for NoEffort {
+        fn args(&self, _: &AgentConfig, _: &Request) -> Vec<String> {
+            Vec::new()
+        }
+        fn push(&self, _: &mut Collector, _: &Value) {}
+        fn feed(&self, _: &Value) -> Vec<String> {
+            Vec::new()
+        }
+        fn parse(&self, _: &str, _: bool) -> Result<AgentResult> {
+            Ok(AgentResult::default())
+        }
+    }
+
+    #[test]
+    fn an_adapter_without_effort_gets_a_note_only_when_effort_is_set() {
+        let mut cfg = AgentConfig::default();
+        assert_eq!(effort_note(&NoEffort, &cfg), None);
+        cfg.effort = Some("high".into());
+        let note = effort_note(&NoEffort, &cfg).unwrap();
+        assert!(note.contains("ignored"));
+        assert_eq!(effort_note(&ClaudeAdapter, &cfg), None);
     }
 
     #[test]

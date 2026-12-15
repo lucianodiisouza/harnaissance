@@ -316,6 +316,25 @@ Two roles are built in:
 
 From Review you can also send the card back with a comment; the agent continues on the same branch. On the command line: `harn run --agent web "task"`.
 
+### Effort and the catalog
+
+`effort` (`low`, `medium` or `high`) sets reasoning effort in `[agent]` or in a profile, which overrides `[agent]`. harn passes it in the CLI's own way: `--effort <level>` for Claude, `-c model_reasoning_effort="<level>"` for Codex. An adapter with no such setting ignores it, and the run log gets one `note` event saying so.
+
+```toml
+[agent]
+effort = "medium"
+
+[agents.hard]
+effort = "high"
+```
+
+The catalog (`harn::catalog::detect`) lists, for each agent CLI, whether it is on PATH, its `--version`, whether it is logged in (`null` when the CLI has no status command that is free of side effects), its models and its effort levels. It only runs `--version` and a status subcommand; it never starts an agent session. `[catalog.<kind>] models = [...]` replaces the built-in model list for `claude` or `codex`:
+
+```toml
+[catalog.codex]
+models = ["gpt-5-codex"]
+```
+
 ## Products with several repos
 
 A product that spans several repositories (an API, a web app, a shared library) is a **group**: a name, the projects in it, and optionally a `root` folder above them. A project is in at most one group. Create one, or move a project in or out, from a project's menu in the sidebar; groups are listed by `GET /api/groups`, each with its member projects and its spend over 24 hours. Removing a group only clears the membership: the projects and their cards stay.
