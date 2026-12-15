@@ -315,6 +315,7 @@ mod tests {
                 hash: "x".into(),
                 bytes: 0,
                 lines: 6,
+                terms: Vec::new(),
                 symbols: vec![
                     Symbol {
                         kind: "fn".into(),
