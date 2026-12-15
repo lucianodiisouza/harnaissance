@@ -74,3 +74,11 @@ CREATE TABLE IF NOT EXISTS spend (
 );
 
 CREATE INDEX IF NOT EXISTS spend_ts_idx ON spend (ts);
+
+-- Server-wide API keys for AI providers (openrouter, anthropic, openai,
+-- google). `set_at` is milliseconds since the epoch.
+CREATE TABLE IF NOT EXISTS provider_keys (
+    id     TEXT PRIMARY KEY,
+    key    TEXT NOT NULL,
+    set_at BIGINT NOT NULL
+);

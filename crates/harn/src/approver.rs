@@ -20,8 +20,6 @@ const MODEL: &str = "typesafe/jev-1.13";
 const TIMEOUT: Duration = Duration::from_secs(8);
 /// How much of the task text is sent.
 const MAX_TASK_CHARS: usize = 2000;
-/// File in harn's home holding the OpenRouter key (never inside a repo).
-const KEY_FILE: &str = "openrouter.key";
 
 /// A normalized tool call.
 #[derive(Debug, Clone)]
@@ -94,7 +92,9 @@ impl Settings {
         let key = std::env::var("OPENROUTER_API_KEY")
             .ok()
             .filter(|k| !k.trim().is_empty())
-            .or_else(|| key_from_file(&crate::projects::home()));
+            .or_else(|| {
+                crate::projects::Registry::new(crate::projects::home()).provider_key("openrouter")
+            });
         Self {
             threshold,
             api_key: key,
@@ -105,12 +105,6 @@ impl Settings {
             timeout: TIMEOUT,
         }
     }
-}
-
-fn key_from_file(home: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(home.join(KEY_FILE)).ok()?;
-    let key = text.trim();
-    (!key.is_empty()).then(|| key.to_string())
 }
 
 /// Judges one tool call: deny list first, then Jev.
@@ -786,10 +780,11 @@ mod tests {
     }
 
     #[test]
-    fn the_key_file_is_read_from_the_home() {
+    fn the_key_comes_from_the_provider_registry() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(key_from_file(dir.path()), None);
-        std::fs::write(dir.path().join(KEY_FILE), " sk-x\n").unwrap();
-        assert_eq!(key_from_file(dir.path()).as_deref(), Some("sk-x"));
+        let reg = crate::projects::Registry::new(dir.path().to_path_buf());
+        assert_eq!(reg.provider_key("openrouter"), None);
+        std::fs::write(dir.path().join("openrouter.key"), " sk-x\n").unwrap();
+        assert_eq!(reg.provider_key("openrouter").as_deref(), Some("sk-x"));
     }
 }

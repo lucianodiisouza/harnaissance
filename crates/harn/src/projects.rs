@@ -871,15 +871,140 @@ impl Registry {
         }
     }
 
+    fn provider_key_path(&self, id: &str) -> PathBuf {
+        self.home.join("providers").join(format!("{id}.key"))
+    }
+
+    /// The stored key for a provider, if any. For OpenRouter an old
+    /// `openrouter.key` in harn's home is copied to `providers/` on first
+    /// read (the old file stays).
+    pub fn provider_key(&self, id: &str) -> Option<String> {
+        crate::providers::get(id)?;
+        match &self.backend {
+            Backend::File => {
+                let path = self.provider_key_path(id);
+                if id == "openrouter" && !path.exists() {
+                    let old = std::fs::read_to_string(self.home.join("openrouter.key")).ok()?;
+                    let key = old.trim();
+                    if key.is_empty() {
+                        return None;
+                    }
+                    let _ = std::fs::create_dir_all(path.parent()?);
+                    let _ = crate::auth::write_private(&path, key);
+                    return Some(key.to_string());
+                }
+                let key = std::fs::read_to_string(path).ok()?;
+                let key = key.trim();
+                (!key.is_empty()).then(|| key.to_string())
+            }
+            Backend::Postgres(client) => {
+                let row = client
+                    .lock()
+                    .unwrap()
+                    .query_opt("SELECT key FROM provider_keys WHERE id = $1", &[&id])
+                    .ok()??;
+                Some(row.get::<_, String>(0)).filter(|k| !k.is_empty())
+            }
+        }
+    }
+
+    /// Stores a provider's key. Unknown ids and empty keys are rejected.
+    pub fn set_provider_key(&self, id: &str, key: &str) -> Result<()> {
+        let key = crate::providers::validate(id, key)?;
+        match &self.backend {
+            Backend::File => {
+                let path = self.provider_key_path(id);
+                std::fs::create_dir_all(path.parent().context("no parent dir")?)?;
+                crate::auth::write_private(&path, &key)
+            }
+            Backend::Postgres(client) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                client.lock().unwrap().execute(
+                    "INSERT INTO provider_keys (id, key, set_at) VALUES ($1, $2, $3) \
+                     ON CONFLICT (id) DO UPDATE SET key = $2, set_at = $3",
+                    &[&id, &key, &now],
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Removes a provider's key. For OpenRouter the old `openrouter.key` is
+    /// removed too, or it would come back through the migration.
+    pub fn clear_provider_key(&self, id: &str) -> Result<()> {
+        if crate::providers::get(id).is_none() {
+            bail!("unknown provider: {id}");
+        }
+        match &self.backend {
+            Backend::File => {
+                let mut paths = vec![self.provider_key_path(id)];
+                if id == "openrouter" {
+                    paths.push(self.home.join("openrouter.key"));
+                }
+                for p in paths {
+                    match std::fs::remove_file(&p) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e).with_context(|| p.display().to_string()),
+                    }
+                }
+                Ok(())
+            }
+            Backend::Postgres(client) => {
+                client
+                    .lock()
+                    .unwrap()
+                    .execute("DELETE FROM provider_keys WHERE id = $1", &[&id])?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Which providers have a key, never the key itself.
+    pub fn provider_status(&self) -> Vec<crate::providers::Status> {
+        crate::providers::PROVIDERS
+            .iter()
+            .map(|p| {
+                let set = self.provider_key(p.id).is_some();
+                let set_at = if !set {
+                    None
+                } else {
+                    match &self.backend {
+                        Backend::File => std::fs::metadata(self.provider_key_path(p.id))
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis() as u64),
+                        Backend::Postgres(client) => client
+                            .lock()
+                            .unwrap()
+                            .query_opt("SELECT set_at FROM provider_keys WHERE id = $1", &[&p.id])
+                            .ok()
+                            .flatten()
+                            .map(|r| r.get::<_, i64>(0) as u64),
+                    }
+                };
+                crate::providers::Status {
+                    id: p.id.into(),
+                    name: p.name.into(),
+                    set,
+                    set_at,
+                }
+            })
+            .collect()
+    }
+
     /// Test-only: clears every row so a run starts from a clean slate in a
     /// test database that persists data between `cargo test` invocations.
     #[cfg(test)]
     fn clear_postgres_for_test(&self) -> Result<()> {
         if let Backend::Postgres(client) = &self.backend {
-            client
-                .lock()
-                .unwrap()
-                .batch_execute("TRUNCATE groups, projects, settings, spend CASCADE")?;
+            client.lock().unwrap().batch_execute(
+                "TRUNCATE groups, projects, settings, spend, provider_keys CASCADE",
+            )?;
         }
         Ok(())
     }
@@ -905,6 +1030,52 @@ pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_keys_set_status_and_clear() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Registry::new(home.path().to_path_buf());
+        assert!(reg.provider_status().iter().all(|s| !s.set));
+        assert!(reg.set_provider_key("nope", "k").is_err());
+        assert!(reg.set_provider_key("openai", "  ").is_err());
+        assert!(reg.clear_provider_key("nope").is_err());
+        reg.set_provider_key("openai", " sk-1\n").unwrap();
+        assert_eq!(reg.provider_key("openai").as_deref(), Some("sk-1"));
+        assert_eq!(reg.provider_key("google"), None);
+        let status = reg.provider_status();
+        let openai = status.iter().find(|s| s.id == "openai").unwrap();
+        assert!(openai.set && openai.set_at.is_some());
+        assert!(!serde_json::to_string(&status).unwrap().contains("sk-1"));
+        reg.clear_provider_key("openai").unwrap();
+        assert_eq!(reg.provider_key("openai"), None);
+        reg.clear_provider_key("openai").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provider_key_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let reg = Registry::new(home.path().to_path_buf());
+        reg.set_provider_key("anthropic", "k").unwrap();
+        let mode = std::fs::metadata(home.path().join("providers/anthropic.key"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn the_old_openrouter_key_file_is_migrated() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("openrouter.key"), " sk-old\n").unwrap();
+        let reg = Registry::new(home.path().to_path_buf());
+        assert_eq!(reg.provider_key("openrouter").as_deref(), Some("sk-old"));
+        assert!(home.path().join("providers/openrouter.key").exists());
+        assert!(home.path().join("openrouter.key").exists());
+        reg.set_provider_key("openrouter", "sk-new").unwrap();
+        assert_eq!(reg.provider_key("openrouter").as_deref(), Some("sk-new"));
+    }
 
     #[test]
     fn adds_lists_and_removes_projects() {

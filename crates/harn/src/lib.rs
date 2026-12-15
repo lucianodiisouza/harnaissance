@@ -30,6 +30,7 @@ pub mod oidc;
 pub mod planner;
 pub mod power;
 pub mod projects;
+pub mod providers;
 pub mod push;
 pub mod remote;
 pub mod retrieve;
