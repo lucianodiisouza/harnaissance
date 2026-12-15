@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{bail, Context, Result};
 
-use crate::config::EnvConfig;
+use crate::config::{DevContainer, EnvConfig};
 
 /// A running container for one card.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -29,6 +29,8 @@ pub struct Compose {
 /// Label on every card container, valued with the container's name, so the
 /// server can find leftovers after a restart.
 pub const CARD_LABEL: &str = "harn.card";
+/// Label holding the project key, to list a project's containers.
+pub const PROJECT_LABEL: &str = "harn.project";
 /// Label holding the card's compose project, if it has one.
 pub const COMPOSE_LABEL: &str = "harn.compose";
 
@@ -125,6 +127,28 @@ pub fn start(
     name: &str,
     workdir: &Path,
 ) -> Result<Container> {
+    let image = match resolve_image(env, workdir, project)? {
+        Image::Name(n) => n,
+        Image::Build {
+            tag,
+            dockerfile,
+            context,
+        } => {
+            let out = Command::new("docker")
+                .args(build_args(&tag, &dockerfile, &context))
+                .stdin(Stdio::null())
+                .output()
+                .context("failed to start `docker`; is it installed and on PATH?")?;
+            if !out.status.success() {
+                bail!(
+                    "could not build `{}`: {}",
+                    dockerfile.display(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            tag
+        }
+    };
     quiet(&["rm".into(), "-f".into(), name.into()]);
     let compose = match &env.services {
         Some(f) => {
@@ -149,36 +173,10 @@ pub fn start(
         }
         None => None,
     };
-    let wd = workdir.display().to_string();
-    let mut run: Vec<String> = vec![
-        "run".into(),
-        "-d".into(),
-        "--name".into(),
-        name.into(),
-        "--label".into(),
-        format!("{CARD_LABEL}={name}"),
-    ];
-    if let Some(c) = &compose {
-        run.extend([
-            "--label".into(),
-            format!("{COMPOSE_LABEL}={}", c.project),
-            "--network".into(),
-            format!("{}_default", c.project),
-        ]);
-    }
-    run.extend(["-v".into(), format!("{wd}:{wd}")]);
+    let run = run_args(env, &image, project, name, workdir, compose.as_ref());
     for dir in &env.cache {
-        let vol = cache_volume(project, dir);
-        quiet(&["volume".into(), "create".into(), vol.clone()]);
-        run.extend(["-v".into(), format!("{vol}:{dir}")]);
+        quiet(&["volume".into(), "create".into(), cache_volume(project, dir)]);
     }
-    run.extend([
-        "-w".into(),
-        wd,
-        env.image.clone(),
-        "sleep".into(),
-        "infinity".into(),
-    ]);
     let out = Command::new("docker")
         .args(&run)
         .stdin(Stdio::null())
@@ -190,7 +188,7 @@ pub fn start(
         }
         bail!(
             "could not start container from `{}`: {}",
-            env.image,
+            image,
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
@@ -199,6 +197,163 @@ pub fn start(
         workdir: workdir.to_path_buf(),
         compose,
     })
+}
+
+/// Where the container's image comes from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Image {
+    Name(String),
+    /// Built from a devcontainer's Dockerfile.
+    Build {
+        tag: String,
+        dockerfile: PathBuf,
+        context: PathBuf,
+    },
+}
+
+/// Drops `//` and `/* */` comments from JSON with comments, keeping strings.
+fn strip_jsonc(s: &str) -> String {
+    let mut out = String::new();
+    let mut it = s.chars().peekable();
+    let mut in_str = false;
+    while let Some(c) = it.next() {
+        if in_str {
+            out.push(c);
+            if c == '\\' {
+                out.extend(it.next());
+            } else if c == '"' {
+                in_str = false;
+            }
+        } else if c == '"' {
+            in_str = true;
+            out.push(c);
+        } else if c == '/' && it.peek() == Some(&'/') {
+            while it.peek().is_some_and(|&n| n != '\n') {
+                it.next();
+            }
+        } else if c == '/' && it.peek() == Some(&'*') {
+            it.next();
+            while let Some(n) = it.next() {
+                if n == '*' && it.peek() == Some(&'/') {
+                    it.next();
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The image for `env`: its `image`, else the devcontainer's `image` or
+/// `build.dockerfile`, looked up under `root` (the card's worktree).
+pub fn resolve_image(env: &EnvConfig, root: &Path, project: &str) -> Result<Image> {
+    if let Some(i) = env.image.as_deref().filter(|i| !i.trim().is_empty()) {
+        return Ok(Image::Name(i.to_string()));
+    }
+    let rel = match &env.devcontainer {
+        Some(DevContainer::Path(p)) if !p.trim().is_empty() => p.as_str(),
+        _ => ".devcontainer/devcontainer.json",
+    };
+    let file = root.join(rel);
+    let text = std::fs::read_to_string(&file)
+        .with_context(|| format!("[env] has no image and {} cannot be read", file.display()))?;
+    let v: serde_json::Value = serde_json::from_str(&strip_jsonc(&text))
+        .with_context(|| format!("{} is not valid JSON", file.display()))?;
+    if let Some(i) = v["image"].as_str() {
+        return Ok(Image::Name(i.to_string()));
+    }
+    let dir = file.parent().unwrap_or(root);
+    match v["build"]["dockerfile"].as_str() {
+        Some(d) => Ok(Image::Build {
+            tag: format!("harn-devcontainer-{}", safe(project)),
+            dockerfile: dir.join(d),
+            context: dir.join(v["build"]["context"].as_str().unwrap_or(".")),
+        }),
+        None => bail!(
+            "{} has neither `image` nor `build.dockerfile`",
+            file.display()
+        ),
+    }
+}
+
+/// `docker build -t <tag> -f <dockerfile> <context>`, without `docker`.
+pub fn build_args(tag: &str, dockerfile: &Path, context: &Path) -> Vec<String> {
+    vec![
+        "build".into(),
+        "-t".into(),
+        tag.into(),
+        "-f".into(),
+        dockerfile.display().to_string(),
+        context.display().to_string(),
+    ]
+}
+
+/// The `docker run` arguments for a card's container: labelled, with the
+/// worktree mounted at the same path and the project's cache volumes.
+pub fn run_args(
+    env: &EnvConfig,
+    image: &str,
+    project: &str,
+    name: &str,
+    workdir: &Path,
+    compose: Option<&Compose>,
+) -> Vec<String> {
+    let wd = workdir.display().to_string();
+    let mut run: Vec<String> = vec![
+        "run".into(),
+        "-d".into(),
+        "--name".into(),
+        name.into(),
+        "--label".into(),
+        format!("{CARD_LABEL}={name}"),
+        "--label".into(),
+        format!("{PROJECT_LABEL}={}", safe(project)),
+    ];
+    if let Some(c) = compose {
+        run.extend([
+            "--label".into(),
+            format!("{COMPOSE_LABEL}={}", c.project),
+            "--network".into(),
+            format!("{}_default", c.project),
+        ]);
+    }
+    run.extend(["-v".into(), format!("{wd}:{wd}")]);
+    for dir in &env.cache {
+        run.extend(["-v".into(), format!("{}:{dir}", cache_volume(project, dir))]);
+    }
+    run.extend([
+        "-w".into(),
+        wd,
+        image.into(),
+        "sleep".into(),
+        "infinity".into(),
+    ]);
+    run
+}
+
+/// Names of the containers labelled for `project`, running or not. Empty
+/// when docker is unavailable.
+pub fn list_for_project(project: &str) -> Vec<String> {
+    let Ok(out) = Command::new("docker")
+        .args(["ps", "-a", "--filter"])
+        .arg(format!("label={PROJECT_LABEL}={}", safe(project)))
+        .args(["--format", "{{.Names}}"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect()
 }
 
 /// The `docker` arguments that run `program args...` in the container, in
@@ -383,6 +538,92 @@ mod tests {
                 ("harn-a".to_string(), "harn-p-a".to_string()),
                 ("harn-b".to_string(), String::new())
             ]
+        );
+    }
+
+    fn env(image: Option<&str>, dev: Option<DevContainer>) -> EnvConfig {
+        EnvConfig {
+            image: image.map(String::from),
+            devcontainer: dev,
+            services: None,
+            cache: vec!["/root/.cargo/registry".into()],
+        }
+    }
+
+    #[test]
+    fn run_args_mount_the_worktree_label_and_share_the_project_cache() {
+        let a = run_args(
+            &env(Some("img:1"), None),
+            "img:1",
+            "My App",
+            "harn-harn-fix",
+            Path::new("/w/fix"),
+            None,
+        );
+        let s = a.join(" ");
+        assert!(s.contains("--name harn-harn-fix"), "{s}");
+        assert!(s.contains("--label harn.card=harn-harn-fix"), "{s}");
+        assert!(s.contains("--label harn.project=my-app"), "{s}");
+        assert!(s.contains("-v /w/fix:/w/fix"), "{s}");
+        assert!(
+            s.contains("-v harn-cache-my-app-root--cargo-registry:/root/.cargo/registry"),
+            "{s}"
+        );
+        assert!(s.ends_with("-w /w/fix img:1 sleep infinity"), "{s}");
+        // Another card of the project mounts the same cache volume.
+        assert_eq!(
+            cache_volume("My App", "/root/.cargo/registry"),
+            cache_volume("my-app", "/root/.cargo/registry")
+        );
+    }
+
+    #[test]
+    fn names_follow_project_and_card() {
+        assert_eq!(project_key(Path::new("/code/My App")), "my-app");
+        assert_eq!(compose_project("app", "harn/fix-it"), "harn-app-fix-it");
+    }
+
+    #[test]
+    fn the_image_wins_then_the_devcontainer_decides() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        assert_eq!(
+            resolve_image(&env(Some("a:1"), Some(DevContainer::Enabled(true))), r, "p").unwrap(),
+            Image::Name("a:1".into())
+        );
+        assert!(resolve_image(&env(None, Some(DevContainer::Enabled(true))), r, "p").is_err());
+        std::fs::create_dir(r.join(".devcontainer")).unwrap();
+        std::fs::write(
+            r.join(".devcontainer/devcontainer.json"),
+            "{\n // base\n \"image\": \"rust:1 // not a comment\" /* x */\n}",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_image(&env(None, Some(DevContainer::Enabled(true))), r, "p").unwrap(),
+            Image::Name("rust:1 // not a comment".into())
+        );
+        std::fs::write(
+            r.join("alt.json"),
+            "{\"build\": {\"dockerfile\": \"Dockerfile\", \"context\": \"..\"}}",
+        )
+        .unwrap();
+        let got = resolve_image(
+            &env(None, Some(DevContainer::Path("alt.json".into()))),
+            r,
+            "My P",
+        )
+        .unwrap();
+        assert_eq!(
+            got,
+            Image::Build {
+                tag: "harn-devcontainer-my-p".into(),
+                dockerfile: r.join("Dockerfile"),
+                context: r.join(".."),
+            }
+        );
+        assert_eq!(
+            build_args("t", Path::new("/d/F"), Path::new("/d")),
+            ["build", "-t", "t", "-f", "/d/F", "/d"]
         );
     }
 }
