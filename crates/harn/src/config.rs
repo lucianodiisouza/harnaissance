@@ -100,6 +100,14 @@ fn check_effort(field: &str, v: &Option<String>) -> Result<()> {
 pub struct EnvConfig {
     /// The docker image.
     pub image: String,
+    /// A compose file (relative to the repo) with service containers
+    /// (postgres, redis...), brought up per card on its own network.
+    #[serde(default)]
+    pub services: Option<String>,
+    /// Absolute container dirs (dependency caches) backed by a volume shared
+    /// by the project's cards.
+    #[serde(default)]
+    pub cache: Vec<String>,
 }
 
 /// Tool rules allowed from the board, kept out of the versioned harn.toml:

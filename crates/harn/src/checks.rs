@@ -219,6 +219,7 @@ mod tests {
         let c = Container {
             name: "harn-x".into(),
             workdir: "/w/x".into(),
+            ..Default::default()
         };
         let (program, args) = check_command("cargo test", Some(&c));
         assert_eq!(program, "docker");

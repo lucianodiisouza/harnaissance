@@ -18,6 +18,7 @@ use crate::agent;
 use crate::assistant::{self, Action, Sessions};
 use crate::board::{self, Board, ChatEntry, Column, Kind, Source, Task};
 use crate::config::{self, Config};
+use crate::container;
 use crate::deploy;
 use crate::errlog;
 use crate::gh;
@@ -391,7 +392,8 @@ impl App {
     /// Tasks left in Running by a previous server go to Failed.
     pub fn recover(&self) -> Result<()> {
         let _g = self.lock.lock().unwrap();
-        for p in self.reg.list()? {
+        let projects = self.reg.list()?;
+        for p in projects.iter().cloned() {
             let board = Board::open(&p.path);
             // Cards from before card numbers get theirs.
             board.backfill()?;
@@ -452,6 +454,7 @@ impl App {
                 }
             }
         }
+        remove_orphan_containers(&projects);
         Ok(())
     }
 
@@ -3693,6 +3696,9 @@ impl App {
             return Err(conflict("the task is running"));
         }
         if t.column != Column::Done {
+            if let Some(b) = &t.branch {
+                release_card_of(&p, b);
+            }
             clear_branch(&p, &mut t)?;
         }
         board.delete(id)?;
@@ -3927,6 +3933,7 @@ impl App {
             (p, branch, cfg)
         };
         let landed = land::land(&p.path, &branch, &cfg.checks)?;
+        release_card(&p, &cfg, &branch);
         let head = landed.head.clone();
         let short = head[..head.len().min(10)].to_string();
 
@@ -4437,6 +4444,9 @@ impl App {
         if !matches!(t.column, Column::Review | Column::Failed) {
             return Err(conflict("only tasks in review or failed can be discarded"));
         }
+        if let Some(b) = &t.branch {
+            release_card_of(&p, b);
+        }
         clear_branch(&p, &mut t)?;
         t.column = Column::Backlog;
         t.order = board.next_order(Column::Backlog)?;
@@ -4513,6 +4523,50 @@ fn post_run(board: &Board, id: &str, author: &str, log_path: &Path, log: Option<
     }
 }
 
+/// Removes the card's container and compose project when the project uses
+/// `[env]`. A failure is logged, never raised.
+fn release_card(p: &Project, cfg: &Config, branch: &str) {
+    if cfg.env.is_some() {
+        container::remove_card(&container::project_key(&p.path), branch);
+    }
+}
+
+fn release_card_of(p: &Project, branch: &str) {
+    match Config::load(&p.path) {
+        Ok(cfg) => release_card(p, &cfg, branch),
+        Err(e) => errlog::error("container", "cleanup failed", &format!("{branch}: {e:#}")),
+    }
+}
+
+/// Removes containers labelled as a card's whose card no longer exists or
+/// is Done.
+fn remove_orphan_containers(projects: &[Project]) {
+    if !projects
+        .iter()
+        .any(|p| Config::load(&p.path).is_ok_and(|c| c.env.is_some()))
+    {
+        return;
+    }
+    let mut live: HashSet<String> = HashSet::new();
+    for p in projects {
+        let Ok(tasks) = Board::open(&p.path).list() else {
+            return;
+        };
+        for t in tasks {
+            if t.column != Column::Done {
+                if let Some(b) = &t.branch {
+                    live.insert(container::name_for(b));
+                }
+            }
+        }
+    }
+    for (name, compose) in container::labelled() {
+        if !live.contains(&name) {
+            container::remove_labelled(&name, &compose);
+        }
+    }
+}
+
 /// Removes the task's worktree and branch, if any, keeping its run history.
 fn clear_branch(p: &Project, t: &mut Task) -> Result<()> {
     if let Some(wt) = t.worktree.take() {
@@ -4535,6 +4589,9 @@ fn clear_branch(p: &Project, t: &mut Task) -> Result<()> {
 /// worktree, moves it to Done, and tells the conversation.
 fn complete_via_pr(p: &Project, board: &Board, t: &mut Task) -> Result<()> {
     let url = t.pr_url.clone().unwrap_or_default();
+    if let Some(b) = &t.branch {
+        release_card_of(p, b);
+    }
     clear_branch(p, t)?;
     t.column = Column::Done;
     t.order = board.next_order(Column::Done)?;

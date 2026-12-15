@@ -1222,6 +1222,7 @@ mod tests {
         cfg.container = Some(crate::container::Container {
             name: "harn-x".into(),
             workdir: "/w/x".into(),
+            ..Default::default()
         });
         let inner = claude_args(&cfg, &plain_req());
         let (program, args) = agent_command(&cfg, &plain_req());
@@ -1243,6 +1244,7 @@ mod tests {
         cfg.container = Some(crate::container::Container {
             name: "harn-x".into(),
             workdir: "/w/x".into(),
+            ..Default::default()
         });
         assert!(!sandbox_on(&cfg));
         assert!(!claude_args(&cfg, &plain_req()).contains(&"--settings".to_string()));

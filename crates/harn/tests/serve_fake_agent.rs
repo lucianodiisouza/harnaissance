@@ -2026,3 +2026,118 @@ fn allow_on_a_running_card_saves_the_rule_and_leaves_it_running() {
     std::fs::write(d.path().join("go"), "").unwrap();
     wait_until(&app, &card, |t| t["column"] != "running");
 }
+
+/// A repo with `[env]` (services + cache) and a fake `docker` that runs
+/// `exec`s on the host and logs every other call (all its arguments).
+fn docker_repo() -> (tempfile::TempDir, std::path::PathBuf, std::sync::Arc<App>) {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let agent = d.path().join("fake-agent");
+    std::fs::write(
+        &agent,
+        format!("#!/bin/sh\necho fixed > done.txt\necho '{RESULT}'\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let log = d.path().join("docker.log");
+    let bin = d.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(
+        bin.join("docker"),
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = exec ]; then\n  shift\n  while [ $# -gt 0 ]; do\n    \
+             case \"$1\" in\n      -w) cd \"$2\" || exit 1; shift 2 ;;\n      -e) export \"$2\"; shift 2 ;;\n      \
+             *) break ;;\n    esac\n  done\n  shift\n  exec \"$@\"\nfi\necho \"$*\" >> '{}'\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("docker"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    // SAFETY: only these docker tests read a fake docker from PATH.
+    unsafe {
+        std::env::set_var(
+            "PATH",
+            format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+        )
+    };
+    std::fs::write(repo.join("compose.yml"), "services: {}\n").unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = [\"grep -q fixed done.txt\"]\nfixes = []\n[review]\nenabled = false\n\
+             [agent]\ncommand = \"{}\"\n[env]\nimage = \"img:1\"\nservices = \"compose.yml\"\n\
+             cache = [\"/cache\"]\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    (d, log, app)
+}
+
+#[test]
+fn landing_or_discarding_a_card_removes_its_container_and_compose_project() {
+    let (d, log, app) = docker_repo();
+    let _keep = &d;
+    let first = new_card(&app, "first card", "ready");
+    app.tick().unwrap();
+    wait_until(&app, &first, |t| t["column"] == "review");
+    let started = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        started.contains("compose -p harn-repo-first-card -f"),
+        "{started}"
+    );
+    assert!(started.contains("up -d --wait"), "{started}");
+    assert!(
+        started.contains("--network harn-repo-first-card_default"),
+        "{started}"
+    );
+    assert!(
+        started.contains("harn-cache-repo-cache:/cache"),
+        "{started}"
+    );
+
+    // The run's own teardown is behind us: what follows is the land's.
+    std::fs::write(&log, "").unwrap();
+    call(&app, Method::Post, &format!("{first}/merge"), json!(null));
+    let landed = std::fs::read_to_string(&log).unwrap();
+    assert!(landed.contains("rm -f harn-harn-first-card"), "{landed}");
+    assert!(
+        landed.contains("compose -p harn-repo-first-card down -v"),
+        "{landed}"
+    );
+    assert!(!landed.contains("volume rm"), "{landed}");
+
+    let second = new_card(&app, "second card", "ready");
+    app.tick().unwrap();
+    wait_until(&app, &second, |t| t["column"] == "review");
+    std::fs::write(&log, "").unwrap();
+    call(
+        &app,
+        Method::Post,
+        &format!("{second}/discard"),
+        json!(null),
+    );
+    let discarded = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        discarded.contains("rm -f harn-harn-second-card"),
+        "{discarded}"
+    );
+    assert!(
+        discarded.contains("compose -p harn-repo-second-card down -v"),
+        "{discarded}"
+    );
+    assert!(!discarded.contains("volume rm"), "{discarded}");
+}
