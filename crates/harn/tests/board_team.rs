@@ -266,3 +266,29 @@ fn the_project_sets_its_card_prefix() {
     k["prefix"] = json!("no-dash");
     assert_eq!(code(&e.app, Method::Put, url, k), 400);
 }
+
+#[test]
+fn ready_cards_naming_the_same_file_do_not_run_together() {
+    let e = setup("");
+    std::fs::create_dir_all(e.repo.join("src")).unwrap();
+    std::fs::write(e.repo.join("src/shared.rs"), "fn x() {}\n").unwrap();
+    git(&e.repo, "git add -A && git commit -qm shared");
+    call(
+        &e.app,
+        Method::Put,
+        "/api/settings",
+        json!({ "maxParallel": 2, "dailyBudgetUsd": 0 }),
+    );
+    let a = card(
+        &e.app,
+        json!({ "column": "ready", "body": "Edit src/shared.rs", "priority": 0 }),
+    );
+    let b = card(
+        &e.app,
+        json!({ "column": "ready", "body": "Also edit src/shared.rs" }),
+    );
+    assert_eq!(a["touches"], json!(["src/shared.rs"]));
+    assert_eq!(b["touches"], json!(["src/shared.rs"]));
+    assert_eq!(e.app.tick().unwrap(), 1, "the second card is held");
+    assert_eq!(get(&e.app, &b["id"])["column"], "ready");
+}

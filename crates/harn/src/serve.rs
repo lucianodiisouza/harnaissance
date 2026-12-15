@@ -1563,6 +1563,7 @@ impl App {
                     t.column = Column::Ready;
                     t.order = board.next_order(Column::Ready).unwrap_or(t.order);
                 }
+                fill_touches(&p.path, &mut t);
                 let mut order = t.order;
                 let mut subs = Vec::new();
                 let created_ids: Vec<String> =
@@ -1584,6 +1585,7 @@ impl App {
                     st.priority = t.priority;
                     st.depends_on = depends_on[i].clone();
                     st.touches = sub.touches.clone();
+                    fill_touches(&target.path, &mut st);
                     if sboard.save(&mut st).is_ok() {
                         let _ = sboard.post(
                             &st.id,
@@ -3580,6 +3582,7 @@ impl App {
             check_depends_on(&self.group_tasks(&t.project)?, &t.id, &b.depends_on)?;
             t.depends_on = b.depends_on;
         }
+        fill_touches(&p.path, &mut t);
         board.save(&mut t)?;
         board.post(&t.id, &ChatEntry::new("you", "message", t.prompt()))?;
         Ok(json!(t))
@@ -3684,6 +3687,7 @@ impl App {
         if let Some(o) = b.order {
             t.order = o;
         }
+        fill_touches(&p.path, &mut t);
         board.save(&mut t)?;
         close_epics(&board);
         Ok(json!(board.get(id)?.unwrap_or(t)))
@@ -5048,6 +5052,14 @@ fn join_notes(old: Option<String>, new: &str) -> String {
     }
 }
 
+/// A card in Ready with no `touches` gets the files `predict::touches` finds
+/// in its text. Touches set by the planner or a person are never replaced.
+fn fill_touches(root: &Path, t: &mut Task) {
+    if t.column == Column::Ready && !t.is_epic() && t.touches.is_empty() {
+        t.touches = crate::predict::touches(root, &t.title, &t.body);
+    }
+}
+
 /// Back to Ready, first among its priority, with `notes` for the agent: as
 /// feedback when its branch is still there to continue on, else added to the
 /// task's details for a fresh start.
@@ -5491,6 +5503,39 @@ mod tests {
         );
         assert_eq!(picked.len(), 1);
         assert_eq!(picked[0].1.id, free_task.id);
+    }
+
+    #[test]
+    fn a_ready_card_naming_a_file_gets_touches_and_two_are_not_picked_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("crates/harn/src");
+        std::fs::create_dir_all(&f).unwrap();
+        std::fs::write(f.join("serve.rs"), "x\n").unwrap();
+        let mk = |n: &str, o: f64| {
+            let mut t = Task::new(
+                "p",
+                n,
+                "Change crates/harn/src/serve.rs to do it",
+                Column::Ready,
+                o,
+            );
+            fill_touches(dir.path(), &mut t);
+            t
+        };
+        let (a, b) = (mk("a", 1.0), mk("b", 2.0));
+        assert_eq!(a.touches, vec!["crates/harn/src/serve.rs"]);
+        let mut preset = Task::new("p", "c", "crates/harn/src/serve.rs", Column::Ready, 3.0);
+        preset.touches = vec!["web".into()];
+        fill_touches(dir.path(), &mut preset);
+        assert_eq!(preset.touches, vec!["web"]);
+        let picked = pick_ready(
+            vec![((), a), ((), b)],
+            &HashSet::new(),
+            2,
+            &mut Vec::new(),
+            |_| false,
+        );
+        assert_eq!(picked.len(), 1);
     }
 
     #[test]
