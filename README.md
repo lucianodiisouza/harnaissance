@@ -314,6 +314,23 @@ Out of scope, on purpose:
 - No group-wide merge or pull request: merge each card from its project.
 - A card cannot move to another project; create it again where it belongs.
 
+## The approver (Jev)
+
+By default a tool call that no allow rule covers is refused: nobody is there to approve it. With `approver = "jev"` in `[agent]` (or in one `[agents.<name>]` profile, which overrides the base), harn asks [Jev](https://typesafe.ai), TypeSafe AI's classifier, before refusing. It is off unless you turn it on, and works with Claude Code runs (it is a `PermissionRequest` hook that points at harn itself, merged into the same `--settings` as the sandbox).
+
+- **What is sent, and to whom.** For each shell command that would be refused: the command, the project's directory path, and the card's title with about 500 characters of its spec. The request goes to Jev through OpenRouter (`openrouter.ai`). Tool output, file contents and the conversation are never sent.
+- **The deny list runs first and never leaves the machine.** Commands that use `sudo`, a shell (`sh -c`, `bash`), `eval`, cloud and deploy tools (`terraform`, `kubectl`, `aws`, ...), `git push`, `rm -rf` and the like, or command substitution, are refused without a request.
+- **The threshold.** Jev scores each command from 0 to 1 on whether it is `reversible` and whether it serves the task. The call is approved only when every score is at least `approver_threshold` (default `0.9`). An error, a timeout (8 s) or a malformed reply refuses.
+- **How to opt in.** Set `approver = "jev"` and put an OpenRouter key in the `OPENROUTER_API_KEY` environment variable of the process that runs harn, or in the file `openrouter.key` in harn's home folder. The key is never read from harn.toml and harn never writes it anywhere.
+- **Cost.** About US$0.00002 per judged call.
+- **What you see.** Every decision (command, scores, verdict, latency, cost) is an `approver` event in the run log. A refused call shows on the card under "Blocked by permissions" as `Jev: reversible 0.45 · serves_task 0.09`, `blocked by harn's deny list` or `Jev unavailable`; approved calls are listed in a note below.
+
+```toml
+[agent]
+approver = "jev"
+approver_threshold = 0.9
+```
+
 ## Security
 
 `harn serve` can run agents with this machine's Claude login, git push keys and any configured API keys, so anyone who can send it a request controls them. With authentication off (the default, `[auth] mode = "off"` in settings), it relies on two guards:
