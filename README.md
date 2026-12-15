@@ -122,6 +122,17 @@ Builds or updates a hash index of the repository at `.harn/index.json`: for ever
 
 It also renders a compact markdown map from that index to `.harn/index.md`, one line per file (path, line count and symbols, test helpers under `mod tests` dropped, capped at 40 symbols). `harn run` regenerates this map for the task's worktree before the first attempt and includes it in the context pack right after the rules files, so the agent stops exploring the repo with `cat`, `ls` and `grep` to find things the map already shows.
 
+### Retrieval
+
+`harn run` also puts the code most related to the card's text in the context pack, after the files the task names and before shared blocks. It ranks the files of the index by BM25 on the terms stored in `.harn/index.json` (no embeddings, no network), and packs the matching symbols of each (or the head of the file when none match), each wrapped as `<file path="...">` with a `[retrieved: matches ...]` line. Files already in the pack are not repeated. The run log's `run_start` event has a `retrieved` list with each slice's `path`, `symbol`, `score`, matched terms (`why`) and `bytes`. If the index cannot be built, nothing is retrieved and the run goes on.
+
+```toml
+[retrieval]
+enabled = true     # false: the pack is the same as without retrieval
+max_bytes = 24576  # total size of the retrieved slices
+max_files = 8
+```
+
 ## Board (`harn serve` + `web/`)
 
 The web app is where you organize and run the work. `harn serve` manages several projects (git repositories); each has its own kanban board, and an "All projects" board shows every card together.

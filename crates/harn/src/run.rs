@@ -220,11 +220,26 @@ pub fn run_observed(
         .unwrap_or_default();
     let shared = reg.map(|r| shared_context(r, &root)).unwrap_or_default();
     let memory = crate::memory::render(&root, context::MAX_MEMORY_BYTES);
-    let ctx = context::build_full(&wt.path, task, &skills, &shared, memory.as_deref());
+    let ctx = context::build_retrieving(
+        &wt.path,
+        task,
+        &skills,
+        &shared,
+        memory.as_deref(),
+        Some(&cfg.retrieval),
+    );
     eprintln!("harn: branch {} in {}", wt.branch, wt.path.display());
     if !ctx.files.is_empty() {
         let names: Vec<String> = ctx.files.iter().map(|p| p.display().to_string()).collect();
         eprintln!("harn: context {}", names.join(", "));
+    }
+    if !ctx.retrieved.is_empty() {
+        let names: Vec<String> = ctx
+            .retrieved
+            .iter()
+            .map(|r| format!("{} ({})", r.path.display(), r.why))
+            .collect();
+        eprintln!("harn: retrieved {}", names.join(", "));
     }
     if !ctx.shared.is_empty() {
         eprintln!("harn: shared context {}", ctx.shared.join(", "));
@@ -253,6 +268,7 @@ pub fn run_observed(
             "continued": existing.is_some(),
             "context_files": ctx.files,
             "shared_context_files": ctx.shared,
+            "retrieved": ctx.retrieved,
             "context_bytes": ctx.text.len(),
             "index_md_bytes": map_bytes,
             "checks": cfg.checks,
