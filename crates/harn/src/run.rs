@@ -7,7 +7,7 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::agent::{self, ToolCall, Usage};
+use crate::agent::{self, Cancel, ToolCall, Usage};
 use crate::board::{Column, Task};
 use crate::checks;
 use crate::config::Config;
@@ -30,6 +30,8 @@ pub enum Status {
     Failed,
     /// The agent itself reported an error (not logged in, crashed…).
     AgentError,
+    /// A person stopped the run; the work stays as it was.
+    Stopped,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -181,7 +183,7 @@ fn read_decisions(path: &Path) -> Vec<serde_json::Value> {
 /// Runs `task` in the repo containing `cwd`. `base` is the revision the task
 /// branch starts from (defaults to HEAD when `None`). Progress goes to stderr.
 pub fn run(cwd: &Path, task: &str, cfg: &Config, base: Option<&str>) -> Result<Summary> {
-    run_observed(cwd, task, cfg, base, None, None, None, &mut |_| {})
+    run_observed(cwd, task, cfg, base, None, None, None, None, &mut |_| {})
 }
 
 /// Like [`run`], calling `on_start` once the branch and run log exist, so a
@@ -200,6 +202,7 @@ pub fn run_observed(
     existing: Option<&git::Worktree>,
     reg: Option<&Registry>,
     card: Option<&Task>,
+    cancel: Option<&Cancel>,
     on_start: &mut dyn FnMut(&Started),
 ) -> Result<Summary> {
     let made;
@@ -430,13 +433,19 @@ pub fn run_observed(
         };
         // The feed goes to stderr and, line by line, to the run log, so a
         // dashboard can follow the run while it happens.
-        let res = agent::run(&wt.path, &agent_cfg, &req, &mut |line| {
-            eprintln!("{line}");
-            let _ = log.event(
-                "feed",
-                &json!({ "attempt": attempt, "role": role_name, "line": line.trim_start() }),
-            );
-        })?;
+        let res = agent::run_cancel(
+            &wt.path,
+            &agent_cfg,
+            &req,
+            &mut |line| {
+                eprintln!("{line}");
+                let _ = log.event(
+                    "feed",
+                    &json!({ "attempt": attempt, "role": role_name, "line": line.trim_start() }),
+                );
+            },
+            cancel,
+        )?;
         for d in read_decisions(&approver_log) {
             let mut d = d;
             d["attempt"] = json!(attempt);
@@ -448,6 +457,15 @@ pub fn run_observed(
         summary.tools.extend(res.tools.iter().cloned());
         if res.session_id.is_some() {
             session = res.session_id.clone();
+        }
+        if stopped(cancel) {
+            summary.status = Status::Stopped;
+            summary.error = Some(STOPPED.into());
+            log.event(
+                "attempt",
+                &json!({ "n": attempt, "agent": res, "checks": [] }),
+            )?;
+            break;
         }
         if res.is_error {
             summary.status = Status::AgentError;
@@ -463,7 +481,16 @@ pub fn run_observed(
 
         let fixes = checks::run_fixes(&wt.path, &cfg.fixes, container.as_ref())?;
         eprintln!("harn: attempt {attempt}: checking");
-        let results = checks::run_all(&wt.path, &cfg.checks, container.as_ref())?;
+        let results = checks::run_all_cancel(&wt.path, &cfg.checks, container.as_ref(), cancel)?;
+        if stopped(cancel) {
+            summary.status = Status::Stopped;
+            summary.error = Some(STOPPED.into());
+            log.event(
+                "attempt",
+                &json!({ "n": attempt, "agent": res, "fixes": fixes, "checks": results, "passed": false, "commit": null }),
+            )?;
+            break;
+        }
         let passed = results.iter().all(|r| r.ok);
         let mut commit = None;
         if passed && git::has_changes(&wt.path)? {
@@ -485,6 +512,11 @@ pub fn run_observed(
             break;
         }
         if passed {
+            if stopped(cancel) {
+                summary.status = Status::Stopped;
+                summary.error = Some(STOPPED.into());
+                break;
+            }
             if let Some(vcfg) = &verify_cfg {
                 if over_budget(cfg, summary.cost_usd) {
                     summary.status = Status::Passed;
@@ -575,8 +607,21 @@ pub fn run_observed(
             if let Some(m) = rc.model {
                 rcfg.agent.model = Some(m);
             }
-            let (verdict, rres) =
-                review(&wt, task, cfg, &rcfg, &ctx.text, review_rounds, &mut log)?;
+            let (verdict, rres) = review(
+                &wt,
+                task,
+                cfg,
+                &rcfg,
+                &ctx.text,
+                review_rounds,
+                &mut log,
+                cancel,
+            )?;
+            if stopped(cancel) {
+                summary.status = Status::Stopped;
+                summary.error = Some(STOPPED.into());
+                break;
+            }
             summary.usage.add(&rres.usage);
             summary.cost_usd += rres.total_cost_usd;
             summary.tools.extend(rres.tools.iter().cloned());
@@ -688,7 +733,15 @@ pub fn review_feedback_prompt(comments: &[String]) -> String {
     )
 }
 
+/// The error a stopped run reports.
+pub const STOPPED: &str = "stopped by you";
+
+fn stopped(cancel: Option<&Cancel>) -> bool {
+    cancel.is_some_and(Cancel::is_set)
+}
+
 /// Runs the reviewer agent once on the worktree and logs a `review` event.
+#[allow(clippy::too_many_arguments)]
 fn review(
     wt: &git::Worktree,
     task: &str,
@@ -697,6 +750,7 @@ fn review(
     ctx: &str,
     round: u32,
     log: &mut RunLog,
+    cancel: Option<&Cancel>,
 ) -> Result<(ReviewOutcome, agent::AgentResult)> {
     let role = &cfg.review.agent;
     let system = review_system_prompt(rcfg, task, &wt.base, ctx);
@@ -706,13 +760,19 @@ fn review(
         resume: None,
         approver: None,
     };
-    let res = agent::run(&wt.path, &rcfg.agent, &req, &mut |line| {
-        eprintln!("{line}");
-        let _ = log.event(
-            "feed",
-            &json!({ "round": round, "role": role, "line": line.trim_start() }),
-        );
-    })?;
+    let res = agent::run_cancel(
+        &wt.path,
+        &rcfg.agent,
+        &req,
+        &mut |line| {
+            eprintln!("{line}");
+            let _ = log.event(
+                "feed",
+                &json!({ "round": round, "role": role, "line": line.trim_start() }),
+            );
+        },
+        cancel,
+    )?;
     let (verdict, comments) = if res.is_error {
         (
             Verdict::Unknown,
@@ -767,6 +827,7 @@ pub fn render(s: &Summary) -> String {
         Status::Passed => "passed",
         Status::Failed => "failed",
         Status::AgentError => "agent error",
+        Status::Stopped => "stopped",
     };
     let mut out = format!(
         "status:   {status}\nattempts: {}\ntokens:   {} (in {}, out {}, cache write {}, cache read {})\ncost:     ${:.4}\nbranch:   {}\nworktree: {}\n",
