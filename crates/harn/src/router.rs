@@ -25,7 +25,7 @@ pub fn pick(cfg: &Config, repo_root: &Path, task: &str) -> Option<String> {
 
 /// A small hand-rolled glob matcher: `*` matches anything but `/` within a
 /// segment, `**` matches any number of segments (including none).
-fn glob_match(pattern: &str, path: &str) -> bool {
+pub(crate) fn glob_match(pattern: &str, path: &str) -> bool {
     let pat: Vec<&str> = pattern.split('/').collect();
     let p: Vec<&str> = path.split('/').collect();
     match_segments(&pat, &p)

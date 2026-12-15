@@ -39,7 +39,7 @@ pub struct Choice {
     pub reason: String,
 }
 
-const LONG_BODY: usize = 4000;
+pub(crate) const LONG_BODY: usize = 4000;
 
 /// The model for `role` on `task`, on the 1-based `attempt` of this run.
 /// `cfg` is the config the agent runs with (the role's, for the reviewer).
@@ -113,7 +113,7 @@ fn implementer_tier(task: &Task, attempt: u32) -> (Tier, String) {
 }
 
 /// A path-like word: has a `/`, or a short alphabetic extension.
-fn path_words(text: &str) -> Vec<String> {
+pub(crate) fn path_words(text: &str) -> Vec<String> {
     text.split_whitespace()
         .filter_map(|w| {
             let w = w.trim_matches(|c: char| "`'\"()[]{}<>,;:!?*".contains(c));
@@ -132,11 +132,15 @@ fn path_words(text: &str) -> Vec<String> {
 }
 
 fn docs_only(task: &Task) -> bool {
-    let title = task.title.trim().to_lowercase();
-    if title.starts_with("doc") {
+    docs_text(&task.title, &task.body)
+}
+
+/// A docs-only card, from its title and body.
+pub(crate) fn docs_text(title: &str, body: &str) -> bool {
+    if title.trim().to_lowercase().starts_with("doc") {
         return true;
     }
-    let files = path_words(&format!("{}\n{}", task.title, task.body));
+    let files = path_words(&format!("{title}\n{body}"));
     !files.is_empty()
         && files
             .iter()
@@ -144,7 +148,7 @@ fn docs_only(task: &Task) -> bool {
 }
 
 /// How many distinct top-level folders the checklist items name.
-fn checklist_folders(body: &str) -> usize {
+pub(crate) fn checklist_folders(body: &str) -> usize {
     let mut folders: Vec<String> = Vec::new();
     for line in body.lines() {
         let l = line.trim_start();
