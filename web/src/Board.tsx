@@ -287,7 +287,7 @@ export function Board({
       </div>
 
       {view === "team" ? (
-        <Team tasks={data} prefixes={prefixes} names={all ? names : null} agents={agents} />
+        <Team project={project} tasks={data} prefixes={prefixes} names={all ? names : null} agents={agents} />
       ) : (
         <>
           <div className="filter-bar">
@@ -540,6 +540,11 @@ function Card({
               {running && <Pulse />}
               {t.agent}
             </Tag>
+          </Hint>
+        )}
+        {t.routes && t.routes.length > 0 && (
+          <Hint text={`Ran on route ${t.routes[t.routes.length - 1].route}`}>
+            <Tag tone="neutral">{t.routes[t.routes.length - 1].route}</Tag>
           </Hint>
         )}
         {t.source.kind !== "local" &&

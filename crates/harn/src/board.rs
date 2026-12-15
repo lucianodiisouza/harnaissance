@@ -186,6 +186,9 @@ pub struct RouteRecord {
     pub role: String,
     pub route: String,
     pub reason: String,
+    /// What the role's calls cost in that run.
+    #[serde(default)]
+    pub cost_usd: f64,
 }
 
 /// Records kept on a card: the newest ones.
@@ -674,6 +677,7 @@ mod tests {
             role: role.into(),
             route: route.into(),
             reason: String::new(),
+            cost_usd: 0.0,
         };
         t.record_route(rec("r1", "implementer", "a"));
         t.record_route(rec("r1", "reviewer", "b"));

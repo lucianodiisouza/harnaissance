@@ -993,6 +993,16 @@ function Details({
           <dt>Updated</dt>
           <dd>{ago(t.updatedAt)}</dd>
         </div>
+        {[...new Map((t.routes ?? []).map((r) => [r.role, r])).values()].map((r) => (
+          <div key={r.role}>
+            <dt>Route · {r.role}</dt>
+            <dd title={r.reason}>
+              {r.route}
+              {r.costUsd > 0 && ` · ${usd(r.costUsd)}`}
+              {r.reason && <span className="muted small"> {r.reason}</span>}
+            </dd>
+          </div>
+        ))}
       </dl>
       {t.branch && (
         <p className="muted small">
