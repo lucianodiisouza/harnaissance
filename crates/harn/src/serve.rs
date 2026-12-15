@@ -30,6 +30,7 @@ use crate::projects::{AuthMode, Project, Registry, Settings};
 use crate::remote;
 use crate::run::{self, Status};
 use crate::runs;
+use crate::secrets;
 use crate::update;
 use crate::verify;
 
@@ -2103,6 +2104,42 @@ impl App {
                 state.held = false;
                 deploy::save_state(&p.path, &state)?;
                 Ok(self.deploy_state(&p, true))
+            }
+            (Get, ["api", "projects", id, "secrets"]) => {
+                let p = self.project(id)?;
+                Ok(json!({ "environments": self.reg.secret_environments(&p.id)? }))
+            }
+            (Put, ["api", "projects", id, "secrets", env, name]) => {
+                let p = self.project(id)?;
+                #[derive(Deserialize)]
+                struct ValueBody {
+                    value: String,
+                }
+                let v: ValueBody = serde_json::from_str(body)
+                    .map_err(|_| bad("body must be {\"value\": \"...\"}"))?;
+                secrets::validate_env(env).map_err(|e| bad(format!("{e:#}")))?;
+                secrets::validate_name(name).map_err(|e| bad(format!("{e:#}")))?;
+                secrets::validate_value(&v.value).map_err(|e| bad(format!("{e:#}")))?;
+                self.reg
+                    .set_secret(&p.id, env, name, &v.value)
+                    .map_err(|e| bad(format!("{e:#}")))?;
+                Ok(json!({ "ok": true }))
+            }
+            (Delete, ["api", "projects", id, "secrets", env, name]) => {
+                let p = self.project(id)?;
+                if self.reg.delete_secret(&p.id, env, name)? {
+                    Ok(json!({ "ok": true }))
+                } else {
+                    Err(not_found())
+                }
+            }
+            (Delete, ["api", "projects", id, "secrets", env]) => {
+                let p = self.project(id)?;
+                if self.reg.delete_environment(&p.id, env)? {
+                    Ok(json!({ "ok": true }))
+                } else {
+                    Err(not_found())
+                }
             }
             (Get, ["api", "projects", id, "knobs"]) => {
                 let p = self.project(id)?;

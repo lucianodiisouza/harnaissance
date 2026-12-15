@@ -82,3 +82,14 @@ CREATE TABLE IF NOT EXISTS provider_keys (
     key    TEXT NOT NULL,
     set_at BIGINT NOT NULL
 );
+
+-- Per-project environment secrets (staging, production, ...). Values are only
+-- read for the deploy and verify commands; listings carry names and set_at.
+CREATE TABLE IF NOT EXISTS project_secrets (
+    project_id TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+    env        TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    value      TEXT NOT NULL,
+    set_at     BIGINT NOT NULL,
+    PRIMARY KEY (project_id, env, name)
+);
