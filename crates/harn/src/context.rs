@@ -27,6 +27,19 @@ pub const MAX_MAP_BYTES: usize = 32 * 1024;
 /// The project memory block gets half of the map's budget.
 pub const MAX_MEMORY_BYTES: usize = MAX_MAP_BYTES / 2;
 
+/// The project brief is cut at this size.
+pub const MAX_BRIEF_BYTES: usize = 16 * 1024;
+
+/// The brief's text, read from `root`, or `None` when the path is unsafe or
+/// the file is missing or blank. Cut to [`MAX_BRIEF_BYTES`].
+pub fn read_brief(root: &Path, rel: &str) -> Option<String> {
+    if !crate::config::valid_brief_path(rel) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&std::fs::read(root.join(rel)).ok()?).into_owned();
+    (!text.trim().is_empty()).then(|| truncate(text, MAX_BRIEF_BYTES))
+}
+
 #[derive(Debug, Default)]
 pub struct Context {
     /// Repo-relative paths included, in order.
@@ -81,20 +94,36 @@ pub fn build_full(
     shared: &[(String, String)],
     memory: Option<&str>,
 ) -> Context {
-    build_retrieving(dir, task, extra, shared, memory, None)
+    build_brief(dir, task, extra, shared, memory, None)
 }
 
-/// Like [`build_full`], then adding the best-ranked slices of the repository
+/// Like [`build_full`], adding the project brief (the repo-relative path
+/// `brief`, read from `dir`) right after the rules files, before the repo
+/// map. A missing or blank file adds nothing. It is cut to
+/// [`MAX_BRIEF_BYTES`].
+pub fn build_brief(
+    dir: &Path,
+    task: &str,
+    extra: &[String],
+    shared: &[(String, String)],
+    memory: Option<&str>,
+    brief: Option<&str>,
+) -> Context {
+    build_retrieving(dir, task, extra, shared, memory, brief, None)
+}
+
+/// Like [`build_brief`], then adding the best-ranked slices of the repository
 /// (see [`crate::retrieve`]) after the mentioned files and before the shared
 /// blocks, within `retrieval.max_files` and `retrieval.max_bytes`. Files
 /// already in the pack are not repeated. `None` or a disabled config gives
-/// the same pack as [`build_full`]; any failure means no retrieval.
+/// the same pack as [`build_brief`]; any failure means no retrieval.
 pub fn build_retrieving(
     dir: &Path,
     task: &str,
     extra: &[String],
     shared: &[(String, String)],
     memory: Option<&str>,
+    brief: Option<&str>,
     retrieval: Option<&RetrievalConfig>,
 ) -> Context {
     let retrieval = retrieval.filter(|r| r.enabled);
@@ -103,6 +132,13 @@ pub fn build_retrieving(
         .map(PathBuf::from)
         .filter(|p| dir.join(p).is_file())
         .collect();
+    let brief_path = brief
+        .filter(|b| crate::config::valid_brief_path(b))
+        .map(PathBuf::from)
+        .filter(|p| !paths.contains(p) && read_brief(dir, &p.to_string_lossy()).is_some());
+    if let Some(b) = &brief_path {
+        paths.push(b.clone());
+    }
     let map_path = PathBuf::from(REPO_MAP_FILE);
     if dir.join(&map_path).is_file() && !paths.contains(&map_path) {
         paths.push(map_path.clone());
@@ -149,6 +185,8 @@ pub fn build_retrieving(
         };
         let max_bytes = if rel == map_path {
             MAX_MAP_BYTES
+        } else if Some(&rel) == brief_path.as_ref() {
+            MAX_BRIEF_BYTES
         } else {
             MAX_FILE_BYTES
         };
@@ -549,7 +587,7 @@ mod tests {
     }
 
     fn retrieving(d: &Path, task: &str, cfg: &RetrievalConfig) -> Context {
-        build_retrieving(d, task, &[], &[], None, Some(cfg))
+        build_retrieving(d, task, &[], &[], None, None, Some(cfg))
     }
 
     #[test]
@@ -614,5 +652,51 @@ mod tests {
 
         let ctx = build(d.path(), "edit Cargo.toml");
         assert!(ctx.text.contains("[package]"));
+    }
+
+    #[test]
+    fn the_brief_sits_after_the_rules_and_before_the_map() {
+        let d = fixture();
+        std::fs::create_dir_all(d.path().join(".harn")).unwrap();
+        std::fs::create_dir_all(d.path().join("docs")).unwrap();
+        std::fs::write(d.path().join(REPO_MAP_FILE), "- map").unwrap();
+        std::fs::write(d.path().join("docs/brief.md"), "Hosting: Vercel").unwrap();
+        let ctx = build_brief(d.path(), "t", &[], &[], None, Some("docs/brief.md"));
+        let at = |n: &str| ctx.text.find(n).unwrap();
+        assert!(
+            at("CLAUDE.md") < at("docs/brief.md") && at("docs/brief.md") < at(".harn/index.md")
+        );
+        assert!(ctx.text.contains("Hosting: Vercel"));
+        assert!(ctx.files.contains(&PathBuf::from("docs/brief.md")));
+    }
+
+    #[test]
+    fn a_missing_blank_or_unsafe_brief_adds_nothing() {
+        let d = fixture();
+        let plain = build_brief(d.path(), "t", &[], &[], None, None).text;
+        assert_eq!(
+            build_brief(d.path(), "t", &[], &[], None, Some("docs/brief.md")).text,
+            plain
+        );
+        std::fs::create_dir_all(d.path().join("docs")).unwrap();
+        std::fs::write(d.path().join("docs/brief.md"), " \n").unwrap();
+        assert_eq!(
+            build_brief(d.path(), "t", &[], &[], None, Some("docs/brief.md")).text,
+            plain
+        );
+        assert_eq!(
+            build_brief(d.path(), "t", &[], &[], None, Some("../x.md")).text,
+            plain
+        );
+    }
+
+    #[test]
+    fn an_oversized_brief_is_truncated_and_the_path_is_configurable() {
+        let d = fixture();
+        std::fs::write(d.path().join("plan.md"), "x".repeat(MAX_BRIEF_BYTES * 2)).unwrap();
+        let ctx = build_brief(d.path(), "t", &[], &[], None, Some("plan.md"));
+        assert!(ctx.text.contains("truncated by harn"));
+        assert!(ctx.text.len() < MAX_BRIEF_BYTES + 1024);
+        assert!(ctx.files.contains(&PathBuf::from("plan.md")));
     }
 }

@@ -515,3 +515,36 @@ fn a_retry_after_failed_checks_runs_on_the_heavy_model_and_logs_why() {
         "heavy: attempt 2 failed checks"
     );
 }
+
+#[test]
+fn the_project_brief_reaches_the_agent_prompt() {
+    let d = setup(&format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_LOG\"\necho fixed > done.txt\necho '{RESULT}'\n"
+    ));
+    let repo = d.path().join("repo");
+    std::fs::create_dir_all(repo.join("docs")).unwrap();
+    std::fs::write(
+        repo.join("docs/brief.md"),
+        "Hosting is decided: zebra-cloud\n",
+    )
+    .unwrap();
+    sh(&repo, "git add -A && git commit -qm brief");
+    let log = d.path().join("agent.log");
+    let out = Command::new(env!("CARGO_BIN_EXE_harn"))
+        .args(["run", "make done.txt say fixed"])
+        .current_dir(&repo)
+        .env("FAKE_LOG", &log)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let prompt = std::fs::read_to_string(&log).unwrap();
+    assert!(prompt.contains("<file path=\"docs/brief.md\">"), "{prompt}");
+    assert!(
+        prompt.contains("Hosting is decided: zebra-cloud"),
+        "{prompt}"
+    );
+}

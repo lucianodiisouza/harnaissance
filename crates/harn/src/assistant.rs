@@ -416,7 +416,27 @@ fn one_line(s: &str, max: usize) -> String {
     }
 }
 
-pub fn system_prompt(project: &str, cfg: &Config, max_parallel: u32, snapshot: &str) -> String {
+pub fn system_prompt(
+    project: &str,
+    cfg: &Config,
+    max_parallel: u32,
+    snapshot: &str,
+    brief: Option<&str>,
+) -> String {
+    let brief = match brief.filter(|b| !b.trim().is_empty()) {
+        Some(b) => format!(
+            "The project brief ({}) holds what the person already decided:\n<brief>\n{}\n</brief>\n\
+             Check it before you ask anything: ask only about what it does not answer, never \
+             again about what it settles, and treat anything it marks as a placeholder as \
+             still open.\n",
+            cfg.brief,
+            b.trim_end()
+        ),
+        None => format!(
+            "There is no project brief yet (it would live at {}).\n",
+            cfg.brief
+        ),
+    };
     let checks: String = cfg.checks.iter().map(|c| format!("`{c}` ")).collect();
     let roles: String = if cfg.agents.is_empty() {
         "none".into()
@@ -477,7 +497,7 @@ pub fn system_prompt(project: &str, cfg: &Config, max_parallel: u32, snapshot: &
          (`kind: epic`, in Backlog) and its child cards with `parent` set to the epic's title, \
          ordering them with `dependsOn`. Never put one big spec in Ready. An epic never runs \
          and is never in Ready.\n\
-         {setup}\
+         {setup}{brief_block}\
          Only act when the person asks for it or agrees. Put new cards in Ready only when they \
          ask for the work to start. A card's title is one imperative line under 70 characters. \
          Its body is a full spec, because an agent works from it alone. {spec}\n\
@@ -490,12 +510,24 @@ pub fn system_prompt(project: &str, cfg: &Config, max_parallel: u32, snapshot: &
          The board now:{snapshot}",
         spec = crate::board::SPEC_FORMAT,
         setup = setup,
+        brief_block = brief,
         brief = cfg.brief,
     )
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_brief_is_in_the_prompt_only_when_there_is_one() {
+        let cfg = Config::default();
+        let with = system_prompt("p", &cfg, 1, "", Some("Hosting: Vercel"));
+        assert!(with.contains("Hosting: Vercel") && with.contains("docs/brief.md"));
+        assert!(with.contains("ask only about what it does not answer"));
+        let without = system_prompt("p", &cfg, 1, "", None);
+        assert!(without.contains("no project brief yet"));
+        assert_eq!(without, system_prompt("p", &cfg, 1, "", Some("  \n")));
+    }
+
     use super::*;
 
     #[test]
@@ -507,7 +539,7 @@ mod tests {
                 content: "# B".into()
             }]
         );
-        let p = system_prompt("p", &Config::default(), 1, "");
+        let p = system_prompt("p", &Config::default(), 1, "", None);
         assert!(p.contains("\"do\": \"brief\""), "{p}");
         assert!(p.contains("only after the person has confirmed a scope summary"));
         assert!(p.contains("Placeholders"));
@@ -527,9 +559,9 @@ mod tests {
     #[test]
     fn the_checks_setup_rule_appears_only_without_checks() {
         let mut cfg = Config::default();
-        assert!(!system_prompt("p", &cfg, 1, "").contains("checks setup card"));
+        assert!(!system_prompt("p", &cfg, 1, "", None).contains("checks setup card"));
         cfg.checks.clear();
-        let p = system_prompt("p", &cfg, 1, "");
+        let p = system_prompt("p", &cfg, 1, "", None);
         assert!(p.contains("checks setup card"), "{p}");
         assert!(p.contains("`dependsOn`"));
     }
@@ -565,7 +597,7 @@ mod tests {
 
     #[test]
     fn the_prompt_routes_product_requests() {
-        let p = system_prompt("p", &Config::default(), 2, "");
+        let p = system_prompt("p", &Config::default(), 2, "", None);
         assert!(p.contains("product-sized"));
         assert!(p.contains("`plan` action"));
         assert!(p.contains("kind: epic"));
@@ -575,7 +607,7 @@ mod tests {
 
     #[test]
     fn the_prompt_documents_ask() {
-        let p = system_prompt("p", &Config::default(), 2, "");
+        let p = system_prompt("p", &Config::default(), 2, "", None);
         assert!(p.contains("\"do\": \"ask\""));
         assert!(p.contains("confirm before creating cards"));
     }
@@ -657,7 +689,7 @@ mod tests {
 
     #[test]
     fn the_prompt_asks_for_full_specs() {
-        let p = system_prompt("p", &Config::default(), 2, "");
+        let p = system_prompt("p", &Config::default(), 2, "", None);
         assert!(p.contains("## Acceptance criteria"));
         assert!(p.contains("at most 8 cards"));
     }

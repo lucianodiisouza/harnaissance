@@ -2040,20 +2040,8 @@ impl App {
             d["summary"]["lastLine"].as_str().map(String::from)
         });
         let max = self.reg.settings()?.max_parallel;
-        let mut system = assistant::system_prompt(&p.name, &cfg, max, &snapshot);
-        match std::fs::read_to_string(p.path.join(&cfg.brief)) {
-            Ok(brief) if !brief.trim().is_empty() => {
-                system.push_str(&format!(
-                    "\n\nThe current project brief ({}):\n{}",
-                    cfg.brief,
-                    brief.trim()
-                ));
-            }
-            _ => system.push_str(&format!(
-                "\n\nThere is no project brief yet (it would live at {}).",
-                cfg.brief
-            )),
-        }
+        let brief = crate::context::read_brief(&p.path, &cfg.brief);
+        let system = assistant::system_prompt(&p.name, &cfg, max, &snapshot, brief.as_deref());
         let mut draft = agent::Draft::default();
         let mut on_event = |event: &Value| {
             self.note(&session.id, event);

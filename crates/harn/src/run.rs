@@ -129,6 +129,9 @@ pub fn system_prompt(branch: &str, cfg: &Config, ctx: &str) -> String {
          Do not commit, push or switch branches: harn runs the checks and commits when they pass.\n\
          The task is done when all of these commands succeed:\n{checks}\
          Keep changes minimal and focused on the task.\n\
+         The context may include the project brief: what the person already decided. Read it \
+         first; its decisions are settled, so do not contradict them or ask again about \
+         anything it answers. Anything it marks as a placeholder is still open.\n\
          Do not run that list yourself before stopping: harn runs it as soon as you stop \
          and sends you only the errors, and formatting is applied automatically. A quick \
          `cargo build` or one targeted test while you work is fine.\n\
@@ -307,6 +310,7 @@ pub fn run_observed(
         &skills,
         &shared,
         memory.as_deref(),
+        Some(&cfg.brief),
         Some(&cfg.retrieval),
     );
     eprintln!("harn: branch {} in {}", wt.branch, wt.path.display());
@@ -975,6 +979,12 @@ pub fn render(s: &Summary) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_prompt_says_to_read_the_brief_first() {
+        let p = system_prompt("harn/x", &Config::default(), "CTX");
+        assert!(p.contains("project brief") && p.contains("do not contradict"));
+    }
+
     use super::*;
 
     #[test]
