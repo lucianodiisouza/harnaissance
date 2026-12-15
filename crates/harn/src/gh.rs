@@ -56,6 +56,53 @@ fn pr_state_with(dir: &Path, cmd: &str, url: &str) -> Result<String> {
         .context("gh pr view: no state field")
 }
 
+/// An open GitHub issue, as `gh issue list` reports it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Issue {
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    pub url: String,
+}
+
+/// Open issues carrying `label`, at most 50.
+pub fn list_issues(dir: &Path, label: &str) -> Result<Vec<Issue>> {
+    list_issues_with(dir, "gh", label)
+}
+
+fn list_issues_with(dir: &Path, cmd: &str, label: &str) -> Result<Vec<Issue>> {
+    let out = run(
+        dir,
+        cmd,
+        &[
+            "issue",
+            "list",
+            "--label",
+            label,
+            "--state",
+            "open",
+            "--json",
+            "number,title,body,url",
+            "--limit",
+            "50",
+        ],
+    )?;
+    let v: Value = serde_json::from_str(&out).context("invalid gh issue list output")?;
+    let items = v.as_array().context("gh issue list: expected an array")?;
+    let s = |n: &Value, k: &str| n[k].as_str().unwrap_or("").to_string();
+    Ok(items
+        .iter()
+        .filter_map(|n| {
+            Some(Issue {
+                number: n["number"].as_u64()?,
+                title: s(n, "title"),
+                body: s(n, "body"),
+                url: s(n, "url"),
+            })
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,6 +160,44 @@ mod tests {
                 "does a thing",
                 "--head",
                 "harn/x"
+            ],
+        );
+    }
+
+    #[test]
+    fn list_issues_passes_the_label_and_parses_the_json() {
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("args.log");
+        let script = stub(
+            d.path(),
+            "fake-gh",
+            &log,
+            r#"[{"number":7,"title":"Fix it","body":null,"url":"https://github.com/a/b/issues/7"},{"title":"no number"}]"#,
+        );
+        let issues = list_issues_with(d.path(), &script.to_string_lossy(), "harn").unwrap();
+        assert_eq!(
+            issues,
+            vec![Issue {
+                number: 7,
+                title: "Fix it".into(),
+                body: String::new(),
+                url: "https://github.com/a/b/issues/7".into()
+            }]
+        );
+        let args = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            args.lines().collect::<Vec<_>>(),
+            [
+                "issue",
+                "list",
+                "--label",
+                "harn",
+                "--state",
+                "open",
+                "--json",
+                "number,title,body,url",
+                "--limit",
+                "50"
             ],
         );
     }

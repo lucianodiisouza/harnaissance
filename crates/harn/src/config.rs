@@ -72,6 +72,8 @@ pub struct Config {
     pub terminal: Option<String>,
     /// An issue tracker to import cards from. Absent means disabled.
     pub tracker: Option<Tracker>,
+    /// Where cards come from besides the board.
+    pub triggers: Triggers,
     /// The role this run plays, set by [`Config::for_agent`]; not read from the file.
     #[serde(skip)]
     pub role: Option<Role>,
@@ -573,6 +575,33 @@ pub struct Tracker {
     pub done_state: Option<String>,
 }
 
+/// `[triggers]`: sources that create Backlog cards on their own.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Triggers {
+    pub github: GithubTrigger,
+}
+
+/// `[triggers.github]`: open issues with `label` become Backlog cards,
+/// polled through `gh` (whatever it is logged into).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GithubTrigger {
+    /// The issue label to import. Empty means off.
+    pub label: String,
+    /// Seconds between polls.
+    pub poll_seconds: u64,
+}
+
+impl Default for GithubTrigger {
+    fn default() -> Self {
+        Self {
+            label: String::new(),
+            poll_seconds: 120,
+        }
+    }
+}
+
 /// Where the project brief lives unless `brief` says otherwise.
 pub const DEFAULT_BRIEF: &str = "docs/brief.md";
 
@@ -898,6 +927,7 @@ impl Default for Config {
             editor: None,
             terminal: None,
             tracker: None,
+            triggers: Triggers::default(),
             role: None,
             local_allow: BTreeMap::new(),
             brief: DEFAULT_BRIEF.into(),
@@ -1512,6 +1542,21 @@ pub fn allow_local(root: &Path, agent: Option<&str>, rule: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn github_trigger_parses_defaults_off_and_rejects_unknown_keys() {
+        let off = Config::parse("").unwrap().triggers.github;
+        assert_eq!(off.label, "");
+        assert_eq!(off.poll_seconds, 120);
+        let on = Config::parse("[triggers.github]\nlabel = \"harn\"\npoll_seconds = 30")
+            .unwrap()
+            .triggers
+            .github;
+        assert_eq!(on.label, "harn");
+        assert_eq!(on.poll_seconds, 30);
+        assert!(Config::parse("[triggers.github]\nlabell = \"x\"").is_err());
+        assert!(Config::parse("[triggers]\nslack = true").is_err());
+    }
+
     #[test]
     fn chat_ask_parses_each_value_and_defaults_to_auto() {
         assert_eq!(Config::default().chat.ask, AskMode::Auto);

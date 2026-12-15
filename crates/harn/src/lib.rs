@@ -52,6 +52,7 @@ pub mod slug;
 pub mod start;
 pub mod takeover;
 pub mod tracker;
+pub mod triggers;
 pub mod update;
 pub mod verify;
 pub mod versions;

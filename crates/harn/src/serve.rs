@@ -110,6 +110,8 @@ pub struct App {
     /// When `check_prs` last ran: it shells out to `gh`, so it does not run
     /// on every tick.
     pr_checked: Mutex<std::time::Instant>,
+    /// When each project's GitHub issues were last polled, by project id.
+    issues_checked: Mutex<HashMap<String, std::time::Instant>>,
     /// Outstanding GitHub OAuth `state` values, by value, to their expiry
     /// (epoch ms): CSRF protection for the login redirect, consumed once by
     /// the callback.
@@ -468,6 +470,7 @@ impl App {
                     .checked_sub(PR_CHECK_INTERVAL)
                     .unwrap_or_else(std::time::Instant::now),
             ),
+            issues_checked: Mutex::new(HashMap::new()),
             oauth_states: Mutex::new(HashMap::new()),
             github_client: Mutex::new(Arc::new(github::Http)),
             catalog: Mutex::new(detect_catalog()),
@@ -735,6 +738,7 @@ impl App {
             eprintln!("harn serve: filing error cards: {e:#}");
         }
         self.check_prs()?;
+        self.check_issues();
         self.cleanup_tick();
         self.relieve_disk();
         if self.hold()?.is_some() {
@@ -934,6 +938,68 @@ impl App {
             });
         }
         Ok(())
+    }
+
+    /// Polls each project's `[triggers.github]` label through `gh` and puts
+    /// issues not yet on the board into Backlog. A failure is logged, never
+    /// fatal.
+    fn check_issues(&self) {
+        let projects = match self.reg.list() {
+            Ok(p) => p,
+            Err(e) => {
+                errlog::error_of("triggers", &e);
+                return;
+            }
+        };
+        for p in projects {
+            let Ok(cfg) = Config::load(&p.path) else {
+                continue;
+            };
+            let gt = cfg.triggers.github;
+            let label = gt.label.trim();
+            if label.is_empty() {
+                continue;
+            }
+            {
+                let mut last = self.issues_checked.lock().unwrap();
+                let every = Duration::from_secs(gt.poll_seconds);
+                if last.get(&p.id).is_some_and(|t| t.elapsed() < every) {
+                    continue;
+                }
+                last.insert(p.id.clone(), std::time::Instant::now());
+            }
+            // `gh` is a network round trip: no lock while it runs.
+            let issues = match gh::list_issues(&p.path, label) {
+                Ok(i) => i,
+                Err(e) => {
+                    errlog::error_of("triggers", &e);
+                    continue;
+                }
+            };
+            let existing = match Board::open(&p.path).list() {
+                Ok(t) => t,
+                Err(e) => {
+                    errlog::error_of("triggers", &e);
+                    continue;
+                }
+            };
+            for i in crate::triggers::new_issues(issues, &existing) {
+                let (title, text, source) = crate::triggers::to_task_fields(&i);
+                let made = self.create_task(
+                    &json!({
+                        "project": p.id,
+                        "title": title,
+                        "body": text,
+                        "column": "backlog",
+                        "source": source,
+                    })
+                    .to_string(),
+                );
+                if let Err(Fail(_, msg)) = made {
+                    errlog::error("triggers", "could not create a card from an issue", &msg);
+                }
+            }
+        }
     }
 
     /// Checks every Review card with an open pull request and lands the
