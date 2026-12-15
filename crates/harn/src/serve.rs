@@ -1195,6 +1195,11 @@ impl App {
                 branch: branch.clone(),
                 base: base.clone(),
             }),
+            // The worktree was trimmed while the card sat idle: bring it back
+            // from the kept branch.
+            (Some(path), Some(branch), Some(base)) => git::repo_root(&p.path)
+                .ok()
+                .and_then(|root| crate::cleanup::restore(&root, path, branch, base)),
             _ => None,
         };
         let prompt = match (&task.feedback, &existing) {

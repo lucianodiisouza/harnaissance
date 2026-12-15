@@ -47,6 +47,8 @@ pub struct Config {
     /// Near the Claude plan's usage limit, hold new work and finish what is
     /// already running.
     pub limits: Limits,
+    /// When idle cards lose their build folders and worktrees.
+    pub cleanup: Cleanup,
     /// The project's own deploy command, run after a push.
     pub deploy: Deploy,
     /// When set, each card's agent and checks run in a container from this
@@ -411,6 +413,28 @@ impl Default for Limits {
     }
 }
 
+/// `[cleanup]`: how soon an idle card gives its disk back.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Cleanup {
+    /// A card idle in Review or Failed this long loses its build folders.
+    pub build_dirs_after_hours: u64,
+    /// A card idle this long loses its worktree (the branch stays).
+    pub worktree_after_days: u64,
+    /// Extra folder names to delete with the build folders.
+    pub build_dirs: Vec<String>,
+}
+
+impl Default for Cleanup {
+    fn default() -> Self {
+        Self {
+            build_dirs_after_hours: 6,
+            worktree_after_days: 3,
+            build_dirs: Vec::new(),
+        }
+    }
+}
+
 /// When the deploy starts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -753,6 +777,7 @@ impl Default for Config {
             models: ModelsConfig::default(),
             routing: RoutingConfig::default(),
             limits: Limits::default(),
+            cleanup: Cleanup::default(),
             deploy: Deploy::default(),
             env: None,
             editor: None,
@@ -1569,6 +1594,21 @@ provider = "openai"
         assert!(!c.limits.finish_mode);
         assert_eq!(c.limits.finish_threshold, 0.5);
         assert_eq!(c.limits.finish_min_minutes_to_reset, 15);
+    }
+
+    #[test]
+    fn cleanup_defaults_and_parsing() {
+        let c = Config::default();
+        assert_eq!(c.cleanup.build_dirs_after_hours, 6);
+        assert_eq!(c.cleanup.worktree_after_days, 3);
+        assert!(c.cleanup.build_dirs.is_empty());
+        let c = Config::parse(
+            "[cleanup]\nbuild_dirs_after_hours = 1\nworktree_after_days = 7\nbuild_dirs = [\"out\"]\n",
+        )
+        .unwrap();
+        assert_eq!(c.cleanup.build_dirs_after_hours, 1);
+        assert_eq!(c.cleanup.worktree_after_days, 7);
+        assert_eq!(c.cleanup.build_dirs, vec!["out".to_string()]);
     }
 
     #[test]

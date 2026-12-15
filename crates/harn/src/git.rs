@@ -47,7 +47,7 @@ pub fn resolve_rev(dir: &Path, rev: &str) -> Result<String> {
     .with_context(|| format!("unknown revision: {rev}"))
 }
 
-fn branch_exists(root: &Path, branch: &str) -> bool {
+pub fn branch_exists(root: &Path, branch: &str) -> bool {
     git(
         root,
         &[
@@ -108,6 +108,31 @@ pub fn remove_worktree(root: &Path, wt: &Worktree) -> Result<()> {
     let path_str = wt.path.to_str().context("worktree path is not UTF-8")?;
     git(root, &["worktree", "remove", "--force", path_str])?;
     git(root, &["branch", "-D", &wt.branch])?;
+    Ok(())
+}
+
+/// Puts a worktree back at `path` from an existing `branch` (no `-b`), after
+/// [`remove_worktree_keep_branch`] took it away.
+pub fn restore_worktree(root: &Path, path: &Path, branch: &str) -> Result<()> {
+    let _guard = WORKTREE_LOCK.lock().unwrap();
+    let path_str = path.to_str().context("worktree path is not UTF-8")?;
+    git(root, &["worktree", "prune"])?;
+    git(root, &["worktree", "add", "-q", path_str, branch])?;
+    Ok(())
+}
+
+/// Removes only the worktree, keeping its branch. Refuses when the tree has
+/// uncommitted changes.
+pub fn remove_worktree_keep_branch(root: &Path, path: &Path) -> Result<()> {
+    if path.exists() && has_changes(path)? {
+        bail!("{} has uncommitted changes", path.display());
+    }
+    let _guard = WORKTREE_LOCK.lock().unwrap();
+    let path_str = path.to_str().context("worktree path is not UTF-8")?;
+    if path.exists() {
+        git(root, &["worktree", "remove", "--force", path_str])?;
+    }
+    git(root, &["worktree", "prune"])?;
     Ok(())
 }
 
