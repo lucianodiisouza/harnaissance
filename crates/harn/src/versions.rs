@@ -545,6 +545,8 @@ mod tests {
             task: "do nothing".into(),
             checks: Some(vec!["true".into()]),
             memory: Vec::new(),
+            retrieval: None,
+            fixture: None,
         };
 
         let home = tempfile::tempdir().unwrap();

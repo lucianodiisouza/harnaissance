@@ -32,6 +32,36 @@ pub struct Case {
     /// memory, then as `name (no memory)` without it.
     #[serde(default)]
     pub memory: Vec<String>,
+    /// Overrides `[retrieval].enabled` for this case only, so one task can be
+    /// run with retrieval on and off.
+    #[serde(default)]
+    pub retrieval: Option<bool>,
+    /// A script, relative to the repo root, called as `sh <script> <dir>` to
+    /// write a project into an empty directory. The case then runs in a new
+    /// git repo made from it (under `.harn/fixtures/`) instead of this one,
+    /// and `base` is a revision of that repo (use `HEAD`).
+    #[serde(default)]
+    pub fixture: Option<String>,
+}
+
+/// Writes the fixture project with `script`, makes it a git repo with one
+/// commit and returns its path.
+fn make_fixture(root: &Path, script: &str, name: &str) -> Result<PathBuf> {
+    let dir = root.join(".harn").join("fixtures").join(format!(
+        "{}-{}",
+        crate::slug::slugify(name),
+        crate::runlog::now_ms()
+    ));
+    std::fs::create_dir_all(&dir).with_context(|| dir.display().to_string())?;
+    let status = std::process::Command::new("sh")
+        .arg(root.join(script))
+        .arg(&dir)
+        .status()
+        .with_context(|| format!("cannot run fixture script {script}"))?;
+    anyhow::ensure!(status.success(), "fixture script {script} failed");
+    git::init(&dir)?;
+    git::first_commit(&dir, "fixture")?;
+    Ok(dir)
 }
 
 /// Suffix of the report for a memory case's control run.
@@ -220,9 +250,17 @@ pub fn run_suite_routes(
             if let Some(checks) = &case.checks {
                 case_cfg.checks = checks.clone();
             }
+            if let Some(on) = case.retrieval {
+                case_cfg.retrieval.enabled = on;
+            }
             let _memory = lessons.map(|l| MemoryGuard::set(&root, l)).transpose()?;
+            // A fixture case runs in its own repo; its run logs stay there.
+            let work = match &case.fixture {
+                Some(script) => make_fixture(&root, script, &name)?,
+                None => cwd.to_path_buf(),
+            };
             let start = Instant::now();
-            let summary = run::run(cwd, &case.task, &case_cfg, Some(&case.base))?;
+            let summary = run::run(&work, &case.task, &case_cfg, Some(&case.base))?;
             let duration_ms = start.elapsed().as_millis();
             if !keep {
                 let wt = git::Worktree {
@@ -230,7 +268,7 @@ pub fn run_suite_routes(
                     branch: summary.branch.clone(),
                     base: summary.base.clone(),
                 };
-                git::remove_worktree(&root, &wt)?;
+                git::remove_worktree(&git::repo_root(&work)?, &wt)?;
             }
             let report = CaseReport {
                 name,
@@ -400,7 +438,46 @@ mod tests {
             task: "t".into(),
             checks: None,
             memory: vec![],
+            retrieval: None,
+            fixture: None,
         }
+    }
+
+    #[test]
+    fn retrieval_and_fixture_fields_are_optional_and_parsed() {
+        let cases = parse(
+            r#"
+[[case]]
+name = "a"
+base = "x"
+task = "t"
+
+[[case]]
+name = "b"
+base = "HEAD"
+task = "t"
+retrieval = false
+fixture = "evals/gen-large-repo.sh"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (cases[0].retrieval, cases[0].fixture.as_deref()),
+            (None, None)
+        );
+        assert_eq!(cases[1].retrieval, Some(false));
+        assert_eq!(cases[1].fixture.as_deref(), Some("evals/gen-large-repo.sh"));
+    }
+
+    #[test]
+    fn make_fixture_writes_a_repo_with_one_commit() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("gen.sh"), "echo hi > \"$1/f.txt\"\n").unwrap();
+        let dir = make_fixture(root.path(), "gen.sh", "My Case").unwrap();
+        assert!(dir.starts_with(root.path().join(".harn/fixtures")));
+        assert_eq!(std::fs::read_to_string(dir.join("f.txt")).unwrap(), "hi\n");
+        assert_eq!(git::git(&dir, &["ls-files"]).unwrap().trim(), "f.txt");
+        assert!(make_fixture(root.path(), "missing.sh", "x").is_err());
     }
 
     #[test]
