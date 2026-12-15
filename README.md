@@ -487,6 +487,23 @@ A version number means the daemon is reachable; harn runs this same command befo
 
 On a VPS, see [docs/deploying-vps.md](docs/deploying-vps.md#running-cards-in-containers).
 
+### Models by tier (`[models]`)
+
+Name up to three models and harn picks one per card and role, so cheap work does not run on the heaviest model:
+
+```toml
+[models]
+light = "haiku"
+standard = "sonnet"
+heavy = "opus"
+```
+
+- **Tiers.** `light`, `standard` and `heavy`. A tier left unset falls back to the next one up (light, then standard, then heavy); `heavy` has no fallback. With no `[models]` at all, nothing changes and `[agent] model` is used.
+- **Rules.** The planner runs on `light`, the reviewer on `standard`. The implementer runs on `standard`, except a card that only touches docs (a title starting with "doc", or only `.md` files and `docs/` paths) goes to `light`, and a long card (over 4000 characters) or a checklist naming files in three or more top-level folders goes to `heavy`.
+- **Escalation.** An implementer goes to `heavy` once a card has already run, or from the second attempt of a run, after the checks failed.
+- **Profile override.** A model that is fixed wins over any tier: an `[agents.<name>]` profile with its own `model`, or an agent a person chose for the card. The base `[agent] model` is then used.
+- **What you see.** The model used and the reason (`heavy: attempt 2 failed checks`) are in the run log, and the card's panel shows `Model <name>: <reason>`.
+
 ## Products with several repos
 
 A product that spans several repositories (an API, a web app, a shared library) is a **group**: a name, the projects in it, and optionally a `root` folder above them. A project is in at most one group. Create one, or move a project in or out, from a project's menu in the sidebar; groups are listed by `GET /api/groups`, each with its member projects and its spend over 24 hours. Removing a group only clears the membership: the projects and their cards stay.
