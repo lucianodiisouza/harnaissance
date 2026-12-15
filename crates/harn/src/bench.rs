@@ -204,6 +204,13 @@ pub fn resolve_suite(root: &Path, value: &str) -> PathBuf {
     }
 }
 
+/// The suite's name as recorded in results: the file stem.
+pub fn suite_name(path: &Path) -> String {
+    path.file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 /// Keeps only the cases named in `names`, in the order given; all when empty.
 pub fn filter<'a>(cases: &'a [Case], names: &[String]) -> Result<Vec<&'a Case>> {
     if names.is_empty() {
@@ -611,11 +618,38 @@ pub fn run_suite(
     cases: &[&Case],
     cfg: &Config,
 ) -> Result<BenchSummary> {
+    run_suite_capped(cwd, suite_name, cases, cfg, 0.0)
+}
+
+/// [`run_suite`] that stops before the next case once the cases so far cost
+/// `max_cost_usd` (0 means no cap), and records a `stopped` event saying why.
+pub fn run_suite_capped(
+    cwd: &Path,
+    suite_name: &str,
+    cases: &[&Case],
+    cfg: &Config,
+    max_cost_usd: f64,
+) -> Result<BenchSummary> {
     let root = git::repo_root(cwd)?;
     let mut log = RunLog::create_eval(&root)?;
     let version = harn_version();
-    let mut reports = Vec::new();
+    let mut reports: Vec<BenchReport> = Vec::new();
     for case in cases {
+        let spent: f64 = reports.iter().map(|r| r.cost_usd).sum();
+        if max_cost_usd > 0.0 && spent >= max_cost_usd {
+            let reason = format!(
+                "cost cap reached: ${spent:.2} spent, cap ${max_cost_usd:.2}; \
+                 {} of {} cases ran",
+                reports.len(),
+                cases.len()
+            );
+            eprintln!("harn: bench stopped: {reason}");
+            log.event(
+                "stopped",
+                &json!({ "suite": suite_name, "reason": reason, "cost_usd": spent }),
+            )?;
+            break;
+        }
         eprintln!("harn: bench case {}", case.name);
         let start = Instant::now();
         let outcome = match missing_requirement(case) {

@@ -13,6 +13,10 @@ use harn::serve::App;
 use serde_json::{json, Value};
 use tiny_http::Method;
 
+/// Tests that point the fake agent at their own `HARN_TEST_DIR` hold this for
+/// their whole run: the variable is process-wide.
+static TEST_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn sh(dir: &Path, cmd: &str) -> String {
     let out = Command::new("sh")
         .arg("-c")
@@ -503,7 +507,8 @@ fn planner_implementer_reviewer_and_change_request() {
         "git init -q -b main && git config user.email t@e.com && git config user.name t \
                && git config commit.gpgsign false && git add -A && git commit -qm init",
     );
-    // SAFETY: tests in this file do not read HARN_TEST_DIR concurrently.
+    // SAFETY: TEST_DIR_LOCK keeps the tests that use HARN_TEST_DIR apart.
+    let _env = TEST_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     unsafe { std::env::set_var("HARN_TEST_DIR", d.path()) };
 
     let app = App::new(d.path().join("home"));
@@ -2481,7 +2486,8 @@ fn a_landed_card_leaves_its_lessons_in_memory_once() {
         "git init -q -b main && git config user.email t@e.com && git config user.name t \
                && git config commit.gpgsign false && git add -A && git commit -qm init",
     );
-    // SAFETY: tests in this file do not read HARN_TEST_DIR concurrently.
+    // SAFETY: TEST_DIR_LOCK keeps the tests that use HARN_TEST_DIR apart.
+    let _env = TEST_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     unsafe { std::env::set_var("HARN_TEST_DIR", d.path()) };
     let app = App::new(d.path().join("home"));
     call(
