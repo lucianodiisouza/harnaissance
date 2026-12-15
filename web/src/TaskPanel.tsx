@@ -381,7 +381,7 @@ function Conversation({ t, entries, onSent }: { t: Task; entries: ChatEntry[] | 
         ))}
         {t.planning && <PlannerWorking id={t.id} />}
         {t.column === "running" && <LiveWorking t={t} />}
-        {t.hold && <ApprovalHold t={t} onChange={onSent} />}
+        {t.hold && t.column === "review" && <ApprovalHold t={t} onChange={onSent} />}
         {t.runs.length > 0 && <Blocked t={t} />}
       </Thread>
       {composer ? (
@@ -567,11 +567,6 @@ function approverLine(a: NonNullable<Denial["approver"]>): string {
   return scores.length ? `Jev: ${scores.join(" · ")}` : "Jev refused it";
 }
 
-/**
- * Tool calls the agent's permissions refused in its latest run. Nobody is
- * there to approve them, so each one offers the rule that lets it through
- * next time, written into harn.toml.
- */
 function ApprovalHold({ t, onChange }: { t: Task; onChange: () => void }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -613,6 +608,11 @@ function ApprovalHold({ t, onChange }: { t: Task; onChange: () => void }) {
   );
 }
 
+/**
+ * Tool calls the agent's permissions refused in its latest run. Nobody is
+ * there to approve them, so each one offers the rule that lets it through
+ * next time, written into harn.toml.
+ */
 function Blocked({ t }: { t: Task }) {
   const { data, reload } = usePoll<{
     agent: string | null;

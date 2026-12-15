@@ -1586,17 +1586,28 @@ impl App {
         let Ok(Some(t)) = board.get(id) else {
             return false;
         };
-        let changed: Vec<String> = match (&t.base, &t.branch) {
+        let listed: Option<Vec<String>> = match (&t.base, &t.branch) {
             (Some(base), Some(branch)) => git::git(
                 &p.path,
                 &["diff", "--name-only", &format!("{base}...{branch}")],
             )
-            .map(|o| o.lines().map(str::to_string).collect())
-            .unwrap_or_default(),
-            _ => Vec::new(),
+            .ok()
+            .map(|o| o.lines().map(str::to_string).collect()),
+            _ => None,
         };
         let now = crate::runlog::now_ms() as u64;
-        let Some(hold) = approvals::check(approvals, &changed, t.cost_usd, step, now) else {
+        let hold = match listed {
+            Some(changed) => approvals::check(approvals, &changed, t.cost_usd, step, now),
+            // Fail closed: a path rule cannot be judged without the files.
+            None if !approvals.paths.is_empty() => Some(approvals::Hold {
+                rule: "paths: the files this card changed could not be listed".into(),
+                step,
+                since: now,
+                state: approvals::State::Waiting,
+            }),
+            None => approvals::check(approvals, &[], t.cost_usd, step, now),
+        };
+        let Some(hold) = hold else {
             return false;
         };
         let rule = hold.rule.clone();
@@ -4439,6 +4450,7 @@ impl App {
             );
         }
         let _ = git::git(&p.path, &["branch", "-D", &branch]);
+        t.hold = None;
         t.column = Column::Done;
         t.order = board.next_order(Column::Done)?;
         t.landed_sha = Some(head.clone());
@@ -4498,6 +4510,7 @@ impl App {
                 "the task changed while its pull request was opened",
             ));
         }
+        t.hold = None;
         t.pr_url = Some(url.clone());
         board.save(&mut t)?;
         board.post(
