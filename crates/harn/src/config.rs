@@ -87,6 +87,7 @@ pub struct CatalogConfig {
     pub codex: KindCatalog,
     pub agy: KindCatalog,
     pub amp: KindCatalog,
+    pub cursor: KindCatalog,
 }
 
 /// One kind's `[catalog.<kind>]` table.
@@ -105,6 +106,7 @@ impl CatalogConfig {
             AgentKind::Codex => self.codex.models.as_deref(),
             AgentKind::Agy => self.agy.models.as_deref(),
             AgentKind::Amp => self.amp.models.as_deref(),
+            AgentKind::Cursor => self.cursor.models.as_deref(),
         }
     }
 }
@@ -123,6 +125,18 @@ pub struct BenchConfig {
     pub every_hours: u64,
     /// A scheduled run stops once its cases cost this much (USD). 0 means no cap.
     pub max_cost_usd: f64,
+}
+
+/// The permission modes `cursor-agent` can honour: the first two pass `--force`.
+pub const CURSOR_MODES: [&str; 4] = ["acceptEdits", "bypassPermissions", "default", "plan"];
+
+fn check_cursor_mode(field: &str, mode: &str) -> Result<()> {
+    anyhow::ensure!(
+        CURSOR_MODES.contains(&mode),
+        "{field} \"{mode}\" is not supported by cursor-agent; use one of: {}",
+        CURSOR_MODES.join(", ")
+    );
+    Ok(())
 }
 
 /// The effort levels `effort` accepts.
@@ -715,6 +729,7 @@ pub enum AgentKind {
     Codex,
     Agy,
     Amp,
+    Cursor,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -902,6 +917,7 @@ impl Config {
                 AgentKind::Codex => config.agent.command = "codex".into(),
                 AgentKind::Agy => config.agent.command = "agy".into(),
                 AgentKind::Amp => config.agent.command = "amp".into(),
+                AgentKind::Cursor => config.agent.command = "cursor-agent".into(),
             }
         }
         if config.agent.kind == AgentKind::Amp {
@@ -911,6 +927,20 @@ impl Config {
                 config.agent.permission_mode,
                 AMP_PERMISSION_MODES.join(", ")
             );
+        }
+        if config.agent.kind == AgentKind::Cursor {
+            check_cursor_mode("agent.permission_mode", &config.agent.permission_mode)?;
+        }
+        if let Some(r) = config
+            .routing
+            .routes
+            .iter()
+            .find(|r| r.agent == AgentKind::Cursor)
+        {
+            check_cursor_mode(
+                &format!("agent.permission_mode (used by routing.routes.{})", r.name),
+                &config.agent.permission_mode,
+            )?;
         }
         if !valid_brief_path(&config.brief) {
             config.brief = DEFAULT_BRIEF.into();
@@ -1675,6 +1705,47 @@ provider = "openai"
             Some(&["m".to_string()][..])
         );
         assert!(Config::parse("[catalog.gemini]\nmodels = [\"m\"]\n").is_err());
+    }
+
+    #[test]
+    fn cursor_kind_command_catalog_and_permission_modes() {
+        let c = Config::parse("[agent]\nkind = \"cursor\"\n").unwrap();
+        assert_eq!(c.agent.kind, AgentKind::Cursor);
+        assert_eq!(c.agent.command, "cursor-agent");
+        let c = Config::parse("[agent]\nkind = \"cursor\"\ncommand = \"/opt/ca\"\n").unwrap();
+        assert_eq!(c.agent.command, "/opt/ca");
+        assert_eq!(
+            serde_json::to_string(&AgentKind::Cursor).unwrap(),
+            "\"cursor\""
+        );
+
+        let c = Config::parse("[catalog.cursor]\nmodels = [\"m\"]\n").unwrap();
+        assert_eq!(
+            c.catalog.models(AgentKind::Cursor),
+            Some(&["m".to_string()][..])
+        );
+
+        for mode in ["acceptEdits", "bypassPermissions", "default", "plan"] {
+            let t = format!("[agent]\nkind = \"cursor\"\npermission_mode = \"{mode}\"\n");
+            Config::parse(&t).unwrap();
+        }
+        for mode in ["auto", "nonsense"] {
+            let t = format!("[agent]\nkind = \"cursor\"\npermission_mode = \"{mode}\"\n");
+            let e = format!("{:#}", Config::parse(&t).unwrap_err());
+            assert!(
+                e.contains("agent.permission_mode")
+                    && e.contains("acceptEdits, bypassPermissions, default, plan"),
+                "{e}"
+            );
+        }
+        // The default `acceptEdits` and a Claude agent with `auto` stay valid.
+        Config::parse("[agent]\npermission_mode = \"auto\"\n").unwrap();
+        // A route that uses cursor is held to the same modes.
+        let route = "[[routing.routes]]\nname = \"c\"\nagent = \"cursor\"\n";
+        Config::parse(route).unwrap();
+        let e =
+            Config::parse(&format!("[agent]\npermission_mode = \"auto\"\n{route}")).unwrap_err();
+        assert!(format!("{e:#}").contains("routing.routes.c"), "{e:#}");
     }
 
     #[test]

@@ -29,13 +29,18 @@ fn blocks(event: &Value) -> impl Iterator<Item = &Value> {
     event["message"]["content"].as_array().into_iter().flatten()
 }
 
-fn text_line(text: &str) -> Option<String> {
+pub fn text_line(text: &str) -> Option<String> {
     let t = first_line(text);
     (!t.is_empty()).then(|| clip(&format!("  │ {t}")))
 }
 
 fn tool_line(block: &Value) -> String {
-    clip(&format!("  → {}", tool_detail(block)))
+    tool_line_of(&tool_detail(block))
+}
+
+/// The feed line for a tool call already summarised as `detail`.
+pub fn tool_line_of(detail: &str) -> String {
+    clip(&format!("  → {detail}"))
 }
 
 /// A one-line summary of a `tool_use` block: its name plus the first line of

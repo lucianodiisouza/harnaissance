@@ -42,6 +42,8 @@ fn default_models(kind: AgentKind) -> Vec<String> {
         AgentKind::Agy => &[],
         // Amp picks its model in its own selector: set a list with `[catalog.amp]`.
         AgentKind::Amp => &[],
+        // Names the CLI accepts for `--model`; `[catalog.cursor]` replaces them.
+        AgentKind::Cursor => &["auto", "sonnet-4.5", "gpt-5"],
     };
     list.iter().map(|s| s.to_string()).collect()
 }
@@ -50,7 +52,8 @@ fn effort_info(kind: AgentKind) -> Option<EffortInfo> {
     let flag = match kind {
         AgentKind::Claude => "--effort <level>",
         AgentKind::Codex => "-c model_reasoning_effort=\"<level>\"",
-        AgentKind::Agy | AgentKind::Amp => return None,
+        // cursor-agent has no effort flag.
+        AgentKind::Agy | AgentKind::Amp | AgentKind::Cursor => return None,
     };
     Some(EffortInfo {
         levels: EFFORT_LEVELS.iter().map(|s| s.to_string()).collect(),
@@ -66,6 +69,7 @@ fn status_args(kind: AgentKind) -> Option<&'static [&'static str]> {
         // Run with no arguments, agy starts a session: never probe it.
         // No documented status subcommand: login stays unknown.
         AgentKind::Agy | AgentKind::Amp => None,
+        AgentKind::Cursor => Some(&["status"]),
     }
 }
 
@@ -182,6 +186,24 @@ esac"#;
         assert_eq!(e.logged_in, Some(true));
         assert!(e.models.contains(&"sonnet".to_string()));
         assert_eq!(e.effort.unwrap().levels, ["low", "medium", "high"]);
+    }
+
+    #[test]
+    fn cursor_has_models_a_status_command_and_no_effort() {
+        let dir = fake(
+            "cursor-agent",
+            "case \"$1\" in --version) echo c1 ;; status) exit 0 ;; *) exit 1 ;; esac",
+        );
+        let e = detect_in(
+            AgentKind::Cursor,
+            "cursor-agent",
+            dir.path().as_os_str(),
+            &CatalogConfig::default(),
+        );
+        assert!(e.found && !e.models.is_empty());
+        assert_eq!(e.version.as_deref(), Some("c1"));
+        assert_eq!(e.logged_in, Some(true));
+        assert!(e.effort.is_none());
     }
 
     #[test]

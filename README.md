@@ -381,7 +381,7 @@ From Review you can also send the card back with a comment; the agent continues 
 
 ### Effort and the catalog
 
-`effort` (`low`, `medium` or `high`) sets reasoning effort in `[agent]` or in a profile, which overrides `[agent]`. harn passes it in the CLI's own way: `--effort <level>` for Claude, `-c model_reasoning_effort="<level>"` for Codex. An adapter with no such setting ignores it, and the run log gets one `note` event saying so.
+`effort` (`low`, `medium` or `high`) sets reasoning effort in `[agent]` or in a profile, which overrides `[agent]`. harn passes it in the CLI's own way: `--effort <level>` for Claude, `-c model_reasoning_effort="<level>"` for Codex, none for Cursor. An adapter with no such setting ignores it, and the run log gets one `note` event saying so.
 
 ```toml
 [agent]
@@ -398,7 +398,26 @@ The catalog (`harn::catalog::detect`) lists, for each agent CLI, whether it is o
 ```toml
 [catalog.codex]
 models = ["gpt-5-codex"]
+
+[catalog.cursor]
+models = ["auto", "gpt-5"]
 ```
+
+### Cursor (`kind = "cursor"`)
+
+```toml
+[agent]
+kind = "cursor"          # command defaults to "cursor-agent"
+permission_mode = "acceptEdits"
+```
+
+harn runs `cursor-agent -p --output-format stream-json [--force] [--model <m>] [--resume <session_id>] <extra_args> <prompt>` and shows the run live from its events (assistant text and each tool call). The prompt is the last argument; there is no system-prompt flag, so harn puts `system` in front of it.
+
+`permission_mode` maps as follows: `acceptEdits` and `bypassPermissions` pass `--force`; `default` and `plan` do not. Any other value, including `auto`, is an error when `harn.toml` loads (also when a `[[routing.routes]]` route uses `agent = "cursor"`).
+
+Cursor does not support: `allowed_tools` (each run logs a note that it is ignored), USD cost (so `max_cost_usd` cannot stop a card; a note says so), effort, and a separate system prompt.
+
+harn never reads `CURSOR_API_KEY` or the CLI's login: it only starts `cursor-agent` with your environment. A team admin can disable headless mode; then the run fails with the CLI's own message and a hint about it. The catalog checks login with `cursor-agent status`.
 
 ## Isolated environments
 

@@ -247,6 +247,30 @@ pub trait Adapter {
     fn config_notes(&self, _cfg: &AgentConfig) -> Vec<String> {
         Vec::new()
     }
+    /// A run-log note replacing the generic `allowed_tools` one, for a CLI
+    /// with its own wording. Only asked when `allowed_tools` is not empty.
+    fn allowed_tools_note(&self, _cfg: &AgentConfig) -> Option<String> {
+        None
+    }
+    /// A run-log note about a `max_cost_usd` the CLI's output cannot enforce.
+    fn cost_note(&self, _max_cost_usd: f64) -> Option<String> {
+        None
+    }
+    /// The result of a streaming call that ended without a `result` event,
+    /// from the non-JSON lines it printed. `None`: report the generic error.
+    fn missing_result(&self, _raw: &str, _exit_code: Option<i32>) -> Option<AgentResult> {
+        None
+    }
+}
+
+/// A note for the run log when `cfg` sets a `max_cost_usd` the adapter's CLI
+/// cannot report spending against.
+pub fn cost_note(adapter: &dyn Adapter, max_cost_usd: f64) -> Option<String> {
+    if max_cost_usd > 0.0 {
+        adapter.cost_note(max_cost_usd)
+    } else {
+        None
+    }
 }
 
 /// A note for the run log when `cfg` sets an effort the adapter cannot pass.
@@ -267,6 +291,9 @@ pub fn allowed_tools_note(adapter: &dyn Adapter, cfg: &AgentConfig) -> Option<St
     if cfg.allowed_tools.is_empty() || adapter.allows_tools() {
         return None;
     }
+    if let Some(note) = adapter.allowed_tools_note(cfg) {
+        return Some(note);
+    }
     Some(format!(
         "allowed_tools is ignored: {} has no allow list, so permission_mode \"{}\" alone limits what it may run",
         cfg.command, cfg.permission_mode
@@ -280,6 +307,7 @@ pub fn adapter_for(kind: AgentKind) -> Box<dyn Adapter> {
         AgentKind::Codex => Box::new(CodexAdapter),
         AgentKind::Agy => Box::new(AgyAdapter),
         AgentKind::Amp => Box::new(AmpAdapter),
+        AgentKind::Cursor => Box::new(CursorAdapter),
     }
 }
 
@@ -615,6 +643,197 @@ fn parse_agy_line(line: &str) -> Option<AgentResult> {
         parse_agy_result_value(&v["result"])
     } else {
         parse_agy_result_value(&v)
+    }
+}
+
+/// The Cursor CLI (`cursor-agent -p --output-format stream-json`). It prints
+/// `system`/`init`, `assistant`, `tool_call` (started and completed) and a
+/// final `result` event. It reports no USD cost, cannot enforce
+/// `allowed_tools`, has no effort setting and no system-prompt flag.
+pub struct CursorAdapter;
+
+const CURSOR_HEADLESS_HINT: &str =
+    "cursor-agent failed (a team admin may have disabled headless mode): ";
+
+/// A tool call's display name and one-line detail from a `tool_call` event,
+/// whose `tool_call` object is keyed by tool (`readToolCall`, `shellToolCall`).
+fn cursor_tool(event: &Value) -> Option<(String, String, &Value)> {
+    let (key, body) = event["tool_call"].as_object()?.iter().next()?;
+    let base = key.strip_suffix("ToolCall").unwrap_or(key);
+    let mut name = base.to_string();
+    if let Some(c) = name.get_mut(..1) {
+        c.make_ascii_uppercase();
+    }
+    let args = &body["args"];
+    let detail = [
+        "command",
+        "path",
+        "pattern",
+        "globPattern",
+        "query",
+        "url",
+        "description",
+    ]
+    .iter()
+    .find_map(|k| args[*k].as_str())
+    .unwrap_or("");
+    let first = detail.trim().lines().next().unwrap_or("").trim();
+    Some((
+        name.clone(),
+        format!("{name} {first}").trim_end().to_string(),
+        body,
+    ))
+}
+
+fn cursor_result(v: &Value) -> AgentResult {
+    let is_error = v["is_error"].as_bool().unwrap_or(false)
+        || v["subtype"].as_str().is_some_and(|s| s != "success");
+    AgentResult {
+        kind: "result".into(),
+        session_id: v["session_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(String::from),
+        is_error,
+        result: v["result"].as_str().unwrap_or("").to_string(),
+        total_cost_usd: 0.0,
+        ..Default::default()
+    }
+}
+
+/// The error result for a call that printed no `result` event: the CLI's own
+/// lines, behind a hint about headless mode.
+fn cursor_failure(raw: &str, exit_code: Option<i32>) -> AgentResult {
+    let text = raw.trim();
+    let text = if text.is_empty() {
+        format!("no output (exit {exit_code:?})")
+    } else {
+        text.to_string()
+    };
+    AgentResult {
+        kind: "result".into(),
+        is_error: true,
+        result: format!("{CURSOR_HEADLESS_HINT}{text}"),
+        ..Default::default()
+    }
+}
+
+impl Adapter for CursorAdapter {
+    fn streams(&self) -> bool {
+        true
+    }
+
+    fn args(&self, cfg: &AgentConfig, req: &Request) -> Vec<String> {
+        let mut a: Vec<String> = vec!["-p".into(), "--output-format".into(), "stream-json".into()];
+        // `Config::parse` rejects other modes; the two that edit pass --force.
+        if matches!(
+            cfg.permission_mode.as_str(),
+            "acceptEdits" | "bypassPermissions"
+        ) {
+            a.push("--force".into());
+        }
+        if let Some(m) = &cfg.model {
+            a.extend(["--model".into(), m.clone()]);
+        }
+        if let Some(id) = req.resume {
+            a.extend(["--resume".into(), id.into()]);
+        }
+        a.extend(cfg.extra_args.iter().cloned());
+        // No system-prompt flag: fold it into the prompt, which comes last.
+        a.push(if req.system.is_empty() {
+            req.prompt.to_string()
+        } else {
+            format!("{}\n\n{}", req.system, req.prompt)
+        });
+        a
+    }
+
+    fn allowed_tools_note(&self, _cfg: &AgentConfig) -> Option<String> {
+        Some("allowed_tools is ignored: cursor-agent cannot enforce it".into())
+    }
+
+    fn cost_note(&self, _max_cost_usd: f64) -> Option<String> {
+        Some("max_cost_usd cannot stop this card: cursor-agent reports no USD cost".into())
+    }
+
+    fn push(&self, collector: &mut Collector, event: &Value) {
+        match event["type"].as_str() {
+            Some("system") if event["subtype"] == "init" => {
+                collector.session_id = event["session_id"].as_str().map(String::from);
+                collector.permission_mode = event["permissionMode"].as_str().map(String::from);
+            }
+            Some("tool_call") => {
+                let id = event["call_id"].as_str().unwrap_or_default();
+                let Some((name, detail, body)) = cursor_tool(event) else {
+                    return;
+                };
+                match event["subtype"].as_str() {
+                    Some("started") => {
+                        let turn = collector.turn_for_message("cursor");
+                        collector.add_tool(turn, id, name, detail);
+                    }
+                    Some("completed") => {
+                        let r = &body["result"];
+                        let failed = ["error", "failure", "rejected"]
+                            .iter()
+                            .any(|k| !r[*k].is_null());
+                        collector.mark_tool_result(id, failed);
+                    }
+                    _ => {}
+                }
+            }
+            Some("result") => {
+                let mut r = cursor_result(event);
+                if r.session_id.is_none() {
+                    r.session_id = collector.session_id.clone();
+                }
+                collector.set_result(r);
+            }
+            _ => {}
+        }
+    }
+
+    fn feed(&self, event: &Value) -> Vec<String> {
+        match event["type"].as_str() {
+            Some("assistant") => event["message"]["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|b| b["type"] == "text")
+                .filter_map(|b| crate::feed::text_line(b["text"].as_str().unwrap_or("")))
+                .collect(),
+            Some("tool_call") if event["subtype"] == "started" => cursor_tool(event)
+                .map(|(_, detail, _)| crate::feed::tool_line_of(&detail))
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn parse(&self, stdout: &str, exit_ok: bool) -> Result<AgentResult> {
+        let found = stdout.lines().rev().find_map(|l| {
+            let v: Value = serde_json::from_str(l.trim()).ok()?;
+            (v["type"] == "result").then(|| cursor_result(&v))
+        });
+        Ok(match found {
+            Some(mut r) => {
+                if !exit_ok {
+                    r.is_error = true;
+                }
+                r
+            }
+            None => {
+                let plain: Vec<&str> = stdout
+                    .lines()
+                    .filter(|l| serde_json::from_str::<Value>(l.trim()).is_err())
+                    .collect();
+                cursor_failure(&plain.join("\n"), None)
+            }
+        })
+    }
+
+    fn missing_result(&self, raw: &str, exit_code: Option<i32>) -> Option<AgentResult> {
+        Some(cursor_failure(raw, exit_code))
     }
 }
 
@@ -1590,6 +1809,11 @@ fn run_events(
                     continue;
                 }
                 let Ok(event) = serde_json::from_str::<Value>(&line) else {
+                    // Not an event: a CLI's own message, kept for a failed call.
+                    if raw_output.len() < 16 * 1024 {
+                        raw_output.push_str(&line);
+                        raw_output.push('\n');
+                    }
                     continue;
                 };
                 collector.push(adapter.as_ref(), &event);
@@ -1655,6 +1879,9 @@ fn run_events(
             result: "Claude usage limit reached".into(),
             ..Default::default()
         });
+    }
+    if collector.result.is_none() {
+        collector.result = adapter.missing_result(&raw_output, status.code());
     }
     let Some(mut res) = collector.result.take() else {
         bail!(
@@ -2832,5 +3059,201 @@ mod tests {
         );
 
         assert_eq!(c.result.unwrap().session_id.as_deref(), Some("abc"));
+    }
+
+    fn cursor_cfg(mode: &str) -> AgentConfig {
+        AgentConfig {
+            kind: AgentKind::Cursor,
+            command: "cursor-agent".into(),
+            permission_mode: mode.into(),
+            model: Some("m1".into()),
+            extra_args: vec!["--x".into()],
+            ..AgentConfig::default()
+        }
+    }
+
+    #[test]
+    fn cursor_args_put_the_prompt_last_and_map_the_permission_mode() {
+        let req = Request {
+            prompt: "do it",
+            system: "rules",
+            resume: Some("sess-1"),
+            approver: None,
+        };
+        assert_eq!(
+            CursorAdapter.args(&cursor_cfg("acceptEdits"), &req),
+            [
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--force",
+                "--model",
+                "m1",
+                "--resume",
+                "sess-1",
+                "--x",
+                "rules\n\ndo it"
+            ]
+        );
+        for mode in ["default", "plan"] {
+            let a = CursorAdapter.args(&cursor_cfg(mode), &plain_req());
+            assert!(!a.contains(&"--force".to_string()), "{mode}");
+            assert!(!a.contains(&"--resume".to_string()));
+            assert_eq!(a.last().unwrap(), "p");
+        }
+        let a = CursorAdapter.args(&cursor_cfg("bypassPermissions"), &plain_req());
+        assert!(a.contains(&"--force".to_string()));
+    }
+
+    fn cursor_events() -> Vec<Value> {
+        use serde_json::json;
+        vec![
+            json!({"type":"system","subtype":"init","session_id":"cs-1","model":"auto","permissionMode":"default"}),
+            json!({"type":"user","message":{"content":[{"type":"text","text":"hi"}]}}),
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":"Looking.\nMore."}]}}),
+            json!({"type":"tool_call","subtype":"started","call_id":"c1","tool_call":{"readToolCall":{"args":{"path":"src/main.rs"}}}}),
+            json!({"type":"tool_call","subtype":"completed","call_id":"c1","tool_call":{"readToolCall":{"args":{"path":"src/main.rs"},"result":{"success":{}}}}}),
+            json!({"type":"tool_call","subtype":"started","call_id":"c2","tool_call":{"shellToolCall":{"args":{"command":"cargo test"}}}}),
+            json!({"type":"tool_call","subtype":"completed","call_id":"c2","tool_call":{"shellToolCall":{"args":{"command":"cargo test"},"result":{"error":{"message":"x"}}}}}),
+            json!({"type":"result","subtype":"success","is_error":false,"result":"All done.","duration_ms":10,"session_id":"cs-1"}),
+        ]
+    }
+
+    #[test]
+    fn cursor_events_are_collected_shown_and_parsed() {
+        let mut c = Collector::default();
+        let mut lines = Vec::new();
+        for e in cursor_events() {
+            c.push(&CursorAdapter, &e);
+            lines.extend(CursorAdapter.feed(&e));
+        }
+        assert_eq!(c.session_id.as_deref(), Some("cs-1"));
+        assert_eq!(c.tools.len(), 2);
+        assert_eq!(c.tools[0].detail, "Read src/main.rs");
+        assert!(!c.tools[0].is_error);
+        assert_eq!(c.tools[1].detail, "Shell cargo test");
+        assert!(c.tools[1].is_error);
+        assert_eq!(
+            lines,
+            [
+                "  │ Looking.",
+                "  → Read src/main.rs",
+                "  → Shell cargo test"
+            ]
+        );
+        let res = c.result.unwrap();
+        assert!(!res.is_error);
+        assert_eq!(res.result, "All done.");
+        assert_eq!(res.total_cost_usd, 0.0);
+        assert_eq!(res.session_id.as_deref(), Some("cs-1"));
+
+        let out: String = cursor_events().iter().map(|e| format!("{e}\n")).collect();
+        assert_eq!(CursorAdapter.parse(&out, true).unwrap().result, "All done.");
+        let bad =
+            serde_json::json!({"type":"result","subtype":"error","is_error":true,"result":"boom"});
+        let r = CursorAdapter.parse(&format!("{bad}\n"), true).unwrap();
+        assert!(r.is_error && r.result == "boom");
+    }
+
+    #[test]
+    fn cursor_without_a_result_reports_the_cli_message() {
+        let r = CursorAdapter
+            .parse("Headless mode is disabled by your team admin\n", false)
+            .unwrap();
+        assert!(r.is_error);
+        assert!(r
+            .result
+            .contains("Headless mode is disabled by your team admin"));
+        assert!(r
+            .result
+            .contains("team admin may have disabled headless mode"));
+    }
+
+    #[cfg(unix)]
+    fn fake_cursor(dir: &Path, body: &str) -> AgentConfig {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("cursor-agent");
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        AgentConfig {
+            command: script.display().to_string(),
+            kind: AgentKind::Cursor,
+            ..AgentConfig::default()
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn runs_a_fake_cursor_script_and_shows_it_live() {
+        let d = tempfile::tempdir().unwrap();
+        let lines: String = cursor_events().iter().map(|e| format!("{e}\n")).collect();
+        std::fs::write(d.path().join("events.jsonl"), lines).unwrap();
+        let cfg = fake_cursor(
+            d.path(),
+            &format!("cat {}/events.jsonl", d.path().display()),
+        );
+        let mut seen = Vec::new();
+        let res =
+            run_streaming(d.path(), &cfg, &plain_req(), &mut |e| seen.push(e.clone())).unwrap();
+        assert!(!res.is_error);
+        assert_eq!(res.result, "All done.");
+        assert_eq!(res.session_id.as_deref(), Some("cs-1"));
+        assert_eq!(res.tools.len(), 2);
+        assert_eq!(seen.len(), cursor_events().len());
+
+        let mut feed = Vec::new();
+        let res = run_limited(
+            d.path(),
+            &cfg,
+            &plain_req(),
+            &mut |l| feed.push(l.to_string()),
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(res.result, "All done.");
+        assert_eq!(feed.len(), 3);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_failed_fake_cursor_run_carries_the_cli_message() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = fake_cursor(d.path(), "echo 'Headless mode is disabled'; exit 1");
+        let res = run_streaming(d.path(), &cfg, &plain_req(), &mut |_| {}).unwrap();
+        assert!(res.is_error);
+        assert!(
+            res.result.contains("Headless mode is disabled"),
+            "{}",
+            res.result
+        );
+    }
+
+    #[test]
+    fn cursor_notes_appear_only_for_cursor() {
+        let cur = cursor_cfg("acceptEdits");
+        let note = allowed_tools_note(&CursorAdapter, &cur).unwrap();
+        assert!(note.contains("allowed_tools is ignored: cursor-agent cannot enforce it"));
+        assert!(cost_note(&CursorAdapter, 3.0)
+            .unwrap()
+            .contains("no USD cost"));
+        assert_eq!(cost_note(&CursorAdapter, 0.0), None);
+        let mut with_effort = cur.clone();
+        with_effort.effort = Some("high".into());
+        assert!(effort_note(&CursorAdapter, &with_effort).is_some());
+        let claude = AgentConfig::default();
+        assert!(!claude.allowed_tools.is_empty());
+        assert_eq!(allowed_tools_note(&ClaudeAdapter, &claude), None);
+        assert_eq!(cost_note(&ClaudeAdapter, 3.0), None);
+        let codex = AgentConfig {
+            kind: AgentKind::Codex,
+            command: "codex".into(),
+            ..AgentConfig::default()
+        };
+        assert!(!allowed_tools_note(&CodexAdapter, &codex)
+            .unwrap()
+            .contains("cannot enforce"));
+        assert_eq!(cost_note(&CodexAdapter, 3.0), None);
+        assert!(ClaudeAdapter.streams() && CursorAdapter.streams() && !CodexAdapter.streams());
     }
 }

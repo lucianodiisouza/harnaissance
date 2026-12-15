@@ -756,6 +756,22 @@ pub fn render(summary: &BenchSummary) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_fixture_harn_toml_keeps_a_non_default_kind() {
+        for (kind, name) in [(AgentKind::Cursor, "cursor"), (AgentKind::Codex, "codex")] {
+            let d = tempfile::tempdir().unwrap();
+            let mut cfg = Config::default();
+            cfg.agent.kind = kind;
+            write_harn_toml(d.path(), &cfg).unwrap();
+            let text = std::fs::read_to_string(d.path().join("harn.toml")).unwrap();
+            assert!(text.contains(&format!("kind = \"{name}\"")), "{text}");
+        }
+        let d = tempfile::tempdir().unwrap();
+        write_harn_toml(d.path(), &Config::default()).unwrap();
+        let text = std::fs::read_to_string(d.path().join("harn.toml")).unwrap();
+        assert!(!text.contains("kind ="), "{text}");
+    }
+
     const VALID: &str = r#"
 [[case]]
 name = "two"

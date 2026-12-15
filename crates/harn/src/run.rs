@@ -476,6 +476,7 @@ pub fn run_observed(
     for note in [
         agent::effort_note(&*adapter, &agent_cfg),
         agent::allowed_tools_note(&*adapter, &agent_cfg),
+        agent::cost_note(&*adapter, cfg.max_cost_usd),
     ]
     .into_iter()
     .flatten()
