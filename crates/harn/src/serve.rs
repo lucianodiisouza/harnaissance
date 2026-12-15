@@ -739,6 +739,7 @@ impl App {
         }
         self.check_prs()?;
         self.check_issues();
+        self.check_slack();
         self.check_pr_feedback();
         self.cleanup_tick();
         self.relieve_disk();
@@ -999,6 +1000,96 @@ impl App {
                 if let Err(Fail(_, msg)) = made {
                     errlog::error("triggers", "could not create a card from an issue", &msg);
                 }
+            }
+        }
+    }
+
+    /// Slack, for each project with `[triggers.slack] channel` and a stored
+    /// bot token: new messages that mention the bot become Backlog cards, and
+    /// each card's column change is posted once in its thread. Slack calls
+    /// run outside `self.lock`; a failure is logged, never fatal.
+    fn check_slack(&self) {
+        let Some(token) = crate::triggers::slack_token(self.reg.home()) else {
+            return;
+        };
+        let Ok(projects) = self.reg.list() else {
+            return;
+        };
+        for p in projects {
+            let Ok(cfg) = Config::load(&p.path) else {
+                continue;
+            };
+            let st = cfg.triggers.slack;
+            let channel = st.channel.trim();
+            if channel.is_empty() {
+                continue;
+            }
+            self.report_to_slack(&p, &token);
+            {
+                let mut last = self.issues_checked.lock().unwrap();
+                let key = format!("slack:{}", p.id);
+                let every = Duration::from_secs(st.poll_seconds);
+                if last.get(&key).is_some_and(|t| t.elapsed() < every) {
+                    continue;
+                }
+                last.insert(key, std::time::Instant::now());
+            }
+            let polled = crate::triggers::slack_bot_id(&token)
+                .and_then(|bot| crate::triggers::slack_history(&token, channel).map(|m| (bot, m)));
+            let (bot, msgs) = match polled {
+                Ok(x) => x,
+                Err(e) => {
+                    errlog::error_of("triggers", &e);
+                    continue;
+                }
+            };
+            let Ok(existing) = Board::open(&p.path).list() else {
+                continue;
+            };
+            for m in crate::triggers::new_slack_messages(msgs, &bot, channel, &existing) {
+                let (title, text, source) = crate::triggers::slack_task_fields(channel, &bot, &m);
+                let made = self.create_task(
+                    &json!({
+                        "project": p.id,
+                        "title": title,
+                        "body": text,
+                        "column": "backlog",
+                        "source": source,
+                    })
+                    .to_string(),
+                );
+                if let Err(Fail(_, msg)) = made {
+                    errlog::error("triggers", "could not create a card from Slack", &msg);
+                }
+            }
+        }
+    }
+
+    /// Posts the column changes of the project's Slack cards, once each.
+    fn report_to_slack(&self, p: &Project, token: &str) {
+        let Ok(tasks) = Board::open(&p.path).list() else {
+            return;
+        };
+        for t in tasks {
+            let (Some((channel, ts)), Some(text)) = (
+                crate::triggers::slack_thread(&t),
+                crate::triggers::slack_status(&t),
+            ) else {
+                continue;
+            };
+            if let Err(e) = crate::triggers::slack_post(token, &channel, &ts, &text) {
+                errlog::error_of("triggers", &e);
+                continue;
+            }
+            let _g = self.lock.lock().unwrap();
+            let board = Board::open(&p.path);
+            if let Ok(Some(mut cur)) = board.get(&t.id) {
+                // Record what the thread was told, not what the card is now:
+                // a later change is posted on the next tick.
+                let mut told = t.clone();
+                crate::triggers::mark_slack_reported(&mut told);
+                cur.slack_column = told.slack_column;
+                let _ = board.save(&mut cur);
             }
         }
     }
@@ -2841,6 +2932,20 @@ impl App {
                 }
             }
             (Get, ["api", "groups"]) => self.groups(),
+            (Get, ["api", "triggers", "slack-token"]) => {
+                Ok(json!({ "present": crate::triggers::has_slack_token(self.reg.home()) }))
+            }
+            (Put, ["api", "triggers", "slack-token"]) => {
+                #[derive(Deserialize)]
+                struct TokenBody {
+                    token: String,
+                }
+                let t: TokenBody = serde_json::from_str(body)
+                    .map_err(|_| bad("body must be {\"token\": \"...\"}"))?;
+                crate::triggers::save_slack_token(self.reg.home(), &t.token)
+                    .map_err(|e| bad(format!("{e:#}")))?;
+                Ok(json!({ "present": true }))
+            }
             (Get, ["api", "sidebar"]) => Ok(json!(crate::sidebar::load(self.reg.home()))),
             (Put, ["api", "sidebar"]) => {
                 let prefs: crate::sidebar::Prefs = parse(body)?;

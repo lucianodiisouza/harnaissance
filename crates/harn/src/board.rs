@@ -191,6 +191,10 @@ pub struct Task {
     /// How many times a failing CI sent this card back to its agent.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub ci_fix_rounds: u32,
+    /// The column last reported to the card's Slack thread; `None` until the
+    /// first report (the card started in Backlog).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slack_column: Option<String>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -278,6 +282,7 @@ impl Task {
             trimmed: None,
             handled_comments: Vec::new(),
             ci_fix_rounds: 0,
+            slack_column: None,
         }
     }
 

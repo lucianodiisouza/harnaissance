@@ -580,6 +580,28 @@ pub struct Tracker {
 #[serde(default, deny_unknown_fields)]
 pub struct Triggers {
     pub github: GithubTrigger,
+    pub slack: SlackTrigger,
+}
+
+/// `[triggers.slack]`: a message that mentions the bot in `channel` becomes a
+/// Backlog card, and the thread gets the card's status changes. The bot
+/// token lives in harn's home, never here.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SlackTrigger {
+    /// The channel id (`C123`). Empty means off.
+    pub channel: String,
+    /// Seconds between polls.
+    pub poll_seconds: u64,
+}
+
+impl Default for SlackTrigger {
+    fn default() -> Self {
+        Self {
+            channel: String::new(),
+            poll_seconds: 15,
+        }
+    }
 }
 
 /// `[triggers.github]`: open issues with `label` become Backlog cards,
@@ -1564,6 +1586,10 @@ mod tests {
         assert_eq!(on.poll_seconds, 30);
         assert!(Config::parse("[triggers.github]\nlabell = \"x\"").is_err());
         assert!(Config::parse("[triggers]\nslack = true").is_err());
+        let c = Config::parse("[triggers.slack]\nchannel = \"C1\"").unwrap();
+        assert_eq!(c.triggers.slack.channel, "C1");
+        assert_eq!(c.triggers.slack.poll_seconds, 15);
+        assert!(Config::parse("[triggers.slack]\nchanel = \"C1\"").is_err());
     }
 
     #[test]
