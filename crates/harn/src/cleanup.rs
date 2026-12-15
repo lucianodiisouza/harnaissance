@@ -76,16 +76,15 @@ pub fn free_bytes(path: &Path) -> Result<u64> {
     Ok(kb * 1024)
 }
 
-/// Deletes the build folders (`target`, `node_modules`, `.next`, `dist`,
-/// `build` and `extra`) at the worktree root and one level down. A folder
-/// with a file git tracks is kept, and so is every uncommitted change.
-/// Returns the bytes freed.
-pub fn trim_build_dirs(worktree: &Path, extra: &[String]) -> Result<u64> {
+/// The build folders (`target`, `node_modules`, `.next`, `dist`, `build` and
+/// `extra`) at the worktree root and one level down. A folder with a file git
+/// tracks is left out.
+fn build_dir_paths(worktree: &Path, extra: &[String]) -> Result<Vec<PathBuf>> {
     let names: HashSet<&str> = BUILD_DIRS
         .into_iter()
         .chain(extra.iter().map(String::as_str))
         .collect();
-    let mut freed = 0;
+    let mut found = Vec::new();
     let mut parents = vec![PathBuf::new()];
     for e in std::fs::read_dir(worktree)?.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -101,13 +100,31 @@ pub fn trim_build_dirs(worktree: &Path, extra: &[String]) -> Result<u64> {
             let Ok(meta) = std::fs::symlink_metadata(&abs) else {
                 continue;
             };
-            if !meta.is_dir() || is_tracked(worktree, &rel) {
-                continue;
+            if meta.is_dir() && !is_tracked(worktree, &rel) {
+                found.push(abs);
             }
-            let size = disk_usage(&abs);
-            if std::fs::remove_dir_all(&abs).is_ok() {
-                freed += size;
-            }
+        }
+    }
+    Ok(found)
+}
+
+/// Bytes the build folders of a worktree take now.
+pub fn build_dirs_usage(worktree: &Path, extra: &[String]) -> u64 {
+    build_dir_paths(worktree, extra)
+        .map(|v| v.iter().map(|p| disk_usage(p)).sum())
+        .unwrap_or(0)
+}
+
+/// Deletes the build folders (`target`, `node_modules`, `.next`, `dist`,
+/// `build` and `extra`) at the worktree root and one level down. A folder
+/// with a file git tracks is kept, and so is every uncommitted change.
+/// Returns the bytes freed.
+pub fn trim_build_dirs(worktree: &Path, extra: &[String]) -> Result<u64> {
+    let mut freed = 0;
+    for abs in build_dir_paths(worktree, extra)? {
+        let size = disk_usage(&abs);
+        if std::fs::remove_dir_all(&abs).is_ok() {
+            freed += size;
         }
     }
     Ok(freed)
