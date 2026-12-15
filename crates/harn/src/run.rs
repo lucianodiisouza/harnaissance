@@ -316,6 +316,9 @@ pub fn run_observed(
         .as_ref()
         .map(|r| r.name.clone())
         .unwrap_or_else(|| "implementer".into());
+    if let Some(note) = agent::effort_note(&*agent::adapter_for(agent_cfg.kind), &agent_cfg) {
+        log.event("note", &json!({ "text": note }))?;
+    }
     let mut prompt = task.to_string();
     let mut session: Option<String> = None;
     let mut review_rounds = 0;

@@ -33,6 +33,8 @@ pub struct Config {
     pub autopilot: Autopilot,
     /// How the board shows this project's cards.
     pub board: BoardConfig,
+    /// Overrides for the agent catalog (`[catalog.claude] models = [...]`).
+    pub catalog: CatalogConfig,
     /// Near the Claude plan's usage limit, hold new work and finish what is
     /// already running.
     pub limits: Limits,
@@ -50,6 +52,44 @@ pub struct Config {
     /// own list by [`Config::for_agent`]; not read from harn.toml.
     #[serde(skip)]
     pub local_allow: BTreeMap<String, Vec<String>>,
+}
+
+/// `[catalog]`: per-kind overrides of what the catalog lists.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CatalogConfig {
+    pub claude: KindCatalog,
+    pub codex: KindCatalog,
+}
+
+/// One kind's `[catalog.<kind>]` table.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct KindCatalog {
+    /// Replaces the built-in model list when set.
+    pub models: Option<Vec<String>>,
+}
+
+impl CatalogConfig {
+    /// The configured model list for `kind`, if any.
+    pub fn models(&self, kind: AgentKind) -> Option<&[String]> {
+        match kind {
+            AgentKind::Claude => self.claude.models.as_deref(),
+            AgentKind::Codex => self.codex.models.as_deref(),
+        }
+    }
+}
+
+/// The effort levels `effort` accepts.
+pub const EFFORT_LEVELS: [&str; 3] = ["low", "medium", "high"];
+
+fn check_effort(field: &str, v: &Option<String>) -> Result<()> {
+    match v {
+        Some(e) if !EFFORT_LEVELS.contains(&e.as_str()) => {
+            anyhow::bail!("{field} must be one of low, medium, high (got \"{e}\")")
+        }
+        _ => Ok(()),
+    }
 }
 
 /// `[env]`: the container a card's agent and checks run in.
@@ -95,6 +135,8 @@ pub struct Profile {
     /// Instructions added to the agent's system prompt.
     pub prompt: String,
     pub model: Option<String>,
+    /// Overrides `[agent] effort`: `low`, `medium` or `high`.
+    pub effort: Option<String>,
     pub permission_mode: Option<String>,
     pub allowed_tools: Option<Vec<String>>,
     /// Repo-relative files (guides, conventions) added to the context.
@@ -373,7 +415,7 @@ pub fn builtin_profile(name: &str) -> Option<Profile> {
 
 /// Which agent CLI protocol `command` speaks: picks the [`crate::agent::Adapter`]
 /// that builds its arguments and parses its output.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentKind {
     #[default]
@@ -390,6 +432,9 @@ pub struct AgentConfig {
     pub kind: AgentKind,
     /// Passed as `--model` when set.
     pub model: Option<String>,
+    /// Reasoning effort: `low`, `medium` or `high`. Passed in the CLI's own
+    /// way; ignored (with a note in the run log) where it has none.
+    pub effort: Option<String>,
     /// Passed as `--permission-mode`.
     pub permission_mode: String,
     /// Passed as `--allowedTools`.
@@ -497,6 +542,7 @@ impl Default for Config {
             max_cost_usd: 0.0,
             autopilot: Autopilot::default(),
             board: BoardConfig::default(),
+            catalog: CatalogConfig::default(),
             limits: Limits::default(),
             deploy: Deploy::default(),
             env: None,
@@ -513,6 +559,7 @@ impl Default for AgentConfig {
             command: "claude".into(),
             kind: AgentKind::default(),
             model: None,
+            effort: None,
             permission_mode: "acceptEdits".into(),
             allowed_tools: vec![
                 "Bash(cargo *)".into(),
@@ -548,6 +595,10 @@ impl Config {
             config.agent.command = "codex".into();
         }
         anyhow::ensure!(config.max_attempts >= 1, "max_attempts must be at least 1");
+        check_effort("agent.effort", &config.agent.effort)?;
+        for (name, p) in &config.agents {
+            check_effort(&format!("agents.{name}.effort"), &p.effort)?;
+        }
         anyhow::ensure!(
             valid_threshold(config.agent.approver_threshold),
             "agent.approver_threshold must be between 0 and 1"
@@ -607,6 +658,9 @@ impl Config {
         let mut c = self.clone();
         if p.model.is_some() {
             c.agent.model = p.model;
+        }
+        if p.effort.is_some() {
+            c.agent.effort = p.effort;
         }
         if let Some(m) = p.permission_mode {
             c.agent.permission_mode = m;
@@ -1095,6 +1149,39 @@ mod tests {
     #[test]
     fn empty_file_gives_defaults() {
         assert_eq!(Config::parse("").unwrap(), Config::default());
+    }
+
+    #[test]
+    fn effort_is_checked_and_a_profile_overrides_the_agent() {
+        let c = Config::parse(
+            "[agent]\neffort = \"low\"\n[agents.a]\neffort = \"high\"\n[agents.b]\ndescription = \"x\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.agent.effort.as_deref(), Some("low"));
+        assert_eq!(
+            c.for_agent("a").unwrap().agent.effort.as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            c.for_agent("b").unwrap().agent.effort.as_deref(),
+            Some("low")
+        );
+        let e = Config::parse("[agent]\neffort = \"max\"\n").unwrap_err();
+        assert!(format!("{e:#}").contains("agent.effort"));
+        let e = Config::parse("[agents.a]\neffort = \"x\"\n").unwrap_err();
+        assert!(format!("{e:#}").contains("agents.a.effort"));
+    }
+
+    #[test]
+    fn catalog_overrides_models_per_kind_and_rejects_unknown_keys() {
+        let c = Config::parse("[catalog.codex]\nmodels = [\"m1\", \"m2\"]\n").unwrap();
+        assert_eq!(
+            c.catalog.models(AgentKind::Codex),
+            Some(&["m1".to_string(), "m2".to_string()][..])
+        );
+        assert_eq!(c.catalog.models(AgentKind::Claude), None);
+        assert!(Config::parse("[catalog.codex]\nmodel = [\"m\"]\n").is_err());
+        assert!(Config::parse("[catalog.agy]\nmodels = [\"m\"]\n").is_err());
     }
 
     #[test]
