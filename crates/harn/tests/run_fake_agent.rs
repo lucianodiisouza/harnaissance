@@ -374,3 +374,38 @@ fn without_env_docker_is_never_called() {
     );
     assert!(!log.exists());
 }
+
+#[test]
+fn project_memory_reaches_the_agent_prompt() {
+    let d = setup(&format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_LOG\"\necho fixed > done.txt\necho '{RESULT}'\n"
+    ));
+    let repo = d.path().join("repo");
+    std::fs::create_dir_all(repo.join(".harn")).unwrap();
+    std::fs::write(
+        repo.join(".harn/memory.md"),
+        "- [command] always run the zebra-lint before checks <!-- id=a1 hits=1 t=1 -->\n",
+    )
+    .unwrap();
+    let log = d.path().join("agent.log");
+    let out = Command::new(env!("CARGO_BIN_EXE_harn"))
+        .args(["run", "make done.txt say fixed"])
+        .current_dir(&repo)
+        .env("FAKE_LOG", &log)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let prompt = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        prompt.contains("<file path=\".harn/memory.md\">"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("- [command] always run the zebra-lint before checks"),
+        "{prompt}"
+    );
+}

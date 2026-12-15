@@ -54,9 +54,11 @@ impl MemoryGuard {
             root: root.to_path_buf(),
             original,
         };
-        for l in lessons {
-            crate::memory::add(root, l)?;
-        }
+        let entries = lessons
+            .iter()
+            .map(|l| crate::memory::Entry::new(crate::memory::Kind::Convention, l, None))
+            .collect();
+        crate::memory::add(root, entries)?;
         Ok(guard)
     }
 }
@@ -306,14 +308,16 @@ memory = ["one", "two"]
     #[test]
     fn memory_guard_seeds_and_restores_the_previous_file() {
         let d = tempfile::tempdir().unwrap();
-        crate::memory::add(d.path(), "old").unwrap();
+        let shown = |d: &Path| crate::memory::render(d, 1000);
+        let old = crate::memory::Entry::new(crate::memory::Kind::Convention, "old", None);
+        crate::memory::add(d.path(), vec![old]).unwrap();
         {
             let _g = MemoryGuard::set(d.path(), &["new".to_string()]).unwrap();
-            assert_eq!(crate::memory::render(d.path()), "- new");
+            assert_eq!(shown(d.path()).as_deref(), Some("- [convention] new"));
             let _off = MemoryGuard::set(d.path(), &[]).unwrap();
-            assert_eq!(crate::memory::render(d.path()), "");
+            assert_eq!(shown(d.path()), None);
         }
-        assert_eq!(crate::memory::render(d.path()), "- old");
+        assert_eq!(shown(d.path()).as_deref(), Some("- [convention] old"));
     }
 
     #[test]

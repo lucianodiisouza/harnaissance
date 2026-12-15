@@ -23,6 +23,9 @@ pub const MAX_FILE_BYTES: usize = 64 * 1024;
 /// compact, and a huge map is a sign something went wrong with generation.
 pub const MAX_MAP_BYTES: usize = 32 * 1024;
 
+/// The project memory block gets half of the map's budget.
+pub const MAX_MEMORY_BYTES: usize = MAX_MAP_BYTES / 2;
+
 #[derive(Debug, Default)]
 pub struct Context {
     /// Repo-relative paths included, in order.
@@ -49,6 +52,20 @@ pub fn build_with(
     extra: &[String],
     shared: &[(String, String)],
 ) -> Context {
+    build_full(dir, task, extra, shared, None)
+}
+
+/// Like [`build_with`], adding the project `memory` (already read from the
+/// project root, not `dir`) as a `.harn/memory.md` block after the repo map
+/// and before the extra and mentioned files. It is cut to
+/// [`MAX_MEMORY_BYTES`].
+pub fn build_full(
+    dir: &Path,
+    task: &str,
+    extra: &[String],
+    shared: &[(String, String)],
+    memory: Option<&str>,
+) -> Context {
     let mut paths: Vec<PathBuf> = RULES_FILES
         .iter()
         .map(PathBuf::from)
@@ -58,6 +75,7 @@ pub fn build_with(
     if dir.join(&map_path).is_file() && !paths.contains(&map_path) {
         paths.push(map_path.clone());
     }
+    let base_len = paths.len();
     let extra = extra
         .iter()
         .map(PathBuf::from)
@@ -73,7 +91,22 @@ pub fn build_with(
     let index = crate::index::load(dir).unwrap_or_default();
 
     let mut ctx = Context::default();
-    for rel in paths {
+    let mut memory = memory.filter(|m| !m.trim().is_empty());
+    let push_memory = |ctx: &mut Context, m: &str| {
+        let body = truncate(m.to_string(), MAX_MEMORY_BYTES);
+        ctx.text.push_str(&format!(
+            "<file path=\"{}\">\n{}\n</file>\n",
+            crate::memory::MEMORY_FILE,
+            body.trim_end()
+        ));
+        ctx.files.push(PathBuf::from(crate::memory::MEMORY_FILE));
+    };
+    for (i, rel) in paths.into_iter().enumerate() {
+        if i == base_len {
+            if let Some(m) = memory.take() {
+                push_memory(&mut ctx, m);
+            }
+        }
         let Ok(bytes) = std::fs::read(dir.join(&rel)) else {
             continue;
         };
@@ -97,6 +130,9 @@ pub fn build_with(
             body.trim_end()
         ));
         ctx.files.push(rel);
+    }
+    if let Some(m) = memory.take() {
+        push_memory(&mut ctx, m);
     }
     for (label, content) in shared {
         let body = truncate(content.clone(), MAX_FILE_BYTES);
@@ -211,6 +247,31 @@ mod tests {
         std::fs::write(d.path().join("src/main.rs"), "fn main() {}").unwrap();
         std::fs::write(d.path().join("Cargo.toml"), "[package]").unwrap();
         d
+    }
+
+    #[test]
+    fn memory_block_sits_after_the_map_and_before_mentions() {
+        let d = fixture();
+        std::fs::create_dir_all(d.path().join(".harn")).unwrap();
+        std::fs::write(d.path().join(REPO_MAP_FILE), "- map").unwrap();
+        let plain = build_with(d.path(), "see src/main.rs", &[], &[]);
+        assert!(!plain.text.contains(".harn/memory.md"));
+        let none = build_full(d.path(), "see src/main.rs", &[], &[], None);
+        assert_eq!(none.text, plain.text);
+        let ctx = build_full(d.path(), "see src/main.rs", &[], &[], Some("- [command] x"));
+        assert!(ctx
+            .text
+            .contains("<file path=\".harn/memory.md\">\n- [command] x\n</file>"));
+        let names: Vec<String> = ctx.files.iter().map(|p| p.display().to_string()).collect();
+        assert_eq!(
+            names,
+            [
+                "CLAUDE.md",
+                ".harn/index.md",
+                ".harn/memory.md",
+                "src/main.rs"
+            ]
+        );
     }
 
     #[test]
