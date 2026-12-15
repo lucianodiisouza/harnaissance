@@ -117,8 +117,15 @@ fn check_effort(field: &str, v: &Option<String>) -> Result<()> {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnvConfig {
-    /// The docker image.
-    pub image: String,
+    /// The docker image. Unset: the devcontainer's.
+    #[serde(default)]
+    pub image: Option<String>,
+    /// Take the image from a devcontainer: `true` for
+    /// `.devcontainer/devcontainer.json`, or the path of another file. Used
+    /// when `image` is unset; with neither, `.devcontainer/devcontainer.json`
+    /// is used if the repo has it.
+    #[serde(default)]
+    pub devcontainer: Option<DevContainer>,
     /// A compose file (relative to the repo) with service containers
     /// (postgres, redis...), brought up per card on its own network.
     #[serde(default)]
@@ -127,6 +134,14 @@ pub struct EnvConfig {
     /// by the project's cards.
     #[serde(default)]
     pub cache: Vec<String>,
+}
+
+/// `[env] devcontainer`: a switch or the path of a devcontainer.json.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum DevContainer {
+    Enabled(bool),
+    Path(String),
 }
 
 /// Tool rules allowed from the board, kept out of the versioned harn.toml:
@@ -872,6 +887,18 @@ impl Config {
             );
             anyhow::ensure!(!t.team.trim().is_empty(), "tracker.team cannot be empty");
         }
+        if let Some(e) = &config.env {
+            let image = e.image.as_deref().is_some_and(|i| !i.trim().is_empty());
+            let dev = match &e.devcontainer {
+                Some(DevContainer::Enabled(b)) => *b,
+                Some(DevContainer::Path(p)) => !p.trim().is_empty(),
+                None => false,
+            };
+            anyhow::ensure!(
+                image || dev,
+                "[env] needs an `image` or a `devcontainer` (true or a path)"
+            );
+        }
         anyhow::ensure!(
             config.max_cost_usd >= 0.0,
             "max_cost_usd cannot be negative"
@@ -1569,6 +1596,28 @@ provider = "openai"
         assert_eq!(c.max_attempts, 3);
         assert_eq!(c.agent.model.as_deref(), Some("sonnet"));
         assert_eq!(c.agent.command, "claude");
+    }
+
+    #[test]
+    fn env_is_optional_and_needs_an_image_or_a_devcontainer() {
+        assert!(Config::parse("").unwrap().env.is_none());
+        let c = Config::parse("[env]\nimage = \"img:1\"\ncache = [\"/c\"]").unwrap();
+        let e = c.env.unwrap();
+        assert_eq!(e.image.as_deref(), Some("img:1"));
+        assert_eq!(e.cache, ["/c"]);
+        let c = Config::parse("[env]\ndevcontainer = true").unwrap();
+        assert_eq!(
+            c.env.unwrap().devcontainer,
+            Some(DevContainer::Enabled(true))
+        );
+        let c = Config::parse("[env]\ndevcontainer = \"dc/x.json\"").unwrap();
+        assert_eq!(
+            c.env.unwrap().devcontainer,
+            Some(DevContainer::Path("dc/x.json".into()))
+        );
+        let err = Config::parse("[env]\nservices = \"c.yml\"").unwrap_err();
+        assert!(format!("{err:#}").contains("image"), "{err:#}");
+        assert!(Config::parse("[env]\ndevcontainer = false").is_err());
     }
 
     #[test]
