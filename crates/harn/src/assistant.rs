@@ -41,10 +41,35 @@ pub struct Session {
     pub is_goal: bool,
 }
 
+/// The most questions one `ask` keeps.
+pub const MAX_QUESTIONS: usize = 5;
+
+/// One clarifying question the assistant puts to the person.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Question {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub why: Option<String>,
+    #[serde(default)]
+    pub options: Vec<String>,
+    /// One of `options`.
+    #[serde(default)]
+    pub suggested: Option<String>,
+    #[serde(default)]
+    pub multi: bool,
+    #[serde(default)]
+    pub free_text: bool,
+}
+
 /// Something the assistant asks harn to do on the board.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "do", rename_all = "lowercase")]
 pub enum Action {
+    /// Questions for the person, answered through the next message.
+    Ask { questions: Vec<Question> },
     /// A new card, in Backlog unless `column` is `ready`.
     Create {
         title: String,
@@ -222,11 +247,43 @@ pub fn split_reply(text: &str) -> (String, Vec<Action>) {
         return (text.trim().to_string(), Vec::new());
     };
     let rest = &text[i + ACTIONS_MARKER.len()..];
-    let actions = match (rest.find('['), rest.rfind(']')) {
+    let items: Vec<serde_json::Value> = match (rest.find('['), rest.rfind(']')) {
         (Some(a), Some(b)) if b > a => serde_json::from_str(&rest[a..=b]).unwrap_or_default(),
         _ => Vec::new(),
     };
+    let actions = items
+        .into_iter()
+        .filter_map(|v| serde_json::from_value::<Action>(v).ok())
+        .filter_map(|a| match a {
+            Action::Ask { questions } => {
+                let questions = clean_questions(questions);
+                (!questions.is_empty()).then_some(Action::Ask { questions })
+            }
+            other => Some(other),
+        })
+        .collect();
     (text[..i].trim().to_string(), actions)
+}
+
+/// Keeps the usable questions: an id and a text, no repeated id, a suggestion
+/// that is one of the options, at most `MAX_QUESTIONS`.
+fn clean_questions(questions: Vec<Question>) -> Vec<Question> {
+    let mut out: Vec<Question> = Vec::new();
+    for mut q in questions {
+        q.id = q.id.trim().to_string();
+        q.text = q.text.trim().to_string();
+        if q.id.is_empty() || q.text.is_empty() || out.iter().any(|o| o.id == q.id) {
+            continue;
+        }
+        if q.suggested.as_ref().is_some_and(|s| !q.options.contains(s)) {
+            q.suggested = None;
+        }
+        out.push(q);
+        if out.len() == MAX_QUESTIONS {
+            break;
+        }
+    }
+    out
 }
 
 /// The assistant's agent config: the project's base agent, read-only.
@@ -392,6 +449,13 @@ pub fn system_prompt(project: &str, cfg: &Config, max_parallel: u32, snapshot: &
          {{\"do\": \"edit\", \"id\": \"...\", \"title\": \"...\", \"body\": \"...\", \"agent\": \"...\", \"priority\": 1}}\n\
          {{\"do\": \"move\", \"id\": \"...\", \"column\": \"ready\"}}  (backlog or ready only)\n\
          {{\"do\": \"plan\", \"id\": \"...\"}}  (backlog cards)\n\
+         {{\"do\": \"ask\", \"questions\": [{{\"id\": \"hosting\", \"text\": \"Where will it be hosted?\", \"why\": \"It decides the build setup.\", \"options\": [\"Vercel\", \"Netlify\"], \"suggested\": \"Vercel\", \"multi\": false, \"free_text\": true}}]}}  (at most 5 questions; `suggested` is one of `options`)\n\
+         Ask when open decisions would change the plan (stack, hosting, providers, style, what \
+         content exists). Do not ask for scoped tasks or for things that can be a placeholder. \
+         Ask in short rounds, the highest-impact questions first, each with a suggestion and a \
+         one-line `why`. Stop asking as soon as no remaining answer would change the plan; then \
+         end with a short scope summary and ask the person to confirm before creating cards. \
+         Never mix an `ask` with board changes in one answer.\n\
          `kind` is `task` (default) or `epic`; `parent` and `dependsOn` name an existing card id \
          or the exact title of a card created earlier in the same answer.\n\
          Priority goes from 0 (P0, urgent) to 3 (P3, low); agents take Ready cards by \
@@ -481,6 +545,88 @@ mod tests {
         assert!(p.contains("kind: epic"));
         assert!(p.contains("Never put one big spec in Ready"));
         assert!(p.contains("\"dependsOn\": []"));
+    }
+
+    #[test]
+    fn the_prompt_documents_ask() {
+        let p = system_prompt("p", &Config::default(), 2, "");
+        assert!(p.contains("\"do\": \"ask\""));
+        assert!(p.contains("confirm before creating cards"));
+    }
+
+    fn ask(items: &str) -> Vec<Action> {
+        split_reply(&format!("x\nACTIONS: [{items}]")).1
+    }
+
+    #[test]
+    fn ask_parses_with_defaults() {
+        let a = ask(
+            "{\"do\":\"ask\",\"questions\":[{\"id\":\"h\",\"text\":\"Where?\",\"why\":\"Build\",\
+             \"options\":[\"A\",\"B\"],\"suggested\":\"B\",\"multi\":true,\"free_text\":true},\
+             {\"id\":\"s\",\"text\":\"Style?\"}]}",
+        );
+        let [Action::Ask { questions }] = a.as_slice() else {
+            panic!("{a:?}")
+        };
+        assert_eq!(questions.len(), 2);
+        assert_eq!(questions[0].suggested.as_deref(), Some("B"));
+        assert!(questions[0].multi && questions[0].free_text);
+        assert!(questions[1].options.is_empty() && !questions[1].multi);
+    }
+
+    #[test]
+    fn malformed_items_do_not_drop_the_good_ones() {
+        let a = ask(
+            "{\"do\":\"nope\"},{\"do\":\"create\",\"title\":\"A\"},5,\
+             {\"do\":\"ask\",\"questions\":[{\"id\":\"\",\"text\":\"x\"},{\"id\":\"a\",\"text\":\"\"},\
+             {\"id\":\"b\",\"text\":\"ok\"}]},{\"do\":\"ask\",\"questions\":[{\"id\":\"\",\"text\":\"\"}]}",
+        );
+        assert_eq!(a.len(), 2);
+        assert!(matches!(&a[0], Action::Create { title, .. } if title == "A"));
+        assert!(
+            matches!(&a[1], Action::Ask { questions } if questions.len() == 1 && questions[0].id == "b")
+        );
+    }
+
+    #[test]
+    fn a_bad_suggestion_is_dropped_alone() {
+        let a = ask(
+            "{\"do\":\"ask\",\"questions\":[{\"id\":\"a\",\"text\":\"t\",\"options\":[\"x\"],\"suggested\":\"y\"}]}",
+        );
+        let [Action::Ask { questions }] = a.as_slice() else {
+            panic!("{a:?}")
+        };
+        assert_eq!(questions[0].suggested, None);
+        assert_eq!(questions[0].options, ["x"]);
+    }
+
+    #[test]
+    fn ask_keeps_five_questions_and_unique_ids() {
+        let qs: Vec<String> = (0..8)
+            .map(|i| format!("{{\"id\":\"q{}\",\"text\":\"t\"}}", i % 7))
+            .collect();
+        let a = ask(&format!(
+            "{{\"do\":\"ask\",\"questions\":[{}]}}",
+            qs.join(",")
+        ));
+        let [Action::Ask { questions }] = a.as_slice() else {
+            panic!("{a:?}")
+        };
+        let ids: Vec<&str> = questions.iter().map(|q| q.id.as_str()).collect();
+        assert_eq!(ids, ["q0", "q1", "q2", "q3", "q4"]);
+        let dup = ask("{\"do\":\"ask\",\"questions\":[{\"id\":\"a\",\"text\":\"1\"},{\"id\":\"a\",\"text\":\"2\"}]}");
+        assert!(
+            matches!(&dup[0], Action::Ask { questions } if questions.len() == 1 && questions[0].text == "1")
+        );
+    }
+
+    #[test]
+    fn an_ask_can_sit_next_to_a_create() {
+        let a = ask(
+            "{\"do\":\"ask\",\"questions\":[{\"id\":\"a\",\"text\":\"t\"}]},{\"do\":\"create\",\"title\":\"A\"}",
+        );
+        assert!(matches!(&a[0], Action::Ask { .. }));
+        assert!(matches!(&a[1], Action::Create { .. }));
     }
 
     #[test]

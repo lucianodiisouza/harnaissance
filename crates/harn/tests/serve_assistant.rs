@@ -357,3 +357,90 @@ fn without_checks_a_product_request_starts_with_a_setup_card() {
         assert_eq!(by(t)["dependsOn"], json!([setup["id"]]));
     }
 }
+
+#[test]
+fn an_ask_round_stores_questions_and_the_answers_lead_to_cards() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let ask = serde_json::to_string(&json!([
+        { "do": "ask", "questions": [
+            { "id": "hosting", "text": "Which hosting?", "why": "Sets the build",
+              "options": ["Vercel", "Netlify"], "suggested": "Vercel", "free_text": true },
+            { "id": "", "text": "dropped" }
+        ] }
+    ]))
+    .unwrap();
+    let create = serde_json::to_string(&json!([
+        { "do": "create", "title": "Deploy to Vercel", "body": "Set it up" }
+    ]))
+    .unwrap();
+    std::fs::write(
+        d.path().join("ask.json"),
+        reply_line(&format!("Two things.\nACTIONS: {ask}")),
+    )
+    .unwrap();
+    std::fs::write(
+        d.path().join("create.json"),
+        reply_line(&format!("Done.\nACTIONS: {create}")),
+    )
+    .unwrap();
+    let agent = d.path().join("fake-agent");
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *\"--resume\"*) cat {dir}/create.json ;;\n  *) cat {dir}/ask.json ;;\nesac\n",
+            dir = d.path().display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!("[agent]\ncommand = \"{}\"\n", agent.display()),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+         && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    let s = call(
+        &app,
+        Method::Post,
+        "/api/projects/demo/sessions",
+        json!({ "text": "Build me a site" }),
+    );
+    let url = format!("/api/projects/demo/sessions/{}", s["id"].as_str().unwrap());
+    let v = settle(&app, &url);
+    let e = v["entries"].as_array().unwrap();
+    assert_eq!(e.len(), 3, "{e:?}");
+    assert_eq!(e[2]["author"], "harn");
+    assert_eq!(e[2]["kind"], "questions");
+    assert_eq!(e[2]["text"], "1. Which hosting?");
+    let qs = e[2]["meta"]["questions"].as_array().unwrap();
+    assert_eq!(qs.len(), 1);
+    assert_eq!(qs[0]["id"], "hosting");
+    assert_eq!(qs[0]["suggested"], "Vercel");
+    assert_eq!(qs[0]["options"], json!(["Vercel", "Netlify"]));
+    assert_eq!(qs[0]["free_text"], true);
+
+    call(
+        &app,
+        Method::Post,
+        &url,
+        json!({ "text": "Q: Which hosting?\nA: Vercel" }),
+    );
+    settle(&app, &url);
+    let cards = call(&app, Method::Get, "/api/tasks?project=demo", json!(null));
+    let cards = cards.as_array().unwrap();
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    assert_eq!(cards[0]["title"], "Deploy to Vercel");
+}
