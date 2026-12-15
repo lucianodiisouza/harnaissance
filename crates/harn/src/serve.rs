@@ -18,7 +18,7 @@ use crate::agent;
 use crate::approvals::{self, Step};
 use crate::assistant::{self, Action, Sessions};
 use crate::board::{self, Board, ChatEntry, Column, Kind, RouteRecord, Source, Task};
-use crate::config::{self, Config, RouteRole};
+use crate::config::{self, AskMode, Config, RouteRole};
 use crate::container;
 use crate::deploy;
 use crate::errlog;
@@ -877,7 +877,7 @@ impl App {
             if let Some(s) = fired {
                 let app = Arc::clone(self);
                 let (p2, id, text) = (p.clone(), s.id.clone(), goal_text);
-                std::thread::spawn(move || app.answer(&p2, &id, &text));
+                std::thread::spawn(move || app.answer(&p2, &id, &text, None));
             }
         }
         Ok(())
@@ -2163,7 +2163,9 @@ impl App {
     /// A message to the project's assistant: starts a session when `sid` is
     /// `None`, and answers in the background.
     fn ask(&self, project: &str, sid: Option<&str>, body: &str) -> Reply {
-        let text = parse::<TextBody>(body)?.text.trim().to_string();
+        let parsed = parse::<TextBody>(body)?;
+        let text = parsed.text.trim().to_string();
+        let ask = parse_ask(parsed.ask.as_deref())?;
         if text.is_empty() {
             return Err(bad("empty message"));
         }
@@ -2189,16 +2191,16 @@ impl App {
             .and_then(|w| w.upgrade())
             .ok_or_else(|| Fail(500, "server not ready".into()))?;
         let (p2, id) = (p.clone(), s.id.clone());
-        std::thread::spawn(move || app.answer(&p2, &id, &text));
+        std::thread::spawn(move || app.answer(&p2, &id, &text, ask));
         Ok(json!(s))
     }
 
-    fn answer(&self, p: &Project, sid: &str, text: &str) {
+    fn answer(&self, p: &Project, sid: &str, text: &str, ask: Option<AskMode>) {
         let sessions = Sessions::open(&p.path);
         let Ok(Some(session)) = sessions.get(sid) else {
             return;
         };
-        let outcome = self.ask_agent(p, &session, text);
+        let outcome = self.ask_agent(p, &session, text, ask);
         let mut cards = Vec::new();
         let (mut tokens, mut cost, mut claude) = (0, 0.0, session.claude_session.clone());
         match outcome {
@@ -2283,6 +2285,7 @@ impl App {
         p: &Project,
         session: &assistant::Session,
         text: &str,
+        ask: Option<AskMode>,
     ) -> Result<(agent::AgentResult, String)> {
         let cfg = Config::load(&p.path)?;
         let mut acfg = assistant::agent_config(&cfg);
@@ -2301,7 +2304,14 @@ impl App {
         });
         let max = self.reg.settings()?.max_parallel;
         let brief = crate::context::read_brief(&p.path, &cfg.brief);
-        let system = assistant::system_prompt(&p.name, &cfg, max, &snapshot, brief.as_deref());
+        let system = assistant::system_prompt(
+            &p.name,
+            &cfg,
+            max,
+            &snapshot,
+            brief.as_deref(),
+            effective_ask(ask, &cfg),
+        );
         let mut draft = agent::Draft::default();
         let mut on_event = |event: &Value| {
             self.note(&session.id, event);
@@ -5448,6 +5458,27 @@ fn complete_via_pr(p: &Project, board: &Board, t: &mut Task) -> Result<()> {
 #[derive(Deserialize)]
 struct TextBody {
     text: String,
+    /// Chat messages only: overrides `[chat] ask` for this message.
+    #[serde(default)]
+    ask: Option<String>,
+}
+
+/// The per-message `ask` override, or a 400 naming the allowed values.
+fn parse_ask(v: Option<&str>) -> std::result::Result<Option<AskMode>, Fail> {
+    match v {
+        None => Ok(None),
+        Some("auto") => Ok(Some(AskMode::Auto)),
+        Some("always") => Ok(Some(AskMode::Always)),
+        Some("never") => Ok(Some(AskMode::Never)),
+        Some(o) => Err(bad(format!(
+            "ask must be \"auto\", \"always\" or \"never\", not \"{o}\""
+        ))),
+    }
+}
+
+/// The message's override when given, else the project's setting.
+fn effective_ask(over: Option<AskMode>, cfg: &Config) -> AskMode {
+    over.unwrap_or(cfg.chat.ask)
 }
 
 const BRIEF_CARD_TITLE: &str = "Update the project brief";
@@ -6517,6 +6548,17 @@ pub fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_message_override_wins_over_the_project_setting() {
+        let mut cfg = Config::default();
+        cfg.chat.ask = AskMode::Never;
+        assert_eq!(effective_ask(None, &cfg), AskMode::Never);
+        assert_eq!(effective_ask(Some(AskMode::Always), &cfg), AskMode::Always);
+        assert_eq!(parse_ask(None).unwrap(), None);
+        assert_eq!(parse_ask(Some("always")).unwrap(), Some(AskMode::Always));
+        assert_eq!(parse_ask(Some("sometimes")).unwrap_err().0, 400);
+    }
 
     #[test]
     fn route_totals_count_cards_and_sum_cost_per_route() {

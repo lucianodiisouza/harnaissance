@@ -12,7 +12,7 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::board::{new_id, valid_id, ChatEntry, Column, Kind, Task};
-use crate::config::{Config, READ_ONLY_TOOLS};
+use crate::config::{AskMode, Config, READ_ONLY_TOOLS};
 use crate::runlog::now_ms;
 
 pub const ACTIONS_MARKER: &str = "ACTIONS:";
@@ -422,7 +422,30 @@ pub fn system_prompt(
     max_parallel: u32,
     snapshot: &str,
     brief: Option<&str>,
+    ask: AskMode,
 ) -> String {
+    let ask_mode = match ask {
+        AskMode::Auto => {
+            "Ask only when open decisions would change the plan (stack, hosting, providers, \
+             style, what content exists). Do not ask for scoped tasks or for things that can be \
+             a placeholder. Ask in short rounds, the highest-impact questions first, each with a \
+             suggestion and a one-line `why`. Stop asking as soon as no remaining answer would \
+             change the plan; then end with a short scope summary and ask the person to confirm \
+             before creating cards."
+        }
+        AskMode::Always => {
+            "Ask first: before you create or plan any card, ask at least one round of short \
+             questions with an `ask` action, each with a suggestion and a one-line `why`. Skip \
+             it only when the request is trivially scoped or the brief already answers it. \
+             Then end with a short scope summary and ask the person to confirm before creating \
+             cards."
+        }
+        AskMode::Never => {
+            "Do not ask questions: choose sensible defaults, use placeholders for what is \
+             unknown, and say which defaults you chose in your answer. Never send an `ask` \
+             action."
+        }
+    };
     let brief = match brief.filter(|b| !b.trim().is_empty()) {
         Some(b) => format!(
             "The project brief ({}) holds what the person already decided:\n<brief>\n{}\n</brief>\n\
@@ -473,11 +496,7 @@ pub fn system_prompt(
          {{\"do\": \"plan\", \"id\": \"...\"}}  (backlog cards)\n\
          {{\"do\": \"brief\", \"content\": \"# Brief\\n...\"}}  (the whole brief, in markdown)\n\
          {{\"do\": \"ask\", \"questions\": [{{\"id\": \"hosting\", \"text\": \"Where will it be hosted?\", \"why\": \"It decides the build setup.\", \"options\": [\"Vercel\", \"Netlify\"], \"suggested\": \"Vercel\", \"multi\": false, \"free_text\": true}}]}}  (at most 5 questions; `suggested` is one of `options`)\n\
-         Ask when open decisions would change the plan (stack, hosting, providers, style, what \
-         content exists). Do not ask for scoped tasks or for things that can be a placeholder. \
-         Ask in short rounds, the highest-impact questions first, each with a suggestion and a \
-         one-line `why`. Stop asking as soon as no remaining answer would change the plan; then \
-         end with a short scope summary and ask the person to confirm before creating cards. \
+         {ask_mode}\
          Never mix an `ask` with board changes in one answer.\n\
          Send the `brief` action only after the person has confirmed a scope summary, never \
          for guesses. Its `content` is the complete brief and replaces the file (default \
@@ -520,15 +539,30 @@ mod tests {
     #[test]
     fn the_brief_is_in_the_prompt_only_when_there_is_one() {
         let cfg = Config::default();
-        let with = system_prompt("p", &cfg, 1, "", Some("Hosting: Vercel"));
+        let with = system_prompt("p", &cfg, 1, "", Some("Hosting: Vercel"), AskMode::Auto);
         assert!(with.contains("Hosting: Vercel") && with.contains("docs/brief.md"));
         assert!(with.contains("ask only about what it does not answer"));
-        let without = system_prompt("p", &cfg, 1, "", None);
+        let without = system_prompt("p", &cfg, 1, "", None, AskMode::Auto);
         assert!(without.contains("no project brief yet"));
-        assert_eq!(without, system_prompt("p", &cfg, 1, "", Some("  \n")));
+        assert_eq!(
+            without,
+            system_prompt("p", &cfg, 1, "", Some("  \n"), AskMode::Auto)
+        );
     }
 
     use super::*;
+
+    #[test]
+    fn each_ask_mode_has_its_own_text() {
+        let p = |m| system_prompt("p", &Config::default(), 1, "", None, m);
+        let (auto, always, never) = (p(AskMode::Auto), p(AskMode::Always), p(AskMode::Never));
+        let a = "Ask only when open decisions would change the plan";
+        let b = "Ask first: before you create or plan any card";
+        let c = "Do not ask questions: choose sensible defaults";
+        assert!(auto.contains(a) && !auto.contains(b) && !auto.contains(c));
+        assert!(always.contains(b) && !always.contains(a) && !always.contains(c));
+        assert!(never.contains(c) && !never.contains(a) && !never.contains(b));
+    }
 
     #[test]
     fn brief_action_parses_and_the_prompt_says_when_to_send_it() {
@@ -539,7 +573,7 @@ mod tests {
                 content: "# B".into()
             }]
         );
-        let p = system_prompt("p", &Config::default(), 1, "", None);
+        let p = system_prompt("p", &Config::default(), 1, "", None, AskMode::Auto);
         assert!(p.contains("\"do\": \"brief\""), "{p}");
         assert!(p.contains("only after the person has confirmed a scope summary"));
         assert!(p.contains("Placeholders"));
@@ -559,9 +593,9 @@ mod tests {
     #[test]
     fn the_checks_setup_rule_appears_only_without_checks() {
         let mut cfg = Config::default();
-        assert!(!system_prompt("p", &cfg, 1, "", None).contains("checks setup card"));
+        assert!(!system_prompt("p", &cfg, 1, "", None, AskMode::Auto).contains("checks setup card"));
         cfg.checks.clear();
-        let p = system_prompt("p", &cfg, 1, "", None);
+        let p = system_prompt("p", &cfg, 1, "", None, AskMode::Auto);
         assert!(p.contains("checks setup card"), "{p}");
         assert!(p.contains("`dependsOn`"));
     }
@@ -597,7 +631,7 @@ mod tests {
 
     #[test]
     fn the_prompt_routes_product_requests() {
-        let p = system_prompt("p", &Config::default(), 2, "", None);
+        let p = system_prompt("p", &Config::default(), 2, "", None, AskMode::Auto);
         assert!(p.contains("product-sized"));
         assert!(p.contains("`plan` action"));
         assert!(p.contains("kind: epic"));
@@ -607,7 +641,7 @@ mod tests {
 
     #[test]
     fn the_prompt_documents_ask() {
-        let p = system_prompt("p", &Config::default(), 2, "", None);
+        let p = system_prompt("p", &Config::default(), 2, "", None, AskMode::Auto);
         assert!(p.contains("\"do\": \"ask\""));
         assert!(p.contains("confirm before creating cards"));
     }
@@ -689,7 +723,7 @@ mod tests {
 
     #[test]
     fn the_prompt_asks_for_full_specs() {
-        let p = system_prompt("p", &Config::default(), 2, "", None);
+        let p = system_prompt("p", &Config::default(), 2, "", None, AskMode::Auto);
         assert!(p.contains("## Acceptance criteria"));
         assert!(p.contains("at most 8 cards"));
     }

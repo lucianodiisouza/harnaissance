@@ -159,6 +159,12 @@ pub fn system_prompt(
     } else {
         ""
     };
+    let assumed = if cfg.chat.ask == crate::config::AskMode::Always {
+        "- The person wants to review open decisions: list in the spec's Context each open \
+         decision you assumed, so they can correct it.\n"
+    } else {
+        ""
+    };
     format!(
         "You are running under harn (Harnaissance), an orchestrator for coding agents.\n\
          {role}\n\n\
@@ -186,7 +192,7 @@ pub fn system_prompt(
          of the repo-relative files or folders it will change. Prefer naming files over \
          whole directories. Two cards on the board with overlapping \"touches\" never run \
          at the same time, so keep it accurate and keep it short.\n\
-         {setup}\
+         {setup}{assumed}\
          End your answer with one line: {PLAN_MARKER} followed by JSON \
          {{\"title\": \"...\", \"body\": \"...\", \"agent\": null, \"depends_on_cards\": [], \
          \"touches\": [], \"subtasks\": [{{\"title\": \"...\", \"body\": \"...\", \"agent\": null, \
@@ -195,6 +201,7 @@ pub fn system_prompt(
          Repository context:\n{ctx}",
         spec = crate::board::SPEC_FORMAT,
         setup = setup,
+        assumed = assumed,
     )
 }
 
@@ -280,6 +287,17 @@ pub fn plan(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn always_asks_the_planner_to_list_assumed_decisions() {
+        let mut cfg = Config::default();
+        let base = system_prompt(&cfg, &[], "CTX", &[], &[]);
+        assert!(!base.contains("each open decision you assumed"));
+        cfg.chat.ask = crate::config::AskMode::Always;
+        assert!(
+            system_prompt(&cfg, &[], "CTX", &[], &[]).contains("each open decision you assumed")
+        );
+    }
+
     #[test]
     fn the_prompt_says_to_read_the_brief_first() {
         let p = system_prompt(&Config::default(), &[], "CTX", &[], &[]);

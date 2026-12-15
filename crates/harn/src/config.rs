@@ -24,6 +24,8 @@ pub struct Config {
     pub agents: BTreeMap<String, Profile>,
     /// A reviewer agent that reads the diff after the checks pass.
     pub review: ReviewConfig,
+    /// How the project chat behaves (`[chat]`).
+    pub chat: ChatConfig,
     /// Start the app and check the card's acceptance criteria against it.
     pub verify: VerifyConfig,
     /// Stop a card once its runs cost this much (USD), counting every
@@ -623,6 +625,35 @@ pub struct Autopilot {
     pub goal_every_minutes: u64,
 }
 
+/// `[chat]`: how the project chat behaves.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChatConfig {
+    /// Whether the chat asks questions before it writes cards.
+    pub ask: AskMode,
+}
+
+/// How much the chat asks before building: only when decisions would change
+/// the plan (`auto`), always a round first, or never.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AskMode {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+impl AskMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AskMode::Auto => "auto",
+            AskMode::Always => "always",
+            AskMode::Never => "never",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Push {
@@ -848,6 +879,7 @@ impl Default for Config {
             agent: AgentConfig::default(),
             agents: BTreeMap::new(),
             review: ReviewConfig::default(),
+            chat: ChatConfig::default(),
             verify: VerifyConfig::default(),
             max_cost_usd: 0.0,
             autopilot: Autopilot::default(),
@@ -1164,6 +1196,9 @@ pub struct Knobs {
     /// How often the goal fires, in minutes. 0 means off.
     #[serde(default)]
     pub goal_every_minutes: u64,
+    /// Whether the chat asks questions before building (`[chat] ask`).
+    #[serde(default)]
+    pub ask: AskMode,
 }
 
 impl Config {
@@ -1180,6 +1215,7 @@ impl Config {
             prefix: self.board.prefix.clone(),
             goal: self.autopilot.goal.clone(),
             goal_every_minutes: self.autopilot.goal_every_minutes,
+            ask: self.chat.ask,
         }
     }
 }
@@ -1302,6 +1338,13 @@ pub fn set_knobs(text: &str, k: &Knobs) -> Result<String> {
         "goal_every_minutes",
         value(k.goal_every_minutes as i64),
         k.goal_every_minutes == 0,
+    );
+    put(
+        &mut doc,
+        Some("chat"),
+        "ask",
+        value(k.ask.as_str()),
+        k.ask == AskMode::Auto,
     );
     let out = doc.to_string();
     Config::parse(&out)?;
@@ -1469,6 +1512,29 @@ pub fn allow_local(root: &Path, agent: Option<&str>, rule: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chat_ask_parses_each_value_and_defaults_to_auto() {
+        assert_eq!(Config::default().chat.ask, AskMode::Auto);
+        assert_eq!(Config::parse("[chat]\n").unwrap().chat.ask, AskMode::Auto);
+        for (v, m) in [
+            ("auto", AskMode::Auto),
+            ("always", AskMode::Always),
+            ("never", AskMode::Never),
+        ] {
+            let c = Config::parse(&format!("[chat]\nask = \"{v}\"\n")).unwrap();
+            assert_eq!(c.chat.ask, m);
+            assert_eq!(c.knobs().ask, m);
+        }
+        let e = format!(
+            "{:#}",
+            Config::parse("[chat]\nask = \"sometimes\"\n").unwrap_err()
+        );
+        assert!(
+            e.contains("auto") && e.contains("always") && e.contains("never"),
+            "{e}"
+        );
+    }
+
     #[test]
     fn approvals_parse_default_empty_and_reject_negative_cost() {
         let c = Config::parse(
@@ -1935,14 +2001,20 @@ provider = "openai"
         k.review = true;
         k.land = Land::Merge;
         k.push = Push::Auto;
+        k.ask = AskMode::Never;
         k.idle_minutes = 5;
         let out = set_knobs(text, &k).unwrap();
         assert!(out.starts_with("# done means\n"));
         assert!(out.contains("model = \"sonnet\" # cheap"));
         assert!(out.contains("max_cost_usd = 3\n"));
         assert!(out.contains("push = \"auto\""));
+        assert!(out.contains("[chat]\nask = \"never\""));
         let c = Config::parse(&out).unwrap();
         assert_eq!(c.knobs(), k);
+        let mut back = k.clone();
+        back.ask = AskMode::Auto;
+        // Already in the file, so it is kept at its default rather than removed.
+        assert!(set_knobs(&out, &back).unwrap().contains("ask = \"auto\""));
         // Back to no cap removes the line; merge without review is refused.
         k.max_cost_usd = 0.0;
         assert!(!set_knobs(&out, &k).unwrap().contains("max_cost_usd"));

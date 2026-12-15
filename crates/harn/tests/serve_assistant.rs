@@ -530,3 +530,77 @@ fn a_brief_action_creates_one_ready_card_and_updates_it_while_open() {
     assert!(body.contains("Audience: students"), "{body}");
     assert!(!body.contains("teachers"), "{body}");
 }
+
+#[test]
+fn the_ask_mode_reaches_the_prompt_per_message_and_resets() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let args = d.path().join("args-ask");
+    let agent = d.path().join("fake-agent");
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\necho \"$*\" > {}\nprintf '%s\\n' '{}'\n",
+            args.display(),
+            reply_line("ok")
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "[agent]\ncommand = \"{}\"\n\n[chat]\nask = \"never\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+         && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    let never = "Do not ask questions: choose sensible defaults";
+    let always = "Ask first: before you create or plan any card";
+
+    let s = call(
+        &app,
+        Method::Post,
+        "/api/projects/demo/sessions",
+        json!({ "text": "hello" }),
+    );
+    let url = format!("/api/projects/demo/sessions/{}", s["id"].as_str().unwrap());
+    settle(&app, &url);
+    let seen = std::fs::read_to_string(&args).unwrap();
+    assert!(seen.contains(never) && !seen.contains(always), "{seen}");
+
+    call(
+        &app,
+        Method::Post,
+        &url,
+        json!({ "text": "again", "ask": "always" }),
+    );
+    settle(&app, &url);
+    let seen = std::fs::read_to_string(&args).unwrap();
+    assert!(seen.contains(always) && !seen.contains(never), "{seen}");
+
+    call(&app, Method::Post, &url, json!({ "text": "and again" }));
+    settle(&app, &url);
+    let seen = std::fs::read_to_string(&args).unwrap();
+    assert!(seen.contains(never) && !seen.contains(always), "{seen}");
+
+    let (code, _) = app.handle(
+        &Method::Post,
+        &url,
+        &json!({ "text": "x", "ask": "maybe" }).to_string(),
+    );
+    assert_eq!(code, 400);
+}
