@@ -18,6 +18,7 @@ use crate::agent;
 use crate::assistant::{self, Action, Sessions};
 use crate::board::{self, Board, ChatEntry, Column, Kind, Source, Task};
 use crate::config::{self, Config};
+use crate::deploy;
 use crate::errlog;
 use crate::gh;
 use crate::git;
@@ -73,6 +74,8 @@ pub struct App {
     this: std::sync::OnceLock<std::sync::Weak<App>>,
     /// The last push of each project, by project id.
     pushes: Mutex<HashMap<String, PushRun>>,
+    /// Ids of projects with a deploy running now.
+    deploying: Mutex<HashSet<String>>,
     /// Holds the machine awake while `running` is non-empty.
     power: Mutex<crate::power::Hold>,
     /// Whether this server was started with `--insecure-no-auth`.
@@ -304,6 +307,7 @@ impl App {
             }),
             this: std::sync::OnceLock::new(),
             pushes: Mutex::new(HashMap::new()),
+            deploying: Mutex::new(HashSet::new()),
             power: Mutex::new(crate::power::Hold::default()),
             insecure: std::sync::OnceLock::new(),
             inbox: inbox::Cache::default(),
@@ -1970,7 +1974,8 @@ impl App {
                     Some(g) => self.reg.get_group(g)?,
                     None => None,
                 };
-                Ok(json!({ "spend24h": spend, "knobs": knobs, "group": group }))
+                let deploy = self.deploy_state(&p, false);
+                Ok(json!({ "spend24h": spend, "knobs": knobs, "group": group, "deploy": deploy }))
             }
             (Post, ["api", "groups"]) => self.add_group(body),
             (Patch, ["api", "groups", id]) => self.patch_group(id, body),
@@ -2010,8 +2015,29 @@ impl App {
             (Get, ["api", "projects", id, "push"]) => self.push_state(&self.project(id)?),
             (Post, ["api", "projects", id, "push"]) => {
                 let p = self.project(id)?;
-                self.start_push(&p)?;
+                self.start_push(&p, None)?;
                 self.push_state(&p)
+            }
+            (Get, ["api", "projects", id, "deploy"]) => {
+                Ok(self.deploy_state(&self.project(id)?, true))
+            }
+            (Post, ["api", "projects", id, "deploy"]) => {
+                let p = self.project(id)?;
+                self.start_deploy(&p, None, false)?;
+                Ok(self.deploy_state(&p, true))
+            }
+            (Post, ["api", "projects", id, "deploy", "retry"]) => {
+                let p = self.project(id)?;
+                let card = deploy::load_state(&p.path).last.and_then(|l| l.card);
+                self.start_deploy(&p, card.as_deref(), true)?;
+                Ok(self.deploy_state(&p, true))
+            }
+            (Post, ["api", "projects", id, "deploy", "clear"]) => {
+                let p = self.project(id)?;
+                let mut state = deploy::load_state(&p.path);
+                state.held = false;
+                deploy::save_state(&p.path, &state)?;
+                Ok(self.deploy_state(&p, true))
             }
             (Get, ["api", "projects", id, "knobs"]) => {
                 let p = self.project(id)?;
@@ -3468,7 +3494,7 @@ impl App {
 
     /// Pushes in the background; one push per project at a time. The board
     /// polls `push_state` for the outcome.
-    fn start_push(&self, p: &Project) -> std::result::Result<(), Fail> {
+    fn start_push(&self, p: &Project, card: Option<&str>) -> std::result::Result<(), Fail> {
         let cfg = Config::load(&p.path).map_err(|e| bad(format!("{e:#}")))?;
         if cfg.autopilot.push == config::Push::Off {
             return Err(conflict(
@@ -3495,24 +3521,127 @@ impl App {
             .and_then(|w| w.upgrade())
             .ok_or_else(|| Fail(500, "server not ready".into()))?;
         let p = p.clone();
+        let card = card.map(str::to_string);
         std::thread::spawn(move || {
             let res = remote::push(&p.path, remote::REMOTE, &cfg.checks);
-            let mut all = app.pushes.lock().unwrap();
-            let run = all.entry(p.id.clone()).or_default();
-            run.pushing = false;
-            run.at = Some(crate::runlog::now_ms() as u64);
-            match res {
-                Ok(m) => {
-                    run.message = Some(m);
-                    run.error = None;
+            let pushed = res.is_ok();
+            {
+                let mut all = app.pushes.lock().unwrap();
+                let run = all.entry(p.id.clone()).or_default();
+                run.pushing = false;
+                run.at = Some(crate::runlog::now_ms() as u64);
+                match res {
+                    Ok(m) => {
+                        run.message = Some(m);
+                        run.error = None;
+                    }
+                    Err(e) => {
+                        run.message = None;
+                        run.error = Some(format!("{e:#}"));
+                    }
                 }
-                Err(e) => {
-                    run.message = None;
-                    run.error = Some(format!("{e:#}"));
-                }
+            }
+            // The deploy starts only after a push that went through.
+            if pushed && cfg.deploy.when == config::DeployWhen::Auto {
+                let _ = app.start_deploy(&p, card.as_deref(), false);
             }
         });
         Ok(())
+    }
+
+    /// Runs the project's deploy command in the background; one deploy per
+    /// project at a time, and none while the project is held after a failure
+    /// (unless `retry`, which lifts the hold first).
+    fn start_deploy(
+        &self,
+        p: &Project,
+        card: Option<&str>,
+        retry: bool,
+    ) -> std::result::Result<(), Fail> {
+        let cfg = Config::load(&p.path).map_err(|e| bad(format!("{e:#}")))?;
+        if cfg.deploy.command.is_none() {
+            return Err(conflict(
+                "no deploy command is configured ([deploy] command)",
+            ));
+        }
+        let app = self
+            .this
+            .get()
+            .and_then(|w| w.upgrade())
+            .ok_or_else(|| Fail(500, "server not ready".into()))?;
+        {
+            let mut running = self.deploying.lock().unwrap();
+            if running.contains(&p.id) {
+                return Err(conflict("already deploying"));
+            }
+            let mut state = deploy::load_state(&p.path);
+            if state.held {
+                if !retry {
+                    return Err(conflict("deploys are held after a failure"));
+                }
+                state.held = false;
+                deploy::save_state(&p.path, &state)?;
+            }
+            running.insert(p.id.clone());
+        }
+        let p = p.clone();
+        let card = card.map(str::to_string);
+        std::thread::spawn(move || {
+            let timeout = Duration::from_secs(cfg.deploy.timeout_minutes * 60);
+            let last = deploy::execute(
+                &p.path,
+                &cfg.deploy,
+                timeout,
+                Duration::from_secs(3),
+                card.as_deref(),
+            );
+            let mut state = deploy::load_state(&p.path);
+            state.held = !last.ok;
+            state.last = Some(last.clone());
+            let _ = deploy::save_state(&p.path, &state);
+            let line = if last.ok {
+                format!("Deployed {}", last.sha.as_deref().unwrap_or("HEAD"))
+            } else {
+                let rolled = if last.rolled_back {
+                    " (rolled back)"
+                } else {
+                    ""
+                };
+                format!(
+                    "Deploy failed: {}{rolled}",
+                    last.reason.as_deref().unwrap_or("unknown")
+                )
+            };
+            if let Some(id) = &card {
+                let _g = app.lock.lock().unwrap();
+                let _ =
+                    Board::open(&p.path).post(id, &ChatEntry::new("harn", "status", line.clone()));
+            }
+            if !last.ok {
+                app.reg
+                    .notify_push(&format!("{} deploy failed", p.name), &line);
+            }
+            app.deploying.lock().unwrap().remove(&p.id);
+        });
+        Ok(())
+    }
+
+    /// The deploy state and the latest log, for the API and the overview.
+    fn deploy_state(&self, p: &Project, with_log: bool) -> Value {
+        let cfg = Config::load(&p.path).map(|c| c.deploy).unwrap_or_default();
+        let state = deploy::load_state(&p.path);
+        let log = match (&state.last, with_log) {
+            (Some(l), true) => Some(deploy::read_log(&p.path, &l.log)),
+            _ => None,
+        };
+        json!({
+            "configured": cfg.command.is_some(),
+            "when": cfg.when,
+            "running": self.deploying.lock().unwrap().contains(&p.id),
+            "held": state.held,
+            "last": state.last,
+            "log": log,
+        })
     }
 
     fn merge_task(&self, id: &str) -> Reply {
@@ -3604,8 +3733,20 @@ impl App {
         close_epics(&board);
         notify_unblocked(&board, id, &t.title);
         drop(g);
-        if cfg.autopilot.push == config::Push::Auto {
-            let _ = self.start_push(&p);
+        // Deploy after the push when there is one; without a push, right here.
+        let mut deploy_now =
+            cfg.deploy.when == config::DeployWhen::Auto && cfg.deploy.command.is_some();
+        match cfg.autopilot.push {
+            config::Push::Auto => {
+                if self.start_push(&p, Some(id)).is_ok() {
+                    deploy_now = false;
+                }
+            }
+            config::Push::Manual => deploy_now = false,
+            config::Push::Off => {}
+        }
+        if deploy_now {
+            let _ = self.start_deploy(&p, Some(id), false);
         }
         Ok(json!({ "task": t, "head": head, "checkout": landed.checkout_note() }))
     }

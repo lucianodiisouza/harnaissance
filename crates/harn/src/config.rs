@@ -34,6 +34,8 @@ pub struct Config {
     /// Near the Claude plan's usage limit, hold new work and finish what is
     /// already running.
     pub limits: Limits,
+    /// The project's own deploy command, run after a push.
+    pub deploy: Deploy,
     /// The role this run plays, set by [`Config::for_agent`]; not read from the file.
     #[serde(skip)]
     pub role: Option<Role>,
@@ -156,6 +158,44 @@ impl Default for Limits {
             finish_mode: true,
             finish_threshold: 0.8,
             finish_min_minutes_to_reset: 60,
+        }
+    }
+}
+
+/// When the deploy starts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeployWhen {
+    /// After a successful push (or the merge, when pushing is off).
+    Auto,
+    /// Only from the board.
+    #[default]
+    Manual,
+}
+
+/// `[deploy]`: the project's own command to put the merged code live.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Deploy {
+    /// Shell command, run in the repository root. Without it nothing deploys.
+    pub command: Option<String>,
+    pub when: DeployWhen,
+    /// The command (and then the health check) is given this long in total.
+    pub timeout_minutes: u64,
+    /// Polled with `curl -fsS` after the command until it answers 2xx.
+    pub health_url: Option<String>,
+    /// Shell command run when the deploy fails.
+    pub rollback: Option<String>,
+}
+
+impl Default for Deploy {
+    fn default() -> Self {
+        Self {
+            command: None,
+            when: DeployWhen::Manual,
+            timeout_minutes: 10,
+            health_url: None,
+            rollback: None,
         }
     }
 }
@@ -347,6 +387,7 @@ impl Default for Config {
             autopilot: Autopilot::default(),
             board: BoardConfig::default(),
             limits: Limits::default(),
+            deploy: Deploy::default(),
             role: None,
             local_allow: BTreeMap::new(),
         }
@@ -387,6 +428,10 @@ impl Config {
         anyhow::ensure!(
             valid_threshold(config.agent.approver_threshold),
             "agent.approver_threshold must be between 0 and 1"
+        );
+        anyhow::ensure!(
+            config.deploy.timeout_minutes >= 1,
+            "deploy.timeout_minutes must be at least 1"
         );
         anyhow::ensure!(
             config.max_cost_usd >= 0.0,
@@ -1049,6 +1094,36 @@ mod tests {
         }
         k.prefix = String::new();
         assert!(!set_knobs(&out, &k).unwrap().contains("HARN"));
+    }
+
+    #[test]
+    fn deploy_defaults_and_parsing() {
+        let d = Config::default().deploy;
+        assert_eq!(d.command, None);
+        assert_eq!(d.when, DeployWhen::Manual);
+        assert_eq!(d.timeout_minutes, 10);
+        let c = Config::parse(
+            "[deploy]\ncommand = \"./ship.sh\"\nwhen = \"auto\"\ntimeout_minutes = 3\n\
+             health_url = \"http://localhost:1/up\"\nrollback = \"./back.sh\"",
+        )
+        .unwrap();
+        assert_eq!(c.deploy.command.as_deref(), Some("./ship.sh"));
+        assert_eq!(c.deploy.when, DeployWhen::Auto);
+        assert_eq!(c.deploy.timeout_minutes, 3);
+        assert_eq!(
+            c.deploy.health_url.as_deref(),
+            Some("http://localhost:1/up")
+        );
+        assert_eq!(c.deploy.rollback.as_deref(), Some("./back.sh"));
+        let c = Config::parse("[deploy]\ncommand = \"x\"").unwrap();
+        assert_eq!(c.deploy.when, DeployWhen::Manual);
+    }
+
+    #[test]
+    fn deploy_rejects_bad_when_unknown_keys_and_zero_timeout() {
+        assert!(Config::parse("[deploy]\nwhen = \"sometimes\"").is_err());
+        assert!(Config::parse("[deploy]\nbogus = 1").is_err());
+        assert!(Config::parse("[deploy]\ntimeout_minutes = 0").is_err());
     }
 
     #[test]

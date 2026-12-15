@@ -11,6 +11,7 @@ pub mod checks;
 pub mod compress;
 pub mod config;
 pub mod context;
+pub mod deploy;
 pub mod errlog;
 pub mod eval;
 pub mod feed;
