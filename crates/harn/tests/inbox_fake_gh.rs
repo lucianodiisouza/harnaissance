@@ -12,6 +12,9 @@ use harn::serve::App;
 use serde_json::{json, Value};
 use tiny_http::Method;
 
+/// PATH is process-wide: the tests that fake `gh` take turns.
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn sh(dir: &Path, cmd: &str) {
     let out = Command::new("sh")
         .arg("-c")
@@ -85,6 +88,7 @@ fn fake_gh() -> std::path::PathBuf {
 
 #[test]
 fn lists_pr_backed_cards_and_merges_one() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let d = tempfile::tempdir().unwrap();
     let merge_log = fake_gh();
 
@@ -178,6 +182,7 @@ fn lists_pr_backed_cards_and_merges_one() {
 
 #[test]
 fn task_endpoints_attach_the_pr_status() {
+    let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let d = tempfile::tempdir().unwrap();
     fake_gh();
 

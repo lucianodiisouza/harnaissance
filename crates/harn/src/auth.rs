@@ -3,12 +3,14 @@
 //! which is the only place that sees request headers.
 
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use argon2::password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use totp_rs::{Builder, Secret, Totp};
 
 fn setup_token_path(home: &Path) -> PathBuf {
     home.join("setup_token")
@@ -27,6 +29,97 @@ fn tokens_path(home: &Path) -> PathBuf {
 pub struct Admin {
     pub username: String,
     pub password_hash: String,
+    /// TOTP second factor, once enrolled with `totp/enroll` + `totp/confirm`.
+    #[serde(default)]
+    pub totp: Option<TotpFactor>,
+}
+
+/// A TOTP second factor and its recovery codes, stored alongside the admin
+/// record. `secret` is base32, as returned by `generate_totp_secret`.
+/// `recovery_codes` holds SHA-256 hashes (hex); a used code is removed from
+/// the list so each one works exactly once.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TotpFactor {
+    pub secret: String,
+    pub confirmed: bool,
+    #[serde(default)]
+    pub recovery_codes: Vec<String>,
+}
+
+const TOTP_DIGITS: u8 = 6;
+const TOTP_SKEW: u16 = 1;
+const TOTP_STEP_SECS: u64 = 30;
+
+fn totp_for(secret: &str) -> Option<Totp> {
+    let secret = Secret::try_from_base32(secret).ok()?;
+    Builder::new()
+        .with_secret(secret)
+        .with_digits(TOTP_DIGITS)
+        .with_skew(TOTP_SKEW)
+        .with_step_duration(TOTP_STEP_SECS)
+        .build()
+        .ok()
+}
+
+/// A fresh random base32 TOTP secret, to embed in an `otpauth://` URI (see
+/// `totp_uri`) for the user's authenticator app.
+pub fn generate_totp_secret() -> String {
+    Secret::generate().to_base32()
+}
+
+/// The `otpauth://totp/...` URI an authenticator app scans or imports to
+/// enroll `secret` for `username`.
+pub fn totp_uri(username: &str, secret: &str) -> String {
+    format!(
+        "otpauth://totp/Harnaissance:{username}?secret={secret}&issuer=Harnaissance&algorithm=SHA1&digits={TOTP_DIGITS}&period={TOTP_STEP_SECS}"
+    )
+}
+
+fn check_totp_at(secret: &str, code: &str, time: u64) -> bool {
+    match totp_for(secret) {
+        Some(totp) => totp.check(code, time).is_some(),
+        None => false,
+    }
+}
+
+/// RFC 6238 verification of `code` against `secret`, with the default 30s
+/// step and a window of one step either side of now.
+pub fn verify_totp(secret: &str, code: &str) -> bool {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system time cannot be set before the unix epoch")
+        .as_secs();
+    check_totp_at(secret, code, now)
+}
+
+/// 8 fresh one-time recovery codes, to show the user exactly once after
+/// `totp/confirm`. Store their `sha256_hex` hashes, not the codes themselves.
+pub fn generate_recovery_codes() -> Vec<String> {
+    (0..8).map(|_| random_recovery_code()).collect()
+}
+
+fn random_recovery_code() -> String {
+    let mut bytes = [0u8; 5];
+    getrandom::fill(&mut bytes).expect("system RNG");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The hex SHA-256 digest of `value`, used to store recovery codes (and only
+/// them) without keeping the usable value at rest.
+pub fn sha256_hex(value: &str) -> String {
+    let digest = Sha256::digest(value.trim().as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Consumes `code` from `factor.recovery_codes` if it matches one of them,
+/// removing it so it cannot be used again. Returns whether it matched.
+pub fn consume_recovery_code(factor: &mut TotpFactor, code: &str) -> bool {
+    let hash = sha256_hex(code);
+    let before = factor.recovery_codes.len();
+    factor
+        .recovery_codes
+        .retain(|h| !constant_time_eq(h.as_bytes(), hash.as_bytes()));
+    factor.recovery_codes.len() < before
 }
 
 /// Hashes `password` with argon2id and a random per-hash salt.
@@ -271,10 +364,61 @@ mod tests {
         let admin = Admin {
             username: "alice".into(),
             password_hash: hash_password("hunter2").unwrap(),
+            totp: None,
         };
         save_admin(home.path(), &admin).unwrap();
         let loaded = load_admin(home.path()).unwrap().unwrap();
         assert_eq!(loaded.username, "alice");
         assert!(verify_password(&loaded.password_hash, "hunter2"));
+    }
+
+    /// RFC 6238 Appendix B's SHA-1 vectors use 8-digit codes; truncation to
+    /// N digits is `code mod 10^N`, which for a decimal value already
+    /// reduced mod 10^8 is the same as keeping its last 6 digits. So these
+    /// vectors' 6-digit equivalents are the standard fixture for ordinary
+    /// (non-RFC-test) TOTP apps: time=59 -> 287082, time=1111111109 -> 081804.
+    #[test]
+    fn verify_totp_matches_known_rfc_6238_vectors() {
+        let secret = Secret::from(b"12345678901234567890".to_vec()).to_base32();
+        assert!(check_totp_at(&secret, "287082", 59));
+        assert!(check_totp_at(&secret, "081804", 1_111_111_109));
+        assert!(
+            !check_totp_at(&secret, "287082", 1_111_111_109),
+            "wrong step"
+        );
+    }
+
+    #[test]
+    fn a_code_outside_the_time_window_is_rejected() {
+        let secret = Secret::from(b"12345678901234567890".to_vec()).to_base32();
+        // Step 1 (time=59) is valid at time=59 and one step either side
+        // (skew=1), but not two steps away.
+        assert!(check_totp_at(&secret, "287082", 59 + TOTP_STEP_SECS));
+        assert!(!check_totp_at(&secret, "287082", 59 + 2 * TOTP_STEP_SECS));
+    }
+
+    #[test]
+    fn generated_secret_round_trips_through_verify_totp() {
+        let secret = generate_totp_secret();
+        let totp = totp_for(&secret).unwrap();
+        let code: u32 = totp.generate_current().to_string().parse().unwrap();
+        assert!(verify_totp(&secret, &format!("{code:06}")));
+        let wrong = format!("{:06}", (code + 1) % 1_000_000);
+        assert!(!verify_totp(&secret, &wrong));
+    }
+
+    #[test]
+    fn each_recovery_code_works_exactly_once() {
+        let codes = generate_recovery_codes();
+        assert_eq!(codes.len(), 8);
+        let mut factor = TotpFactor {
+            secret: generate_totp_secret(),
+            confirmed: true,
+            recovery_codes: codes.iter().map(|c| sha256_hex(c)).collect(),
+        };
+        assert!(consume_recovery_code(&mut factor, &codes[0]));
+        assert!(!consume_recovery_code(&mut factor, &codes[0]), "used twice");
+        assert!(consume_recovery_code(&mut factor, &codes[1]));
+        assert_eq!(factor.recovery_codes.len(), 6);
     }
 }
