@@ -365,6 +365,110 @@ The catalog (`harn::catalog::detect`) lists, for each agent CLI, whether it is o
 models = ["gpt-5-codex"]
 ```
 
+## Isolated environments
+
+With an `[env]` section, each card's agent and checks run inside a docker container instead of on your machine. Without it nothing changes and docker is never called. harn shells out to the `docker` CLI; it needs a reachable daemon (see the setup notes below).
+
+```toml
+[env]
+image = "harn-env:latest"                 # required: the image the card's container starts from
+devcontainer = ".devcontainer/devcontainer.json"  # optional: see the note below
+services = "docker-compose.harn.yml"      # optional: compose file with postgres, redis...
+cache = ["/root/.cargo/registry", "/root/.npm"]   # optional: absolute dirs kept between cards
+```
+
+| Key | Meaning |
+|---|---|
+| `image` | The docker image. It must hold the toolchain your `checks` use and the agent CLI (`claude`). harn does not build it: build or pull it yourself. |
+| `devcontainer` | Path of a `devcontainer.json`, for projects that already describe their environment that way. **Not read by harn yet**: the current build starts containers from `image` only, and rejects keys it does not know. Leave it out until the code supports it. |
+| `services` | A compose file, relative to the repository (resolved inside the card's worktree). Brought up for each card with `docker compose up -d --wait`; the card's container joins its network, so it reaches `postgres` or `redis` by service name. |
+| `cache` | Absolute paths inside the container (cargo registry, npm cache, pip cache). Each is a named docker volume, `harn-cache-<project>-<dir>`, shared by all of the project's cards. |
+
+A complete `harn.toml`:
+
+```toml
+checks = ["cargo build", "cargo test"]
+max_attempts = 3
+
+[agent]
+command = "claude"
+permission_mode = "acceptEdits"
+allowed_tools = ["Bash(cargo *)", "Bash(git status *)", "Bash(git diff *)"]
+
+[env]
+image = "harn-env:latest"
+services = "docker-compose.harn.yml"
+cache = ["/root/.cargo/registry", "/root/.npm"]
+```
+
+```yaml
+# docker-compose.harn.yml: the card's own database. No fixed host ports.
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: dev
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      retries: 15
+```
+
+`up --wait` needs health checks to know a service is ready, so give each service one. The checks reach it as `db:5432`.
+
+A minimal image with a Rust toolchain, Node and the agent CLI (build it with `docker build -t harn-env:latest .` in a folder holding this file):
+
+```dockerfile
+FROM rust:1-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates curl \
+    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && npm install -g @anthropic-ai/claude-code \
+    && rm -rf /var/lib/apt/lists/*
+```
+
+Swap the base image for your stack (`python:3.12-bookworm`, `node:20-bookworm`...). `git` must be inside, since the agent and checks work in a git worktree.
+
+### Where the worktree and the checks run
+
+harn starts one container per card (`docker run -d ... sleep infinity`, named `harn-<branch>`), mounts the card's worktree at the **same absolute path** inside it, and runs the agent and each check with `docker exec` there. File changes land in the worktree on the host, so the diff, the commit and the merge work as usual. The git directory is reached through the worktree's own `.git` file, which points at the repository's path on the host; for git commands inside the container to work the repository must be reachable at the same path too, which the same-path mount of the worktree does not cover by itself.
+
+### Credentials
+
+harn never reads, stores or forwards your Claude credentials; that rule does not change with containers. The agent in the container is the `claude` CLI you installed in the image, and it needs a login of its own. The decision is to give it **your own CLI config directory** (`~/.claude`) by bind-mounting it into the container, read-only where the CLI can work that way, rather than copying tokens into the image or passing them as environment variables. The trade-off:
+
+- The container (and so any command the agent runs in it) can read your login. Anything that escapes the container, or a malicious dependency a check installs, can use it. A card in a container is isolated from your files and processes, not from your credentials.
+- Read-only keeps the agent from changing the config, but the CLI writes session state and refreshes tokens there, so a fully read-only mount can make it fail. Where it does, mount it read-write, or use a separate login for a dedicated machine.
+- Never put the login in the image: images get pushed and shared.
+
+> **Current limit.** harn's container start mounts the worktree and the cache volumes only; it does not add a mount for `~/.claude` yet, and the same goes for `devcontainer`. Until it does, the `claude` in the image has to be logged in by other means (for example `docker run -it -v ~/.claude:/root/.claude harn-env:latest claude auth login` writes a login into a volume you manage), so check that a card's agent starts before relying on `[env]` unattended.
+
+### Networks, ports and clean-up
+
+- **Per-card networks.** With `services`, each card gets its own compose project, `harn-<project>-<slug>`, and so its own network (`<project>_default`). Two cards running at once each have their own `db`; their ports never collide, because services are reached by name inside that network and not through host ports. Your own local postgres on 5432 is not touched, and a service that does publish a port may bind a free local port of your choosing without affecting other cards.
+- **When things are removed.** The container and the card's compose project, with its volumes (`down -v`), are removed when the run ends, when the card lands (merged) or is discarded, and for any leftover found at server start, such as after a crash. A card paused by a usage limit and resumed has its container replaced by a fresh one.
+- **The shared cache survives.** The `cache` volumes are named per project, not per card, and are never removed by harn. That is the point (the second card does not download crates again). Delete one yourself when it grows or goes stale: `docker volume ls --filter name=harn-cache-` and `docker volume rm <name>`.
+
+### macOS setup
+
+Any engine that gives you a `docker` CLI and a daemon works. The worktrees live under your repository's `.harn/worktrees/`, so that folder must be shared with the engine's VM.
+
+| Engine | Install and start | File sharing |
+|---|---|---|
+| Docker Desktop | `brew install --cask docker`, then open Docker once. | Settings → Resources → File sharing. Your home folder (`/Users`) is shared by default; add the folder if your repositories live elsewhere, such as an external disk. |
+| OrbStack | `brew install --cask orbstack`, then open it once. | Your home folder is shared automatically at the same path. Nothing to configure for repositories under `/Users/<you>`. |
+| Colima | `brew install colima docker`, then `colima start`. | Colima mounts your home folder (read-only by default in some versions): start it with `colima start --mount-type virtiofs --mount $HOME:w`, or add `--mount /path:w` for a folder outside home. The mount must be writable, since the agent edits the worktree. |
+
+Check that harn can use it:
+
+```sh
+docker version --format '{{.Server.Version}}'
+```
+
+A version number means the daemon is reachable; harn runs this same command before starting a card and fails the card with the error if it does not answer. If a card's container starts but the agent sees an empty worktree, the folder is not shared with the VM: add it as above.
+
+On a VPS, see [docs/deploying-vps.md](docs/deploying-vps.md#running-cards-in-containers).
+
 ## Products with several repos
 
 A product that spans several repositories (an API, a web app, a shared library) is a **group**: a name, the projects in it, and optionally a `root` folder above them. A project is in at most one group. Create one, or move a project in or out, from a project's menu in the sidebar; groups are listed by `GET /api/groups`, each with its member projects and its spend over 24 hours. Removing a group only clears the membership: the projects and their cards stay.
