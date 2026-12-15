@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::board::{new_id, valid_id, ChatEntry, Column, Task};
+use crate::board::{new_id, valid_id, ChatEntry, Column, Kind, Task};
 use crate::config::{Config, READ_ONLY_TOOLS};
 use crate::runlog::now_ms;
 
@@ -57,6 +57,16 @@ pub enum Action {
         /// 0 (P0, urgent) to 3 (P3, low); P2 when left out.
         #[serde(default)]
         priority: Option<u8>,
+        /// `epic` groups cards and never runs; it must be in Backlog.
+        #[serde(default)]
+        kind: Option<Kind>,
+        /// An existing card id, or the title of a card created earlier in the
+        /// same answer.
+        #[serde(default)]
+        parent: Option<String>,
+        /// Cards that must be Done first: ids or earlier titles.
+        #[serde(default, rename = "dependsOn")]
+        depends_on: Vec<String>,
     },
     /// Changes a Backlog, Ready or Failed card.
     Edit {
@@ -369,12 +379,22 @@ pub fn system_prompt(project: &str, cfg: &Config, max_parallel: u32, snapshot: &
          spec. Agent roles for cards: {roles}\n\n\
          To change the board, end your answer with one line: {ACTIONS_MARKER} followed by a \
          JSON array. Each item is one of:\n\
-         {{\"do\": \"create\", \"title\": \"...\", \"body\": \"...\", \"agent\": null, \"column\": \"backlog\", \"priority\": 2}}\n\
+         {{\"do\": \"create\", \"title\": \"...\", \"body\": \"...\", \"agent\": null, \"column\": \"backlog\", \"priority\": 2, \"kind\": \"task\", \"parent\": null, \"dependsOn\": []}}\n\
          {{\"do\": \"edit\", \"id\": \"...\", \"title\": \"...\", \"body\": \"...\", \"agent\": \"...\", \"priority\": 1}}\n\
          {{\"do\": \"move\", \"id\": \"...\", \"column\": \"ready\"}}  (backlog or ready only)\n\
          {{\"do\": \"plan\", \"id\": \"...\"}}  (backlog cards)\n\
+         `kind` is `task` (default) or `epic`; `parent` and `dependsOn` name an existing card id \
+         or the exact title of a card created earlier in the same answer.\n\
          Priority goes from 0 (P0, urgent) to 3 (P3, low); agents take Ready cards by \
          priority, then from the top. Leave it out unless the person gives one.\n\
+         Tell a scoped task from a product-sized request. A scoped task fits one agent run: \
+         create it as a card. A product-sized request (a new product, a new feature area, an \
+         empty or unfamiliar repository, such as \"make a landing page for my course\") must \
+         not become one big spec: either (a) create one card in Backlog and follow it with a \
+         `plan` action for it, so the planner splits it, or (b) create an epic \
+         (`kind: epic`, in Backlog) and its child cards with `parent` set to the epic's title, \
+         ordering them with `dependsOn`. Never put one big spec in Ready. An epic never runs \
+         and is never in Ready.\n\
          Only act when the person asks for it or agrees. Put new cards in Ready only when they \
          ask for the work to start. A card's title is one imperative line under 70 characters. \
          Its body is a full spec, because an agent works from it alone. {spec}\n\
@@ -401,6 +421,45 @@ mod tests {
         assert!(args.contains("--include-partial-messages"), "{args}");
         assert!(args.contains("--strict-mcp-config"), "{args}");
         assert_eq!(agent_config(&c).agent.extra_args, c.agent.extra_args);
+    }
+
+    #[test]
+    fn create_parses_kind_parent_and_depends_on() {
+        let (_, a) = split_reply(
+            "x\nACTIONS: [{\"do\":\"create\",\"title\":\"E\",\"kind\":\"epic\"},\
+             {\"do\":\"create\",\"title\":\"B\",\"parent\":\"E\",\"dependsOn\":[\"A\"]}]",
+        );
+        assert_eq!(a.len(), 2);
+        assert!(matches!(
+            &a[0],
+            Action::Create {
+                kind: Some(Kind::Epic),
+                ..
+            }
+        ));
+        match &a[1] {
+            Action::Create {
+                kind,
+                parent,
+                depends_on,
+                ..
+            } => {
+                assert!(kind.is_none());
+                assert_eq!(parent.as_deref(), Some("E"));
+                assert_eq!(depends_on, &["A".to_string()]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_prompt_routes_product_requests() {
+        let p = system_prompt("p", &Config::default(), 2, "");
+        assert!(p.contains("product-sized"));
+        assert!(p.contains("`plan` action"));
+        assert!(p.contains("kind: epic"));
+        assert!(p.contains("Never put one big spec in Ready"));
+        assert!(p.contains("\"dependsOn\": []"));
     }
 
     #[test]

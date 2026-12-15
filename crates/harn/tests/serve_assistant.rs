@@ -144,7 +144,7 @@ fn a_session_answers_acts_on_the_board_and_resumes() {
     assert_eq!(e.len(), 6);
     assert_eq!(
         e[5]["text"],
-        "Moved \"Write the changelog\" to Ready.\nCould not do it: not found"
+        "Moved \"Write the changelog\" to Ready.\nCould not do it: no card \"nope\" in this project or this answer"
     );
     let t = call(
         &app,
@@ -170,4 +170,122 @@ fn a_session_answers_acts_on_the_board_and_resumes() {
         json!(null),
     );
     assert!(list.as_array().unwrap().is_empty());
+}
+
+fn reply_line(text: &str) -> String {
+    json!({
+        "type": "result", "is_error": false, "result": text, "session_id": "s1",
+        "num_turns": 1, "total_cost_usd": 0.0,
+        "usage": { "input_tokens": 1, "output_tokens": 1 }
+    })
+    .to_string()
+}
+
+#[test]
+fn product_requests_become_an_epic_and_scoped_ones_one_card() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let scoped = serde_json::to_string(&json!([
+        { "do": "create", "title": "Fix the typo", "body": "In README" }
+    ]))
+    .unwrap();
+    let product = serde_json::to_string(&json!([
+        { "do": "create", "title": "Course site", "kind": "epic", "body": "Landing page" },
+        { "do": "create", "title": "Design the page", "parent": "Course site" },
+        { "do": "create", "title": "Build the page", "parent": "course site",
+          "dependsOn": ["Design the page"] },
+        { "do": "create", "title": "Broken", "parent": "No such card" }
+    ]))
+    .unwrap();
+    std::fs::write(
+        d.path().join("scoped.json"),
+        reply_line(&format!("One card.\nACTIONS: {scoped}")),
+    )
+    .unwrap();
+    std::fs::write(
+        d.path().join("product.json"),
+        reply_line(&format!("An epic.\nACTIONS: {product}")),
+    )
+    .unwrap();
+    let agent = d.path().join("fake-agent");
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\ncase \"$*\" in\n  *PRODUCT*) cat {dir}/product.json ;;\n  *) cat {dir}/scoped.json ;;\nesac\n",
+            dir = d.path().display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!("[agent]\ncommand = \"{}\"\n", agent.display()),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+         && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    let cards = |app: &App| {
+        call(app, Method::Get, "/api/tasks?project=demo", json!(null))
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+
+    let s = call(
+        &app,
+        Method::Post,
+        "/api/projects/demo/sessions",
+        json!({ "text": "SCOPED fix a typo" }),
+    );
+    settle(
+        &app,
+        &format!("/api/projects/demo/sessions/{}", s["id"].as_str().unwrap()),
+    );
+    let all = cards(&app);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0]["title"], "Fix the typo");
+
+    let s = call(
+        &app,
+        Method::Post,
+        "/api/projects/demo/sessions",
+        json!({ "text": "PRODUCT make a landing page for my course" }),
+    );
+    let v = settle(
+        &app,
+        &format!("/api/projects/demo/sessions/{}", s["id"].as_str().unwrap()),
+    );
+    let status = v["entries"].as_array().unwrap().last().unwrap()["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(status.contains("Could not do it"), "{status}");
+    let all = cards(&app);
+    assert_eq!(all.len(), 4, "{all:?}");
+    let by = |title: &str| all.iter().find(|t| t["title"] == title).unwrap().clone();
+    let (epic, design, build) = (
+        by("Course site"),
+        by("Design the page"),
+        by("Build the page"),
+    );
+    assert_eq!(epic["kind"], "epic");
+    assert_eq!(epic["column"], "backlog");
+    assert_eq!(design["parent"], epic["id"]);
+    assert_eq!(build["parent"], epic["id"]);
+    assert_eq!(build["dependsOn"], json!([design["id"]]));
+    assert!(
+        all.iter().all(|t| t["column"] != "ready"),
+        "no lone Ready card: {all:?}"
+    );
 }

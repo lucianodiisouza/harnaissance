@@ -1623,8 +1623,11 @@ impl App {
                     }
                     self.drafts.lock().unwrap().remove(sid);
                     let mut lines = Vec::new();
+                    // Cards made in this answer, by lowercased title, so later
+                    // actions can refer to them before they have an id.
+                    let mut made = HashMap::new();
                     for a in actions {
-                        match self.apply(p, a) {
+                        match self.apply(p, a, &mut made) {
                             Ok((line, card)) => {
                                 lines.push(line);
                                 cards.extend(card);
@@ -1706,8 +1709,29 @@ impl App {
 
     /// Carries out one assistant action through the same routes the web app
     /// uses. Returns a line for the conversation and the card it touched.
-    fn apply(&self, p: &Project, a: Action) -> std::result::Result<(String, Option<Value>), Fail> {
+    /// `made` maps the lowercased title of each card created earlier in the
+    /// same answer to its id.
+    fn apply(
+        &self,
+        p: &Project,
+        a: Action,
+        made: &mut HashMap<String, String>,
+    ) -> std::result::Result<(String, Option<Value>), Fail> {
         let card = |t: &Value| json!({ "id": t["id"], "title": t["title"] });
+        // A reference is the title of a card made earlier in this answer, or
+        // the id of a card of this project.
+        let resolve =
+            |made: &HashMap<String, String>, r: &str| -> std::result::Result<String, Fail> {
+                if let Some(id) = made.get(&r.trim().to_lowercase()) {
+                    return Ok(id.clone());
+                }
+                match self.task(r.trim()) {
+                    Ok((tp, _, t)) if tp.id == p.id => Ok(t.id),
+                    _ => Err(bad(format!(
+                        "no card \"{r}\" in this project or this answer"
+                    ))),
+                }
+            };
         let ours = |id: &str| -> std::result::Result<Task, Fail> {
             let (tp, _, t) = self.task(id)?;
             if tp.id != p.id {
@@ -1722,12 +1746,27 @@ impl App {
                 agent,
                 column,
                 priority,
+                kind,
+                parent,
+                depends_on,
             } => {
                 let column = column.unwrap_or(Column::Backlog);
+                // Resolved first: a bad reference creates nothing.
+                let parent = parent
+                    .filter(|r| !r.trim().is_empty())
+                    .map(|r| resolve(made, &r))
+                    .transpose()?;
+                let depends_on = depends_on
+                    .iter()
+                    .map(|r| resolve(made, r))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
                 let t = self.create_task(
-                    &json!({ "project": p.id, "title": title, "body": body, "agent": agent, "column": column, "priority": priority })
+                    &json!({ "project": p.id, "title": title, "body": body, "agent": agent, "column": column, "priority": priority, "kind": kind.unwrap_or_default(), "parent": parent, "dependsOn": depends_on })
                         .to_string(),
                 )?;
+                if let Some(id) = t["id"].as_str() {
+                    made.insert(title.trim().to_lowercase(), id.to_string());
+                }
                 let line = format!(
                     "Created \"{}\" in {}.",
                     t["title"].as_str().unwrap_or(""),
@@ -1742,6 +1781,7 @@ impl App {
                 agent,
                 priority,
             } => {
+                let id = resolve(made, &id)?;
                 ours(&id)?;
                 let t = self.patch_task(
                     &id,
@@ -1754,6 +1794,7 @@ impl App {
                 ))
             }
             Action::Move { id, column } => {
+                let id = resolve(made, &id)?;
                 ours(&id)?;
                 let t = self.patch_task(&id, &json!({ "column": column }).to_string())?;
                 Ok((
@@ -1766,6 +1807,7 @@ impl App {
                 ))
             }
             Action::Plan { id } => {
+                let id = resolve(made, &id)?;
                 let t = ours(&id)?;
                 self.start_plan(&id)?;
                 Ok((
@@ -3238,6 +3280,8 @@ impl App {
             #[serde(default)]
             kind: Kind,
             parent: Option<String>,
+            #[serde(default, rename = "dependsOn")]
+            depends_on: Vec<String>,
             #[serde(default)]
             source: Source,
         }
@@ -3268,6 +3312,10 @@ impl App {
         if let Some(parent) = b.parent.filter(|x| !x.is_empty()) {
             check_parent(&board, &t.id, &parent)?;
             t.parent = Some(parent);
+        }
+        if !b.depends_on.is_empty() {
+            check_depends_on(&self.group_tasks(&t.project)?, &t.id, &b.depends_on)?;
+            t.depends_on = b.depends_on;
         }
         board.save(&mut t)?;
         board.post(&t.id, &ChatEntry::new("you", "message", t.prompt()))?;
@@ -5603,6 +5651,66 @@ mod tests {
         let mut t = Task::new(project, title, "", col, 1.0);
         board.save(&mut t).unwrap();
         t
+    }
+
+    fn create_action(title: &str, extra: Value) -> Action {
+        let mut v = json!({ "do": "create", "title": title });
+        v.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn chat_actions_resolve_titles_made_in_the_same_answer() {
+        let (_home, app) = grouped_app();
+        let p = app.reg.get("a").unwrap().unwrap();
+        let mut made = HashMap::new();
+        let mut run = |a| app.apply(&p, a, &mut made);
+        let (_, epic) = run(create_action("Landing", json!({ "kind": "epic" }))).unwrap();
+        let epic = epic.unwrap()["id"].as_str().unwrap().to_string();
+        let (_, one) = run(create_action("Design", json!({ "parent": "landing" }))).unwrap();
+        let one = one.unwrap()["id"].as_str().unwrap().to_string();
+        let (_, two) = run(create_action(
+            "Build",
+            json!({ "parent": epic, "dependsOn": ["Design"] }),
+        ))
+        .unwrap();
+        let two = two.unwrap()["id"].as_str().unwrap().to_string();
+        let board = Board::open(&p.path);
+        let t = board.get(&two).unwrap().unwrap();
+        assert_eq!(t.parent.as_deref(), Some(epic.as_str()));
+        assert_eq!(t.depends_on, vec![one.clone()]);
+        assert_eq!(board.get(&one).unwrap().unwrap().parent, Some(epic.clone()));
+        assert!(board.get(&epic).unwrap().unwrap().is_epic());
+    }
+
+    #[test]
+    fn chat_actions_reject_bad_references_without_half_creating() {
+        let (_home, app) = grouped_app();
+        let p = app.reg.get("a").unwrap().unwrap();
+        let mut made = HashMap::new();
+        let mut run = |a| app.apply(&p, a, &mut made);
+        let before = || Board::open(&p.path).list().unwrap().len();
+        let epic = run(create_action("E", json!({ "kind": "epic" }))).unwrap();
+        let epic_id = epic.1.unwrap()["id"].as_str().unwrap().to_string();
+        let n = before();
+        let Fail(_, msg) = run(create_action("X", json!({ "parent": "nope" }))).unwrap_err();
+        assert!(msg.contains("nope"), "{msg}");
+        assert!(run(create_action("X", json!({ "dependsOn": ["nope"] }))).is_err());
+        // Depending on itself is an unknown title: it does not exist yet.
+        assert!(run(create_action("X", json!({ "dependsOn": ["X"] }))).is_err());
+        // An epic cannot be depended on.
+        let Fail(code, msg) = run(create_action("X", json!({ "dependsOn": ["E"] }))).unwrap_err();
+        assert_eq!(code, 400, "{msg}");
+        // An epic never goes to Ready.
+        let r = run(create_action(
+            "Y",
+            json!({ "kind": "epic", "column": "ready" }),
+        ));
+        assert!(r.is_err());
+        assert_eq!(before(), n);
+        let _ = epic_id;
     }
 
     #[test]
