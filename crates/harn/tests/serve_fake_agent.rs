@@ -2437,3 +2437,95 @@ fn taking_over_a_stopped_card_and_handing_it_back_continues_from_the_hand_edit()
     call(&app, Method::Post, &format!("{card}/handback"), json!({}));
     assert_eq!(sh(&worktree, "git rev-parse HEAD"), before);
 }
+
+/// One fake `claude` for every role: the implementer fails its first attempt
+/// and fixes it on any feedback, the reviewer asks for changes on every
+/// first review of a card, and the distilling step answers with a LESSONS line.
+const LESSONS_AGENT: &str = r#"#!/bin/sh
+emit() { printf '{"type":"result","is_error":false,"result":"%s","session_id":"s1","num_turns":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5}}\n' "$1"; }
+case "$*" in
+  *"Distill at most"*)
+    echo called >> "$HARN_TEST_DIR/distilled"
+    emit 'LESSONS: {\"lessons\": [{\"kind\": \"convention\", \"text\": \"Never leave scratch files in the tree.\"}]}' ;;
+  *"You are the reviewer"*)
+    n=$(cat "$HARN_TEST_DIR/reviews" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$HARN_TEST_DIR/reviews"
+    if [ $((n % 2)) = 1 ]; then emit 'VERDICT: {\"verdict\": \"changes\", \"comments\": [\"remove the scratch file\"]}'
+    else emit 'VERDICT: {\"verdict\": \"approve\"}'; fi ;;
+  *)
+    echo y >> n.txt
+    if echo "$*" | grep -Eq "The checks failed|asked for changes"; then rm -f bad.txt; else echo x > bad.txt; fi
+    emit ok ;;
+esac
+"#;
+
+#[test]
+fn a_landed_card_leaves_its_lessons_in_memory_once() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let agent = d.path().join("fake-agent");
+    std::fs::write(&agent, LESSONS_AGENT).unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = [\"test ! -e bad.txt\"]\nfixes = []\nmax_attempts = 3\n\
+             [agent]\ncommand = \"{}\"\n\
+             [review]\nenabled = true\nmax_rounds = 3\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    // SAFETY: tests in this file do not read HARN_TEST_DIR concurrently.
+    unsafe { std::env::set_var("HARN_TEST_DIR", d.path()) };
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "demo" }),
+    );
+
+    let mut numbers = Vec::new();
+    for title in ["first thing", "second thing"] {
+        let url = new_card(&app, title, "ready");
+        app.tick().unwrap();
+        let t = wait_until(&app, &url, |t| {
+            t["column"] != "running" && t["column"] != "ready"
+        });
+        assert_eq!(t["column"], "review", "{t}");
+        numbers.push(t["number"].as_u64().unwrap());
+        call(&app, Method::Post, &format!("{url}/merge"), json!(null));
+        // The step runs after the merge, in the background.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let seen = numbers.len();
+        while std::fs::read_to_string(d.path().join("distilled"))
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+            < seen
+            || (seen == 2 && harn::memory::load(&repo).iter().all(|e| e.hits == 0))
+        {
+            assert!(Instant::now() < deadline, "no lessons after card {seen}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    let entries = harn::memory::load(&repo);
+    assert_eq!(entries.len(), 1, "the same lesson is not added twice");
+    assert_eq!(entries[0].text, "Never leave scratch files in the tree.");
+    assert_eq!(
+        entries[0].card.as_deref(),
+        Some(numbers[0].to_string().as_str())
+    );
+    assert_eq!(entries[0].hits, 1);
+    let file = std::fs::read_to_string(repo.join(".harn/memory.md")).unwrap();
+    assert!(
+        file.contains("[convention] Never leave scratch files"),
+        "{file}"
+    );
+}

@@ -215,7 +215,11 @@ pub fn plan(
     );
     let mut log = RunLog::create(root, &slug)?;
     index::update(root)?;
-    let memory = crate::memory::render(root, context::MAX_MEMORY_BYTES);
+    let memory = if cfg.memory.enabled {
+        crate::memory::render(root, context::MAX_MEMORY_BYTES)
+    } else {
+        None
+    };
     let ctx = context::build_brief(root, request, &[], &[], memory.as_deref(), Some(&cfg.brief));
     log.event(
         "run_start",
