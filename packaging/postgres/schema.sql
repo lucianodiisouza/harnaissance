@@ -41,13 +41,17 @@ CREATE TABLE IF NOT EXISTS settings (
     session_hours    BIGINT NOT NULL DEFAULT 168,
     -- `ProxySettings` (header, trusted_proxies, Cloudflare team domain and
     -- audience), serialized as JSON; only meaningful when auth_mode='proxy'.
-    proxy_settings   TEXT NOT NULL DEFAULT '{}'
+    proxy_settings   TEXT NOT NULL DEFAULT '{}',
+    -- `OidcSettings` (issuer, client id, secret env/file, allowlists), as
+    -- JSON; only meaningful when auth_mode='oidc'.
+    oidc_settings    TEXT NOT NULL DEFAULT '{}'
 );
 
 -- `CREATE TABLE IF NOT EXISTS` above is a no-op on a `settings` table that
 -- already exists (every VPS-mode deployment from before this column was
 -- added), so the column needs its own migration too.
 ALTER TABLE settings ADD COLUMN IF NOT EXISTS proxy_settings TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE settings ADD COLUMN IF NOT EXISTS oidc_settings TEXT NOT NULL DEFAULT '{}';
 
 CREATE TABLE IF NOT EXISTS spend (
     id      BIGSERIAL PRIMARY KEY,
