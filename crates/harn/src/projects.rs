@@ -265,10 +265,6 @@ impl Registry {
         &self.home
     }
 
-    pub fn home(&self) -> &Path {
-        &self.home
-    }
-
     pub fn list(&self) -> Result<Vec<Project>> {
         match &self.backend {
             Backend::File => read_json(&self.home.join("projects.json")),
