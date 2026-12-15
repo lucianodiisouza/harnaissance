@@ -34,9 +34,20 @@ fn fake_slack(fail_posts: Arc<Mutex<bool>>) -> (String, Arc<Mutex<Vec<Value>>>) 
                 .find(|h| h.field.equiv("Authorization"))
                 .map(|h| h.value.to_string())
                 .unwrap_or_default();
+            let ctype = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("Content-Type"))
+                .map(|h| h.value.to_string())
+                .unwrap_or_default();
             let mut body = String::new();
             std::io::Read::read_to_string(req.as_reader(), &mut body).unwrap();
-            let reply = if auth != format!("Bearer {TOKEN}") {
+            let want_form = req.url() != "/chat.postMessage";
+            let reply = if want_form != ctype.starts_with("application/x-www-form-urlencoded") {
+                json!({"ok": false, "error": "invalid_arguments"})
+            } else if req.url() == "/conversations.history" && body != "channel=C123&limit=100" {
+                json!({"ok": false, "error": "channel_not_found"})
+            } else if auth != format!("Bearer {TOKEN}") {
                 json!({"ok": false, "error": "invalid_auth"})
             } else {
                 match req.url() {

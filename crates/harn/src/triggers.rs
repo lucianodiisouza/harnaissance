@@ -45,12 +45,12 @@ pub fn save_slack_token(home: &Path, token: &str) -> Result<()> {
 
 /// One Slack Web API call; Slack answers 200 with `ok: false` on failure.
 /// The error never contains the token.
-fn slack_call(token: &str, method: &str, body: &Value) -> Result<Value> {
+fn slack_call(token: &str, method: &str, content_type: &str, body: String) -> Result<Value> {
     let url = format!("{}/{method}", slack_base().trim_end_matches('/'));
     let text = ureq::post(&url)
         .header("Authorization", &format!("Bearer {token}"))
-        .content_type("application/json; charset=utf-8")
-        .send(body.to_string())
+        .content_type(content_type)
+        .send(body)
         .with_context(|| format!("calling Slack {method}"))?
         .body_mut()
         .read_to_string()
@@ -66,6 +66,23 @@ fn slack_call(token: &str, method: &str, body: &Value) -> Result<Value> {
     Ok(v)
 }
 
+/// A call whose arguments Slack reads as form-urlencoded (the read methods
+/// ignore a JSON body).
+fn slack_form(token: &str, method: &str, args: &[(&str, &str)]) -> Result<Value> {
+    let body = args
+        .iter()
+        .map(|(k, v)| {
+            format!(
+                "{}={}",
+                crate::github::urlencode(k),
+                crate::github::urlencode(v)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    slack_call(token, method, "application/x-www-form-urlencoded", body)
+}
+
 /// A channel message, as far as the trigger cares.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SlackMessage {
@@ -78,7 +95,7 @@ pub struct SlackMessage {
 
 /// The bot's own user id, to recognise its mention.
 pub fn slack_bot_id(token: &str) -> Result<String> {
-    let v = slack_call(token, "auth.test", &json!({}))?;
+    let v = slack_form(token, "auth.test", &[])?;
     v["user_id"]
         .as_str()
         .map(str::to_string)
@@ -87,10 +104,10 @@ pub fn slack_bot_id(token: &str) -> Result<String> {
 
 /// The latest messages of a channel.
 pub fn slack_history(token: &str, channel: &str) -> Result<Vec<SlackMessage>> {
-    let v = slack_call(
+    let v = slack_form(
         token,
         "conversations.history",
-        &json!({ "channel": channel, "limit": 100 }),
+        &[("channel", channel), ("limit", "100")],
     )?;
     Ok(parse_history(&v))
 }
@@ -117,7 +134,8 @@ pub fn slack_post(token: &str, channel: &str, thread_ts: &str, text: &str) -> Re
     slack_call(
         token,
         "chat.postMessage",
-        &json!({ "channel": channel, "thread_ts": thread_ts, "text": text }),
+        "application/json; charset=utf-8",
+        json!({ "channel": channel, "thread_ts": thread_ts, "text": text }).to_string(),
     )
     .map(|_| ())
 }
