@@ -215,11 +215,30 @@ export type ServerStatus = {
   reviewOnly?: boolean;
 };
 
+/** What the login page may offer: from the public `GET /api/auth/providers`. */
+export type AuthProviders = {
+  mode: "off" | "password" | "proxy" | "oidc";
+  /** The admin password login: always on when harn itself does the login. */
+  password: boolean;
+  github: boolean;
+  oidc: boolean;
+};
+
+/** The session's CSRF token, kept after a password login and sent on every call. */
+let csrf = sessionStorage.getItem("harn.csrf") ?? "";
+export function setCsrf(token: string) {
+  csrf = token;
+  sessionStorage.setItem("harn.csrf", token);
+}
+
 /** Calls the harn serve API; throws the server's error message on failure. */
 export async function api<T = unknown>(method: string, url: string, body?: unknown): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (body !== undefined) headers["content-type"] = "application/json";
+  if (csrf) headers["X-CSRF-Token"] = csrf;
   const r = await fetch(url, {
     method,
-    headers: body === undefined ? undefined : { "content-type": "application/json" },
+    headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const json = await r.json().catch(() => ({}));

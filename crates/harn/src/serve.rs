@@ -1708,6 +1708,7 @@ impl App {
                 | ["api", "auth", "oidc", "callback"]
                 | ["api", "auth", "github", "login"]
                 | ["api", "auth", "github", "callback"]
+                | ["api", "auth", "providers"]
         ) || (matches!(
             seg.as_slice(),
             ["api", "auth", "totp", "enroll"] | ["api", "auth", "totp", "confirm"]
@@ -1740,6 +1741,7 @@ impl App {
         }
 
         match (method, seg.as_slice()) {
+            (Get, ["api", "auth", "providers"]) => self.auth_providers(&settings),
             (Post, ["api", "auth", "setup"]) => self.auth_setup(body),
             (Post, ["api", "auth", "login"]) => self.auth_login(body, &settings, extra),
             (Post, ["api", "auth", "login", "totp"]) => {
@@ -2128,6 +2130,23 @@ impl App {
             fetched_at: std::time::Instant::now(),
         });
         Ok(json)
+    }
+
+    /// Which login methods the login page may offer. Public (the page is
+    /// shown before anyone is logged in) and secret-free: only booleans.
+    fn auth_providers(&self, settings: &Settings) -> Reply {
+        let auth = &settings.auth;
+        let oidc = auth.mode == AuthMode::Oidc
+            && !auth.oidc.issuer.trim().is_empty()
+            && !auth.oidc.client_id.trim().is_empty();
+        let github =
+            auth.mode == AuthMode::Password && github::configured(self.reg.home(), &auth.github);
+        Ok(json!({
+            "mode": auth.mode,
+            "password": matches!(auth.mode, AuthMode::Password | AuthMode::Oidc),
+            "github": github,
+            "oidc": oidc,
+        }))
     }
 
     fn auth_setup(&self, body: &str) -> Reply {
@@ -4869,6 +4888,17 @@ mod tests {
 
     fn id_claims(fake: &crate::oidc::support::Fake, email: &str) -> Value {
         json!({ "iss": fake.base, "aud": "cid", "exp": 9_999_999_999u64, "email": email })
+    }
+
+    #[test]
+    fn providers_lists_only_what_is_configured_without_a_login() {
+        let (_home, app, _fake) = oidc_app(&["alice@example.com"]);
+        let (code, v, _) =
+            app.handle_authed(&Method::Get, "/api/auth/providers", "", Auth::default());
+        assert_eq!(code, 200);
+        assert_eq!(v["password"], true);
+        assert_eq!(v["oidc"], true);
+        assert_eq!(v["github"], false);
     }
 
     #[test]
