@@ -27,6 +27,7 @@ use crate::git;
 use crate::github;
 use crate::inbox;
 use crate::land;
+use crate::memory;
 use crate::planner;
 use crate::projects::{AuthMode, Project, Registry, Settings};
 use crate::remote;
@@ -2649,6 +2650,44 @@ impl App {
                 } else {
                     Err(not_found())
                 }
+            }
+            (Get, ["api", "projects", id, "memory"]) => {
+                let p = self.project(id)?;
+                Ok(memory_json(&p.path))
+            }
+            (Patch, ["api", "projects", id, "memory", entry]) => {
+                let p = self.project(id)?;
+                #[derive(Deserialize)]
+                struct B {
+                    text: Option<String>,
+                    pinned: Option<bool>,
+                }
+                let b: B = parse(body)?;
+                if !memory::load(&p.path).iter().any(|e| e.id == *entry) {
+                    return Err(not_found());
+                }
+                if b.text.as_deref().is_some_and(|t| t.trim().is_empty()) {
+                    return Err(bad("text must not be empty"));
+                }
+                if let Some(t) = &b.text {
+                    memory::edit(&p.path, entry, t)?;
+                }
+                if let Some(pin) = b.pinned {
+                    memory::set_pinned(&p.path, entry, pin)?;
+                }
+                Ok(memory_json(&p.path))
+            }
+            (Delete, ["api", "projects", id, "memory", entry]) => {
+                let p = self.project(id)?;
+                if !memory::delete(&p.path, entry)? {
+                    return Err(not_found());
+                }
+                Ok(memory_json(&p.path))
+            }
+            (Post, ["api", "projects", id, "memory", entry, "promote"]) => {
+                let p = self.project(id)?;
+                let file = memory::promote(&p.path, entry)?.ok_or_else(not_found)?;
+                Ok(json!({ "path": file, "entries": memory_json(&p.path)["entries"] }))
             }
             (Get, ["api", "projects", id, "knobs"]) => {
                 let p = self.project(id)?;
@@ -5348,6 +5387,20 @@ fn col_label(c: Column) -> &'static str {
         Column::Failed => "Failed",
         Column::Done => "Done",
     }
+}
+
+/// A project's memory entries as the API shows them.
+fn memory_json(root: &Path) -> Value {
+    let entries: Vec<Value> = memory::load(root)
+        .into_iter()
+        .map(|e| {
+            json!({
+                "id": e.id, "text": e.text, "kind": e.kind.as_str(), "card": e.card,
+                "pinned": e.pinned, "hits": e.hits, "created": e.created_ms,
+            })
+        })
+        .collect();
+    json!({ "entries": entries })
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(body: &str) -> std::result::Result<T, Fail> {
