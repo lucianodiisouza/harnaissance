@@ -212,6 +212,22 @@ Limits that keep it safe to leave running:
 
 The board shows an Autopilot chip on projects that have it, and whatever is holding the worker back.
 
+## Issue tracker (Linear)
+
+Import Linear issues as Backlog cards, and report back when a card lands:
+
+```toml
+[tracker]
+kind = "linear"        # the only kind so far
+team = "ENG"           # team key (required)
+project = "App"        # optional: only issues in this project
+label = "harn"         # optional: only issues with this label
+done = true            # move the issue to done when its card lands (default false)
+done_state = "Shipped" # optional: name of the done state; else the team's first completed state
+```
+
+The API key is never in `harn.toml`. harn reads `HARN_LINEAR_API_KEY`, else the file `linear_api_key` in harn's home (`~/.harn`, or `HARN_HOME`), which is written with mode 0600. In the web app, the project's Config screen shows a Tracker section (only when `[tracker]` is set) with `Key stored` or `No key`, a password field that saves or replaces the key (it is never shown back), and an `Import issues` button that answers `Imported N, skipped M`. Issues already on the board are skipped. Cards from Linear link back to the issue in their panel.
+
 ## Deploys
 
 A project can tell harn how to put merged code live. Without a `[deploy]` section nothing changes: harn never deploys.

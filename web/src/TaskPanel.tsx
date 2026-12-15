@@ -181,6 +181,11 @@ function Body({
             </Pill>
           </Hint>
         )}
+        {t.source.kind === "linear" && t.source.url && (
+          <a className="small" href={t.source.url} target="_blank" rel="noreferrer">
+            Linear ↗
+          </a>
+        )}
         <span className="spacer" />
         <CloseButton onClick={onClose} />
       </header>

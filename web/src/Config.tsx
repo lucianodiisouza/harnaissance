@@ -120,6 +120,87 @@ function EnvironmentsCard({ project }: { project: string }) {
   );
 }
 
+type TrackerStatus = {
+  configured: boolean;
+  kind?: string;
+  team?: string;
+  project?: string | null;
+  label?: string | null;
+  done?: boolean;
+  keyStored?: boolean;
+};
+
+/** The [tracker] section as read-only facts, the key as a write-only field, and the import button. */
+function TrackerCard({ project }: { project: string }) {
+  const url = `/api/projects/${encodeURIComponent(project)}/tracker`;
+  const [t, setT] = useState<TrackerStatus | null>(null);
+  const [key, setKey] = useState("");
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const load = () => api<TrackerStatus>("GET", url).then(setT, () => setT(null));
+  useEffect(() => {
+    load();
+  }, [url]);
+  if (!t || !t.configured) return null;
+
+  const saveKey = async () => {
+    setBusy(true);
+    try {
+      await api("PUT", `${url}/key`, { key });
+      setKey("");
+      setMsg({ ok: true, text: "Key saved." });
+      load();
+    } catch (e) {
+      setMsg({ ok: false, text: (e as Error).message });
+    } finally {
+      setBusy(false);
+    }
+  };
+  const doImport = async () => {
+    setBusy(true);
+    try {
+      const r = await api<{ imported: number; skipped: number }>("POST", `${url}/import`);
+      setMsg({ ok: true, text: `Imported ${r.imported}, skipped ${r.skipped}` });
+    } catch (e) {
+      setMsg({ ok: false, text: (e as Error).message });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Card>
+      <h2>
+        Tracker <span className="muted">[tracker] in harn.toml</span>
+      </h2>
+      <p className="small">
+        {t.kind} · team {t.team}
+        {t.project ? ` · project ${t.project}` : ""}
+        {t.label ? ` · label ${t.label}` : ""} · {t.done ? "moves issues to done when a card lands" : "leaves issues open"}{" "}
+        <Pill tone={t.keyStored ? "ok" : "warn"}>{t.keyStored ? "Key stored" : "No key"}</Pill>
+      </p>
+      <Field label="API key" optional="never shown again">
+        <Input
+          type="password"
+          autoComplete="off"
+          value={key}
+          placeholder={t.keyStored ? "Enter a new key to replace it" : "Linear API key"}
+          onChange={(e) => setKey(e.target.value)}
+        />
+      </Field>
+      <Actions start>
+        <Button variant="primary" disabled={busy || !key.trim()} onClick={saveKey}>
+          {t.keyStored ? "Replace key" : "Save key"}
+        </Button>
+        <Button disabled={busy || !t.keyStored} onClick={doImport}>
+          Import issues
+        </Button>
+        {msg && (msg.ok ? <span className="ok small">{msg.text}</span> : <FieldError as="span">{msg.text}</FieldError>)}
+      </Actions>
+    </Card>
+  );
+}
+
 function EnvironmentBlock({
   base,
   name,
@@ -306,6 +387,7 @@ max_rounds = 1`}</CodeBlock>
       </Card>
       <ApproverCard project={project} />
       <EnvironmentsCard project={project} />
+      <TrackerCard project={project} />
       <Card>
         <h2>
           Deploy <span className="muted">[deploy] in harn.toml</span>

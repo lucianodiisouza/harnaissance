@@ -2375,6 +2375,65 @@ impl App {
                 let cfg = Config::load(&p.path).map_err(|e| bad(format!("{e:#}")))?;
                 Ok(crate::approver::status(&cfg, &p.path, self.reg.home()))
             }
+            (Get, ["api", "projects", id, "tracker"]) => {
+                let p = self.project(id)?;
+                let cfg = Config::load(&p.path).map_err(|e| bad(format!("{e:#}")))?;
+                Ok(match &cfg.tracker {
+                    Some(t) => json!({
+                        "configured": true,
+                        "kind": t.kind,
+                        "team": t.team,
+                        "project": t.project,
+                        "label": t.label,
+                        "done": t.done,
+                        "keyStored": crate::tracker::has_api_key(self.reg.home()),
+                    }),
+                    None => json!({ "configured": false }),
+                })
+            }
+            (Put, ["api", "projects", id, "tracker", "key"]) => {
+                self.project(id)?;
+                #[derive(Deserialize)]
+                struct KeyBody {
+                    key: String,
+                }
+                let k: KeyBody = serde_json::from_str(body)
+                    .map_err(|_| bad("body must be {\"key\": \"...\"}"))?;
+                crate::tracker::save_api_key(self.reg.home(), &k.key)
+                    .map_err(|e| bad(format!("{e:#}")))?;
+                Ok(json!({ "ok": true }))
+            }
+            (Post, ["api", "projects", id, "tracker", "import"]) => {
+                use crate::tracker::Client;
+                let p = self.project(id)?;
+                let cfg = Config::load(&p.path).map_err(|e| bad(format!("{e:#}")))?;
+                let t = cfg
+                    .tracker
+                    .ok_or_else(|| conflict("no [tracker] in harn.toml"))?;
+                let client = crate::tracker::Linear::from_home(self.reg.home())
+                    .ok_or_else(|| conflict("no Linear API key stored"))?;
+                let issues = client
+                    .list_issues(&t)
+                    .map_err(|e| conflict(format!("{e:#}")))?;
+                let total = issues.len();
+                let existing = Board::open(&p.path).list()?;
+                let fresh = crate::tracker::new_issues(issues, &existing);
+                let imported = fresh.len();
+                for i in &fresh {
+                    let (title, text, source) = crate::tracker::to_task_fields(i);
+                    self.create_task(
+                        &json!({
+                            "project": p.id,
+                            "title": title,
+                            "body": text,
+                            "column": "backlog",
+                            "source": source,
+                        })
+                        .to_string(),
+                    )?;
+                }
+                Ok(json!({ "imported": imported, "skipped": total - imported }))
+            }
             (Put, ["api", "projects", id, "knobs"]) => {
                 let p = self.project(id)?;
                 let k: config::Knobs = parse(body)?;
