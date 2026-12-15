@@ -65,6 +65,9 @@ pub struct Settings {
     /// The worker starts no new card once agents spent this much (USD) in
     /// the last 24 hours, across all projects. 0 means no limit.
     pub daily_budget_usd: f64,
+    /// The worker starts no new card while the disk holding the projects has
+    /// less than this many GB free. 0 turns the guard off.
+    pub min_free_gb: f64,
     /// Whether a card reaching Review or Failed sends a Web Push
     /// notification to every subscribed browser.
     pub notifications_enabled: bool,
@@ -81,6 +84,7 @@ impl Default for Settings {
         Self {
             max_parallel: 2,
             daily_budget_usd: 0.0,
+            min_free_gb: 10.0,
             notifications_enabled: true,
             auth: AuthSettings::default(),
             digest_enabled: false,
@@ -639,7 +643,7 @@ impl Registry {
             Backend::Postgres(client) => {
                 let row = client.lock().unwrap().query_opt(
                     "SELECT max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings, oidc_settings, notifications_enabled, digest_enabled, digest_hour, \
-                     github_allowed_users, github_allowed_org, github_allowed_team, github_base_url \
+                     github_allowed_users, github_allowed_org, github_allowed_team, github_base_url, min_free_gb \
                      FROM settings WHERE id = 1",
                     &[],
                 )?;
@@ -647,6 +651,7 @@ impl Registry {
                     Some(r) => Settings {
                         max_parallel: r.get::<_, i32>(0) as u32,
                         daily_budget_usd: r.get(1),
+                        min_free_gb: r.get(14),
                         notifications_enabled: r.get(7),
                         auth: AuthSettings {
                             mode: match r.get::<_, String>(2).as_str() {
@@ -687,6 +692,9 @@ impl Registry {
         if s.daily_budget_usd.is_nan() || s.daily_budget_usd < 0.0 {
             bail!("dailyBudgetUsd cannot be negative");
         }
+        if s.min_free_gb.is_nan() || s.min_free_gb < 0.0 {
+            bail!("minFreeGb cannot be negative");
+        }
         if s.digest_hour > 23 {
             bail!("digestHour must be between 0 and 23");
         }
@@ -703,12 +711,12 @@ impl Registry {
                 let oidc = serde_json::to_string(&s.auth.oidc)?;
                 client.lock().unwrap().execute(
                     "INSERT INTO settings (id, max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings, oidc_settings, notifications_enabled, digest_enabled, digest_hour, \
-                     github_allowed_users, github_allowed_org, github_allowed_team, github_base_url) \
-                     VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+                     github_allowed_users, github_allowed_org, github_allowed_team, github_base_url, min_free_gb) \
+                     VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
                      ON CONFLICT (id) DO UPDATE SET max_parallel = $1, daily_budget_usd = $2, \
                      auth_mode = $3, require_totp = $4, session_hours = $5, proxy_settings = $6, oidc_settings = $7, \
                      notifications_enabled = $8, digest_enabled = $9, digest_hour = $10, \
-                     github_allowed_users = $11, github_allowed_org = $12, github_allowed_team = $13, github_base_url = $14",
+                     github_allowed_users = $11, github_allowed_org = $12, github_allowed_team = $13, github_base_url = $14, min_free_gb = $15",
                     &[
                         &(s.max_parallel as i32),
                         &s.daily_budget_usd,
@@ -724,6 +732,7 @@ impl Registry {
                         &s.auth.github.allowed_org,
                         &s.auth.github.allowed_team,
                         &s.auth.github.base_url,
+                        &s.min_free_gb,
                     ],
                 )?;
                 Ok(())
@@ -1126,6 +1135,20 @@ mod tests {
                 ..s(2)
             })
             .is_err());
+        for bad in [-1.0, f64::NAN] {
+            assert!(reg
+                .save_settings(&Settings {
+                    min_free_gb: bad,
+                    ..s(2)
+                })
+                .is_err());
+        }
+        assert_eq!(Settings::default().min_free_gb, 10.0);
+        reg.save_settings(&Settings {
+            min_free_gb: 0.0,
+            ..s(2)
+        })
+        .unwrap();
         assert!(reg
             .save_settings(&Settings {
                 digest_hour: 24,

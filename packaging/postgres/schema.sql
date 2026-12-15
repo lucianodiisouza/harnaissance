@@ -93,3 +93,6 @@ CREATE TABLE IF NOT EXISTS project_secrets (
     set_at     BIGINT NOT NULL,
     PRIMARY KEY (project_id, env, name)
 );
+
+-- Free disk (GB) the projects' disk must keep before a card starts; 0 turns it off.
+ALTER TABLE settings ADD COLUMN IF NOT EXISTS min_free_gb DOUBLE PRECISION NOT NULL DEFAULT 10;

@@ -118,6 +118,10 @@ pub struct App {
     github_client: Mutex<Arc<dyn github::Client>>,
     /// The agent CLIs found at start, or at the last refresh.
     catalog: Mutex<Vec<crate::catalog::Entry>>,
+    /// When cleanup, orphan sweeping and disk relief last ran.
+    cleanup: Mutex<CleanupState>,
+    /// Each project's worktree and build folder bytes, with when measured.
+    usage: Mutex<HashMap<String, (std::time::Instant, u64, u64)>>,
 }
 
 /// Every known agent CLI, looked up on `PATH`.
@@ -444,6 +448,8 @@ impl App {
             oauth_states: Mutex::new(HashMap::new()),
             github_client: Mutex::new(Arc::new(github::Http)),
             catalog: Mutex::new(detect_catalog()),
+            cleanup: Mutex::new(CleanupState::default()),
+            usage: Mutex::new(HashMap::new()),
         });
         let _ = app.this.set(Arc::downgrade(&app));
         app
@@ -674,7 +680,7 @@ impl App {
                 }));
             }
         }
-        Ok(None)
+        self.disk_hold()
     }
 
     /// Once a day, past `digestHour` local time, pushes a summary of what
@@ -704,6 +710,8 @@ impl App {
             eprintln!("harn serve: filing error cards: {e:#}");
         }
         self.check_prs()?;
+        self.cleanup_tick();
+        self.relieve_disk();
         if self.hold()?.is_some() {
             return Ok(0);
         }
@@ -2579,6 +2587,7 @@ impl App {
                 Ok(json!({ "ok": true }))
             }
             (Get, ["api", "projects", id, "push"]) => self.push_state(&self.project(id)?),
+            (Post, ["api", "projects", id, "cleanup"]) => self.cleanup_project(id),
             (Post, ["api", "projects", id, "push"]) => {
                 let p = self.project(id)?;
                 self.start_push(&p, None)?;
@@ -2778,6 +2787,7 @@ impl App {
                     "limit": agent::rate_limit(now),
                     "spent24h": self.reg.spent_since_day_before(now)?,
                     "dailyBudgetUsd": settings.daily_budget_usd,
+                    "minFreeGb": settings.min_free_gb,
                     "running": self.running.lock().unwrap().len(),
                     "reviewOnly": self.reg.review_only(),
                     "maxParallel": settings.max_parallel,
@@ -3614,8 +3624,10 @@ impl App {
             let prefix = Config::load(&p.path)
                 .map(|c| c.board.prefix)
                 .unwrap_or_default();
+            let usage = self.project_usage(&p);
             out.push(json!({
                 "id": p.id, "name": p.name, "path": p.path, "prefix": prefix, "groupId": p.group_id,
+                "disk": { "worktreesBytes": usage.0, "buildDirsBytes": usage.1 },
                 "counts": {
                     "backlog": count(Column::Backlog), "ready": count(Column::Ready),
                     "running": count(Column::Running), "review": count(Column::Review),
@@ -5945,6 +5957,338 @@ fn unplanned(t: &Task, epics: &HashSet<&str>) -> bool {
         && t.parent.as_deref().is_none_or(|p| epics.contains(p))
 }
 
+/// How often idle cards are checked for trimming.
+const TRIM_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// How often orphans are swept.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// While the disk is low, how often the worker tries to free space.
+const RELIEF_INTERVAL: Duration = Duration::from_secs(10);
+/// How long a project's disk usage is reused.
+const USAGE_TTL: Duration = Duration::from_secs(60);
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+/// When cleanup last ran.
+#[derive(Default)]
+struct CleanupState {
+    last_trim: Option<std::time::Instant>,
+    last_sweep: Option<std::time::Instant>,
+    last_relief: Option<std::time::Instant>,
+}
+
+/// Which idle cards a trim takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trim {
+    /// Only those idle longer than the `[cleanup]` thresholds.
+    Aged,
+    /// Every idle card, whatever the thresholds.
+    Now,
+}
+
+fn human_bytes(b: u64) -> String {
+    let b = b as f64;
+    if b >= GIB {
+        format!("{:.1} GB", b / GIB)
+    } else if b >= 1024.0 * 1024.0 {
+        format!("{:.1} MB", b / (1024.0 * 1024.0))
+    } else {
+        format!("{:.0} KB", b / 1024.0)
+    }
+}
+
+/// The `disk` hold, when `free` bytes are below `min_gb`. 0 turns it off.
+fn low_disk_hold(free: u64, min_gb: f64) -> Option<Hold> {
+    if min_gb <= 0.0 || (free as f64) >= min_gb * GIB {
+        return None;
+    }
+    Some(Hold {
+        kind: "disk",
+        reason: format!("{:.1} GB free, minimum {min_gb} GB", free as f64 / GIB),
+        until: None,
+    })
+}
+
+fn repo_of(p: &Project) -> PathBuf {
+    git::repo_root(&p.path).unwrap_or_else(|_| p.path.clone())
+}
+
+impl App {
+    /// The `disk` hold: the projects' disk has less free space than
+    /// `minFreeGb` settings allow.
+    fn disk_hold(&self) -> Result<Option<Hold>> {
+        let min = self.reg.settings()?.min_free_gb;
+        if min <= 0.0 {
+            return Ok(None);
+        }
+        let lowest = self
+            .reg
+            .list()?
+            .iter()
+            .filter_map(|p| crate::cleanup::free_bytes(&p.path).ok())
+            .min();
+        Ok(lowest.and_then(|free| low_disk_hold(free, min)))
+    }
+
+    /// An idle card nothing is running for.
+    fn is_idle(&self, t: &Task) -> bool {
+        matches!(t.column, Column::Review | Column::Failed)
+            && !self.running.lock().unwrap().contains(&t.id)
+    }
+
+    /// Removes the build folders of idle cards. Returns the bytes freed.
+    fn trim_builds(&self, p: &Project, mode: Trim) -> u64 {
+        let Ok(cfg) = Config::load(&p.path) else {
+            return 0;
+        };
+        let board = Board::open(&p.path);
+        let ids: Vec<String> = board
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| self.is_idle(t))
+            .map(|t| t.id)
+            .collect();
+        let now = crate::runlog::now_ms() as u64;
+        let mut freed = 0;
+        for id in ids {
+            // Under the board lock, so a card sent back is never trimmed.
+            let _g = self.lock.lock().unwrap();
+            let Ok(Some(mut t)) = board.get(&id) else {
+                continue;
+            };
+            if !self.is_idle(&t)
+                || t.trimmed
+                    .as_ref()
+                    .is_some_and(|x| x.build_dirs_at.is_some())
+            {
+                continue;
+            }
+            let since = t.idle_since.unwrap_or(t.updated_at);
+            let due = since + cfg.cleanup.build_dirs_after_hours * 3_600_000;
+            if mode == Trim::Aged && now < due {
+                continue;
+            }
+            let Some(wt) = t.worktree.clone().filter(|w| w.exists()) else {
+                continue;
+            };
+            let n = match crate::cleanup::trim_build_dirs(&wt, &cfg.cleanup.build_dirs) {
+                Ok(n) => n,
+                Err(e) => {
+                    errlog::error_of("cleanup", &e);
+                    continue;
+                }
+            };
+            t.trimmed.get_or_insert_with(Default::default).build_dirs_at = Some(now);
+            if board.save(&mut t).is_ok() && n > 0 {
+                let note = format!("Removed build folders ({})", human_bytes(n));
+                let _ = board.post(&t.id, &ChatEntry::new("harn", "status", note));
+            }
+            freed += n;
+        }
+        freed
+    }
+
+    /// Removes the worktrees of idle cards, keeping their branches. Returns
+    /// how many went and the bytes they took.
+    fn trim_worktrees(&self, p: &Project, mode: Trim) -> (usize, u64) {
+        let Ok(cfg) = Config::load(&p.path) else {
+            return (0, 0);
+        };
+        let board = Board::open(&p.path);
+        let root = repo_of(p);
+        let ids: Vec<String> = board
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| self.is_idle(t))
+            .map(|t| t.id)
+            .collect();
+        let now = crate::runlog::now_ms() as u64;
+        let (mut count, mut freed) = (0, 0);
+        for id in ids {
+            let _g = self.lock.lock().unwrap();
+            let Ok(Some(mut t)) = board.get(&id) else {
+                continue;
+            };
+            if !self.is_idle(&t) || t.trimmed.as_ref().is_some_and(|x| x.worktree_at.is_some()) {
+                continue;
+            }
+            let since = t.idle_since.unwrap_or(t.updated_at);
+            let due = since + cfg.cleanup.worktree_after_days * 86_400_000;
+            if mode == Trim::Aged && now < due {
+                continue;
+            }
+            let Some(wt) = t.worktree.clone().filter(|w| w.exists()) else {
+                continue;
+            };
+            let size = crate::cleanup::disk_usage(&wt);
+            match crate::cleanup::trim_worktree(&root, &wt) {
+                Ok(crate::cleanup::Trim::Removed) => {
+                    t.trimmed.get_or_insert_with(Default::default).worktree_at = Some(now);
+                    if board.save(&mut t).is_ok() {
+                        let note = "Removed the worktree; the branch is kept";
+                        let _ = board.post(&t.id, &ChatEntry::new("harn", "status", note));
+                    }
+                    count += 1;
+                    freed += size;
+                }
+                Ok(crate::cleanup::Trim::Skipped(_)) => {}
+                Err(e) => errlog::error_of("cleanup", &e),
+            }
+        }
+        (count, freed)
+    }
+
+    /// Prunes what no card accounts for in one project. `None` while a card
+    /// of it is starting or running: its worktree may not be on the card yet.
+    fn sweep_orphans_of(&self, p: &Project) -> Result<Option<usize>> {
+        let tasks = Board::open(&p.path).list()?;
+        if tasks
+            .iter()
+            .any(|t| t.column == Column::Running || t.planning)
+        {
+            return Ok(None);
+        }
+        let branches = |keep: &dyn Fn(&Task) -> bool| -> HashSet<String> {
+            tasks
+                .iter()
+                .filter(|t| keep(t))
+                .filter_map(|t| t.branch.clone())
+                .collect()
+        };
+        let live = branches(&|t| t.column != Column::Done);
+        let done = branches(&|t| t.column == Column::Done);
+        let root = repo_of(p);
+        let found = crate::cleanup::orphans(&root, &live, &done)?;
+        for b in &found.unmerged_branches {
+            errlog::error(
+                "cleanup",
+                "Unmerged branch with no card",
+                &format!("{}: {b} is not merged and no card owns it; kept", p.name),
+            );
+        }
+        Ok(Some(crate::cleanup::sweep_orphans(&root, &found)?))
+    }
+
+    /// Sweeps orphans in every project; the next sweep is due in 24 hours,
+    /// or at the next cleanup check when a project was busy.
+    pub fn sweep_all_orphans(&self) {
+        let mut busy = false;
+        for p in self.reg.list().unwrap_or_default() {
+            match self.sweep_orphans_of(&p) {
+                Ok(Some(_)) => {}
+                Ok(None) => busy = true,
+                Err(e) => errlog::error_of("cleanup", &e),
+            }
+        }
+        let now = std::time::Instant::now();
+        self.cleanup.lock().unwrap().last_sweep = Some(if busy {
+            now.checked_sub(SWEEP_INTERVAL).unwrap_or(now)
+        } else {
+            now
+        });
+    }
+
+    /// Trims the cards idle past the `[cleanup]` thresholds.
+    pub fn trim_idle_cards(&self) {
+        for p in self.reg.list().unwrap_or_default() {
+            self.trim_builds(&p, Trim::Aged);
+            self.trim_worktrees(&p, Trim::Aged);
+        }
+    }
+
+    /// Every few minutes: trims idle cards, and sweeps orphans once a day.
+    fn cleanup_tick(&self) {
+        let (trim, sweep) = {
+            let mut s = self.cleanup.lock().unwrap();
+            let now = std::time::Instant::now();
+            let trim = s
+                .last_trim
+                .is_none_or(|t| now.duration_since(t) >= TRIM_INTERVAL);
+            if trim {
+                s.last_trim = Some(now);
+            }
+            let sweep = s
+                .last_sweep
+                .is_some_and(|t| now.duration_since(t) >= SWEEP_INTERVAL);
+            (trim, sweep)
+        };
+        if trim {
+            self.trim_idle_cards();
+            if sweep {
+                self.sweep_all_orphans();
+            }
+        }
+    }
+
+    /// When the disk is low, frees space: build folders of every idle card
+    /// first, then idle worktrees, whatever their age.
+    fn relieve_disk(&self) {
+        if !matches!(self.disk_hold(), Ok(Some(_))) {
+            return;
+        }
+        {
+            let mut s = self.cleanup.lock().unwrap();
+            if s.last_relief.is_some_and(|t| t.elapsed() < RELIEF_INTERVAL) {
+                return;
+            }
+            s.last_relief = Some(std::time::Instant::now());
+        }
+        let projects = self.reg.list().unwrap_or_default();
+        for p in &projects {
+            self.trim_builds(p, Trim::Now);
+        }
+        if matches!(self.disk_hold(), Ok(Some(_))) {
+            for p in &projects {
+                self.trim_worktrees(p, Trim::Now);
+            }
+        }
+    }
+
+    /// Bytes used by a project's worktrees, and by the build folders in them.
+    fn project_usage(&self, p: &Project) -> (u64, u64) {
+        if let Some((at, w, b)) = self.usage.lock().unwrap().get(&p.id) {
+            if at.elapsed() < USAGE_TTL {
+                return (*w, *b);
+            }
+        }
+        let extra = Config::load(&p.path)
+            .map(|c| c.cleanup.build_dirs)
+            .unwrap_or_default();
+        let worktrees =
+            crate::cleanup::disk_usage(&repo_of(p).join(git::HARN_DIR).join("worktrees"));
+        let builds = Board::open(&p.path)
+            .list()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|t| t.worktree.as_ref().filter(|w| w.exists()))
+            .map(|w| crate::cleanup::build_dirs_usage(w, &extra))
+            .sum();
+        self.usage
+            .lock()
+            .unwrap()
+            .insert(p.id.clone(), (std::time::Instant::now(), worktrees, builds));
+        (worktrees, builds)
+    }
+
+    /// `POST /api/projects/:id/cleanup`: trims every idle card and sweeps
+    /// orphans now.
+    fn cleanup_project(&self, id: &str) -> Reply {
+        let p = self.project(id)?;
+        let builds = self.trim_builds(&p, Trim::Now);
+        let (removed, worktrees) = self.trim_worktrees(&p, Trim::Now);
+        let swept = self.sweep_orphans_of(&p)?;
+        self.usage.lock().unwrap().remove(&p.id);
+        Ok(json!({
+            "freedBytes": builds + worktrees,
+            "buildDirsBytes": builds,
+            "worktreesBytes": worktrees,
+            "worktreesRemoved": removed,
+            "orphansRemoved": swept.unwrap_or(0),
+            "orphansSkipped": swept.is_none(),
+        }))
+    }
+}
+
 /// Runs the server until the process is stopped. Refuses to bind beyond
 /// loopback while authentication is off, unless `insecure_no_auth` is set
 /// (see `check_bindable`).
@@ -5972,6 +6316,7 @@ pub fn serve(
         let _ = app.web.set(w.clone());
     }
     app.recover()?;
+    app.sweep_all_orphans();
     errlog::info(format!("http://{addr}"));
     if exposed {
         eprintln!(
@@ -7216,5 +7561,20 @@ mod tests {
         )
         .unwrap();
         assert!(held.contains("Held: over budget"), "{held}");
+    }
+}
+
+#[cfg(test)]
+mod disk_hold_tests {
+    use super::*;
+
+    #[test]
+    fn the_disk_hold_names_free_and_minimum_space() {
+        let gb = 1024u64 * 1024 * 1024;
+        let h = low_disk_hold(2 * gb + gb / 10, 10.0).unwrap();
+        assert_eq!(h.kind, "disk");
+        assert_eq!(h.reason, "2.1 GB free, minimum 10 GB");
+        assert!(low_disk_hold(10 * gb, 10.0).is_none(), "exactly enough");
+        assert!(low_disk_hold(0, 0.0).is_none(), "0 turns the guard off");
     }
 }

@@ -179,6 +179,20 @@ pub struct Task {
     /// Autopilot is holding the land or pull request step for a person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold: Option<crate::approvals::Hold>,
+    /// Epoch ms when the card last went idle (into Review or Failed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_since: Option<u64>,
+    /// What cleanup removed from the card's worktree while it sat idle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trimmed: Option<Trimmed>,
+}
+
+/// When cleanup removed things from an idle card's worktree (epoch ms).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Trimmed {
+    pub build_dirs_at: Option<u64>,
+    pub worktree_at: Option<u64>,
 }
 
 /// The route a role used in one run, and why it was chosen.
@@ -250,6 +264,8 @@ impl Task {
             by_hand: false,
             routes: Vec::new(),
             hold: None,
+            idle_since: None,
+            trimmed: None,
         }
     }
 
@@ -501,6 +517,18 @@ impl Board {
             task.number = self.next_number()?;
         }
         task.updated_at = now_ms() as u64;
+        match task.column {
+            Column::Review | Column::Failed => {
+                if task.idle_since.is_none() {
+                    task.idle_since = Some(task.updated_at);
+                    task.trimmed = None;
+                }
+            }
+            _ => {
+                task.idle_since = None;
+                task.trimmed = None;
+            }
+        }
         self.write(task)
     }
 
@@ -653,6 +681,39 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_since_is_set_on_review_and_failed_and_cleared_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = Board::open(dir.path());
+        let mut t = Task::new("p", "t", "", Column::Running, 1.0);
+        board.save(&mut t).unwrap();
+        assert_eq!(t.idle_since, None);
+        t.column = Column::Review;
+        board.save(&mut t).unwrap();
+        let since = t.idle_since.expect("idle in Review");
+        t.trimmed = Some(Trimmed {
+            build_dirs_at: Some(1),
+            worktree_at: None,
+        });
+        t.column = Column::Failed;
+        board.save(&mut t).unwrap();
+        assert_eq!(t.idle_since, Some(since), "still idle");
+        assert!(t.trimmed.is_some());
+        t.column = Column::Ready;
+        board.save(&mut t).unwrap();
+        assert!(t.idle_since.is_none() && t.trimmed.is_none());
+    }
+
+    #[test]
+    fn old_cards_without_the_cleanup_fields_still_load() {
+        let t = Task::new("p", "t", "", Column::Review, 1.0);
+        let mut v = serde_json::to_value(&t).unwrap();
+        v.as_object_mut().unwrap().remove("idleSince");
+        v.as_object_mut().unwrap().remove("trimmed");
+        let back: Task = serde_json::from_value(v).unwrap();
+        assert!(back.idle_since.is_none() && back.trimmed.is_none());
+    }
 
     #[test]
     fn session_and_paused_round_trip_and_an_old_task_loads() {
