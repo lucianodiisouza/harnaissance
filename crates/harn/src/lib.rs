@@ -28,6 +28,7 @@ pub mod power;
 pub mod projects;
 pub mod push;
 pub mod remote;
+pub mod retrieve;
 pub mod router;
 pub mod run;
 pub mod runlog;
