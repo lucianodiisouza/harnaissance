@@ -138,6 +138,96 @@ const count = (n: number, one: string, many = one + "s") => `${n.toLocaleString(
  * start from), then add it, which writes that harn.toml and builds the map
  * agents read.
  */
+/** Starts a project from scratch: a new folder, a git repository, optionally a first card and a GitHub repository. */
+function StartProject({
+  parent: initial,
+  onClose,
+  onBack,
+  onAdded,
+}: {
+  /** The folder browsed when started from there; empty for the default. */
+  parent: string;
+  onClose: () => void;
+  onBack: () => void;
+  onAdded: (p: Project) => void;
+}) {
+  const [name, setName] = useState("");
+  const [parent, setParent] = useState(initial || "~/Documents/projects");
+  const [description, setDescription] = useState("");
+  const [github, setGithub] = useState(false);
+  const [visibility, setVisibility] = useState<"private" | "public">("private");
+  const [done, setDone] = useState<{ project: Project; notice: string } | null>(null);
+  const { busy, error, run } = useSubmit();
+
+  if (done) {
+    return (
+      <Modal title="Project started" onClose={() => onAdded(done.project)}>
+        <FieldError>{done.notice}</FieldError>
+        <Actions>
+          <Button variant="primary" onClick={() => onAdded(done.project)}>
+            Continue
+          </Button>
+        </Actions>
+      </Modal>
+    );
+  }
+
+  return (
+    <Modal title="Start a project" onClose={onClose} wide>
+      <Form
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!name.trim()) return;
+          run(async () => {
+            const r = await api<Project & { project?: Project; githubError?: string | null }>("POST", "/api/projects/start", {
+              parent: parent.trim(),
+              name: name.trim(),
+              description: description.trim() || null,
+              github: { enabled: github, private: visibility === "private" },
+            });
+            const project = r.project ?? r;
+            if (r.githubError) setDone({ project, notice: `The project was created, but not the GitHub repository: ${r.githubError}` });
+            else onAdded(project);
+          });
+        }}
+      >
+        <Field label="Name">
+          <Input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="my-landing-page" />
+        </Field>
+        <Field label="Parent folder" optional="the project gets its own folder inside it">
+          <Input value={parent} onChange={(e) => setParent(e.target.value)} spellCheck={false} />
+        </Field>
+        <Field label="What is this project?" optional="optional">
+          <Textarea rows={3} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="a landing page in Next.js" />
+        </Field>
+        <label className="small">
+          <input type="checkbox" checked={github} onChange={(e) => setGithub(e.target.checked)} /> Create a GitHub repository
+        </label>
+        {github && (
+          <Choice
+            label="Visibility"
+            options={[
+              { value: "private", label: "Private" },
+              { value: "public", label: "Public" },
+            ]}
+            value={visibility}
+            onChange={setVisibility}
+          />
+        )}
+        {error && <FieldError>{error}</FieldError>}
+        <Actions>
+          <Button variant="ghost" onClick={onBack} disabled={busy}>
+            Back
+          </Button>
+          <Button type="submit" variant="primary" disabled={busy || !name.trim()}>
+            {busy ? "Starting…" : "Start project"}
+          </Button>
+        </Actions>
+      </Form>
+    </Modal>
+  );
+}
+
 export function AddProject({
   onClose,
   onAdded,
@@ -152,6 +242,11 @@ export function AddProject({
   const [found, setFound] = useState<Found | null>(null);
   const [toml, setToml] = useState("");
   const { busy, error, run } = useSubmit();
+  const [start, setStart] = useState<string | null>(null);
+
+  if (start !== null && !found) {
+    return <StartProject parent={start} onClose={onClose} onBack={() => setStart(null)} onAdded={onAdded} />;
+  }
 
   if (!found) {
     const look = (p: string) =>
@@ -173,6 +268,7 @@ export function AddProject({
           error={error}
           onPick={look}
           onPickGroup={onAddedGroup ? pickGroup : undefined}
+          onStart={(parent) => setStart(parent ?? "")}
           onOpen={(id) => {
             onClose();
             window.location.hash = `#/p/${encodeURIComponent(id)}`;
