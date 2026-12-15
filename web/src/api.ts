@@ -193,6 +193,15 @@ export type Settings = {
   digestHour: number;
 };
 
+/** A provider and whether its key is set. The key itself never reaches the browser. */
+export type ProviderStatus = {
+  id: string;
+  name: string;
+  set: boolean;
+  /** Milliseconds since the epoch. */
+  setAt: number | null;
+};
+
 export type Hold = {
   kind: "usage_limit" | "budget" | "paused" | "restarting" | "finish_mode";
   reason: string;
