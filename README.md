@@ -391,6 +391,8 @@ effort = "medium"
 effort = "high"
 ```
 
+**Amp** (`[agent] kind = "amp"`, command `amp`) runs `amp --execute <prompt> --stream-json` (never `--stream-json-thinking`); its stream matches Claude Code's, so the card shows tool calls and text live. The system context is folded into the prompt, and a retry runs `amp threads continue <session_id> --execute ...`. `permission_mode` must be `acceptEdits` (no flag: Amp's execute-mode default) or `bypassPermissions` (`--dangerously-allow-all`); any other value fails when harn.toml loads. Not supported, each noted once in the run log: `allowed_tools` (no allow list), `model` (no documented flag), `effort`, `sandbox` and `approver`, and USD cost (it shows 0, so `max_cost_usd` cannot stop an Amp card). Login is not probed (`logged_in` stays unknown) and `[catalog.amp] models` is empty unless set. Based on <https://ampcode.com/docs/cli/streaming-json> and <https://ampcode.com/docs/cli/execute-mode>; the `threads continue <id>` form and `--dangerously-allow-all` are not shown on those pages.
+
 The catalog (`harn::catalog::detect`) lists, for each agent CLI, whether it is on PATH, its `--version`, whether it is logged in (`null` when the CLI has no status command that is free of side effects), its models and its effort levels. It only runs `--version` and a status subcommand; it never starts an agent session. `[catalog.<kind>] models = [...]` replaces the built-in model list for `claude` or `codex`:
 
 ```toml
@@ -619,7 +621,7 @@ Routes choose the agent, provider, model and effort for each call. They go in `h
 ```toml
 [[routing.routes]]
 name = "cheap-docs"
-agent = "claude"          # claude or codex
+agent = "claude"          # claude, codex or amp
 provider = "openai"       # optional: a provider with a stored key
 model = "haiku"           # optional
 effort = "low"            # optional: low, medium or high

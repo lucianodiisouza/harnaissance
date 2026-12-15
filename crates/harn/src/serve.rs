@@ -135,6 +135,7 @@ fn detect_catalog() -> Vec<crate::catalog::Entry> {
     [
         (config::AgentKind::Claude, "claude"),
         (config::AgentKind::Codex, "codex"),
+        (config::AgentKind::Amp, "amp"),
     ]
     .into_iter()
     .map(|(k, c)| crate::catalog::detect(k, c))

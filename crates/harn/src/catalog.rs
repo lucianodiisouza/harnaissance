@@ -40,6 +40,8 @@ fn default_models(kind: AgentKind) -> Vec<String> {
         AgentKind::Codex => &["gpt-5-codex", "gpt-5"],
         // agy has no documented model list: set one with `[catalog.agy]`.
         AgentKind::Agy => &[],
+        // Amp picks its model in its own selector: set a list with `[catalog.amp]`.
+        AgentKind::Amp => &[],
     };
     list.iter().map(|s| s.to_string()).collect()
 }
@@ -48,7 +50,7 @@ fn effort_info(kind: AgentKind) -> Option<EffortInfo> {
     let flag = match kind {
         AgentKind::Claude => "--effort <level>",
         AgentKind::Codex => "-c model_reasoning_effort=\"<level>\"",
-        AgentKind::Agy => return None,
+        AgentKind::Agy | AgentKind::Amp => return None,
     };
     Some(EffortInfo {
         levels: EFFORT_LEVELS.iter().map(|s| s.to_string()).collect(),
@@ -62,7 +64,8 @@ fn status_args(kind: AgentKind) -> Option<&'static [&'static str]> {
         AgentKind::Claude => Some(&["auth", "status"]),
         AgentKind::Codex => Some(&["login", "status"]),
         // Run with no arguments, agy starts a session: never probe it.
-        AgentKind::Agy => None,
+        // No documented status subcommand: login stays unknown.
+        AgentKind::Agy | AgentKind::Amp => None,
     }
 }
 
@@ -209,6 +212,21 @@ esac"#;
         );
         assert_eq!(e.version.as_deref(), Some("v9"));
         assert_eq!(e.logged_in, Some(false));
+    }
+
+    #[test]
+    fn amp_is_not_found_off_path_and_lists_default_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = detect_in(
+            AgentKind::Amp,
+            "amp",
+            dir.path().as_os_str(),
+            &CatalogConfig::default(),
+        );
+        assert!(!e.found);
+        assert_eq!(e.logged_in, None);
+        assert!(e.models.is_empty());
+        assert!(e.effort.is_none());
     }
 
     #[test]

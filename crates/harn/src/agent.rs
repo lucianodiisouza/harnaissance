@@ -238,6 +238,15 @@ pub trait Adapter {
     fn allows_tools(&self) -> bool {
         false
     }
+    /// Whether this CLI prints a `stream-json` event stream (`push` and
+    /// `feed` are used) rather than plain text for `parse`.
+    fn streams(&self) -> bool {
+        false
+    }
+    /// Notes for the run log about settings in `cfg` this CLI cannot honor.
+    fn config_notes(&self, _cfg: &AgentConfig) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// A note for the run log when `cfg` sets an effort the adapter cannot pass.
@@ -270,6 +279,7 @@ pub fn adapter_for(kind: AgentKind) -> Box<dyn Adapter> {
         AgentKind::Claude => Box::new(ClaudeAdapter),
         AgentKind::Codex => Box::new(CodexAdapter),
         AgentKind::Agy => Box::new(AgyAdapter),
+        AgentKind::Amp => Box::new(AmpAdapter),
     }
 }
 
@@ -283,28 +293,19 @@ impl Adapter for ClaudeAdapter {
     fn allows_tools(&self) -> bool {
         true
     }
+    fn streams(&self) -> bool {
+        true
+    }
 
     fn push(&self, collector: &mut Collector, event: &Value) {
-        match event["type"].as_str() {
-            Some("assistant") => push_assistant(collector, event),
-            Some("user") => push_user(collector, event),
-            Some("system") if event["subtype"] == "init" => {
-                collector.permission_mode = event["permissionMode"].as_str().map(String::from);
-                collector.session_id = event["session_id"].as_str().map(String::from);
+        if event["type"] == "rate_limit_event" {
+            let now = crate::runlog::now_ms() as u64;
+            if let Some(r) = RateLimit::parse(&event["rate_limit_info"], now) {
+                collector.set_rate_limit(r);
             }
-            Some("result") => {
-                if let Ok(r) = serde_json::from_value::<AgentResult>(event.clone()) {
-                    collector.set_result(r);
-                }
-            }
-            Some("rate_limit_event") => {
-                let now = crate::runlog::now_ms() as u64;
-                if let Some(r) = RateLimit::parse(&event["rate_limit_info"], now) {
-                    collector.set_rate_limit(r);
-                }
-            }
-            _ => {}
+            return;
         }
+        push_claude_event(collector, event);
     }
 
     fn feed(&self, event: &Value) -> Vec<String> {
@@ -317,6 +318,104 @@ impl Adapter for ClaudeAdapter {
 
     fn effort_args(&self, level: &str) -> Option<Vec<String>> {
         Some(vec!["--effort".into(), level.into()])
+    }
+}
+
+/// Folds one Claude-style `stream-json` event (also what Amp prints) into
+/// `collector`: assistant and user messages, `system`/`init` and `result`.
+fn push_claude_event(collector: &mut Collector, event: &Value) {
+    match event["type"].as_str() {
+        Some("assistant") => push_assistant(collector, event),
+        Some("user") => push_user(collector, event),
+        Some("system") if event["subtype"] == "init" => {
+            collector.permission_mode = event["permissionMode"].as_str().map(String::from);
+            collector.session_id = event["session_id"].as_str().map(String::from);
+        }
+        Some("result") => {
+            if let Ok(r) = serde_json::from_value::<AgentResult>(event.clone()) {
+                collector.set_result(r);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The Amp CLI (`amp --execute <prompt> --stream-json`). Its stream follows
+/// Claude Code's `stream-json`, so parsing is shared. Cannot do: per-tool
+/// allow lists, USD cost (`total_cost_usd` stays 0.0), reasoning effort, a
+/// model flag or an appended system prompt (the system text is folded into
+/// the prompt). `permission_mode` is `acceptEdits` (Amp's default in execute
+/// mode) or `bypassPermissions` (`--dangerously-allow-all`); anything else is
+/// rejected when harn.toml loads. `--stream-json-thinking` is never passed.
+/// Docs: https://ampcode.com/docs/cli/streaming-json and
+/// https://ampcode.com/docs/cli/execute-mode.
+pub struct AmpAdapter;
+
+impl Adapter for AmpAdapter {
+    fn args(&self, cfg: &AgentConfig, req: &Request) -> Vec<String> {
+        let mut a: Vec<String> = Vec::new();
+        if let Some(id) = req.resume {
+            a.extend(["threads".into(), "continue".into(), id.into()]);
+        }
+        let prompt = if req.system.is_empty() {
+            req.prompt.to_string()
+        } else {
+            format!("{}\n\n{}", req.system, req.prompt)
+        };
+        a.extend(["--execute".into(), prompt, "--stream-json".into()]);
+        if cfg.permission_mode == "bypassPermissions" {
+            a.push("--dangerously-allow-all".into());
+        }
+        a.extend(cfg.extra_args.iter().cloned());
+        a
+    }
+
+    fn push(&self, collector: &mut Collector, event: &Value) {
+        push_claude_event(collector, event);
+        // A failed run has `error` instead of `result`.
+        if event["type"] == "result" {
+            if let (Some(r), Some(e)) = (collector.result.as_mut(), event["error"].as_str()) {
+                if r.result.is_empty() {
+                    r.result = e.to_string();
+                }
+            }
+        }
+    }
+
+    fn feed(&self, event: &Value) -> Vec<String> {
+        crate::feed::render(event)
+    }
+
+    fn parse(&self, stdout: &str, _exit_ok: bool) -> Result<AgentResult> {
+        parse(stdout)
+    }
+
+    fn streams(&self) -> bool {
+        true
+    }
+
+    fn config_notes(&self, cfg: &AgentConfig) -> Vec<String> {
+        let mut n = Vec::new();
+        if !cfg.allowed_tools.is_empty() {
+            n.push(format!(
+                "allowed_tools is ignored: amp cannot enforce an allow list, so permission_mode \"{}\" alone limits what it may run",
+                cfg.permission_mode
+            ));
+        }
+        if cfg.model.is_some() {
+            n.push("model is ignored: amp has no documented model flag".into());
+        }
+        if cfg.sandbox {
+            n.push("sandbox does not apply to amp".into());
+        }
+        if cfg.approver != Approver::Off {
+            n.push("approver does not apply to amp".into());
+        }
+        n.push(
+            "amp reports no USD cost: cost shows as 0 and max_cost_usd cannot stop this card"
+                .into(),
+        );
+        n
     }
 }
 
@@ -388,6 +487,10 @@ impl Adapter for CodexAdapter {
 pub struct AgyAdapter;
 
 impl Adapter for AgyAdapter {
+    fn streams(&self) -> bool {
+        true
+    }
+
     fn args(&self, cfg: &AgentConfig, req: &Request) -> Vec<String> {
         let mut a: Vec<String> = vec!["--output-format".into(), "stream-json".into()];
         // `agy` has no `--allowedTools` flag; `permission_mode` maps to its
@@ -1466,7 +1569,7 @@ fn run_events(
     });
     let mut last = Instant::now();
     let mut killed = None;
-    let streams_json = matches!(cfg.kind, AgentKind::Claude | AgentKind::Agy);
+    let streams_json = adapter.streams();
     let mut steered = None;
     // Codex prints plain text, not `stream-json` events: there is nothing to
     // feed the collector or `on_event`, so its lines are just kept for the
@@ -2208,6 +2311,142 @@ mod tests {
                 "ctx\n\ndo it",
             ]
         );
+    }
+
+    fn amp_req<'a>(system: &'a str, resume: Option<&'a str>) -> Request<'a> {
+        Request {
+            prompt: "do it",
+            system,
+            resume,
+            approver: None,
+        }
+    }
+
+    fn amp_cfg(mode: &str) -> AgentConfig {
+        AgentConfig {
+            kind: AgentKind::Amp,
+            command: "amp".into(),
+            permission_mode: mode.into(),
+            ..AgentConfig::default()
+        }
+    }
+
+    #[test]
+    fn amp_adapter_builds_args() {
+        let a = AmpAdapter.args(&amp_cfg("acceptEdits"), &amp_req("ctx", None));
+        assert_eq!(a, ["--execute", "ctx\n\ndo it", "--stream-json"]);
+        let a = AmpAdapter.args(&amp_cfg("bypassPermissions"), &amp_req("", Some("T-1")));
+        assert_eq!(
+            a,
+            [
+                "threads",
+                "continue",
+                "T-1",
+                "--execute",
+                "do it",
+                "--stream-json",
+                "--dangerously-allow-all"
+            ]
+        );
+        assert!(!a.iter().any(|x| x == "--stream-json-thinking"));
+    }
+
+    const AMP_INIT: &str =
+        r#"{"type":"system","subtype":"init","cwd":"/x","session_id":"T-1","tools":[]}"#;
+    const AMP_TOOL: &str = r#"{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":3,"output_tokens":2},"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]},"session_id":"T-1"}"#;
+    const AMP_TOOL_ERR: &str = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"nope","is_error":true}]},"session_id":"T-1"}"#;
+    const AMP_OK: &str = r#"{"type":"result","subtype":"success","duration_ms":5,"is_error":false,"num_turns":2,"result":"All done","session_id":"T-1"}"#;
+    const AMP_FAIL: &str = r#"{"type":"result","subtype":"error_during_execution","duration_ms":5,"is_error":true,"num_turns":1,"error":"boom","session_id":"T-1"}"#;
+
+    #[test]
+    fn amp_adapter_collects_events_and_feeds() {
+        let mut c = Collector::default();
+        for l in [AMP_INIT, AMP_TOOL, AMP_TOOL_ERR, AMP_OK] {
+            c.push(&AmpAdapter, &serde_json::from_str(l).unwrap());
+        }
+        assert_eq!(c.session_id.as_deref(), Some("T-1"));
+        assert_eq!(c.tools.len(), 1);
+        assert_eq!(c.tools[0].name, "Bash");
+        assert!(c.tools[0].is_error);
+        assert_eq!(c.turns.len(), 1);
+        let r = c.result.unwrap();
+        assert_eq!(r.result, "All done");
+        assert_eq!(r.total_cost_usd, 0.0);
+        let ev: Value = serde_json::from_str(AMP_TOOL).unwrap();
+        assert!(!AmpAdapter.feed(&ev).is_empty());
+        let mut c = Collector::default();
+        c.push(&AmpAdapter, &serde_json::from_str(AMP_FAIL).unwrap());
+        let r = c.result.unwrap();
+        assert!(r.is_error);
+        assert_eq!(r.result, "boom");
+    }
+
+    #[test]
+    fn amp_adapter_parses_results() {
+        let r = AmpAdapter
+            .parse(&format!("{AMP_INIT}\n{AMP_OK}\n"), true)
+            .unwrap();
+        assert!(!r.is_error);
+        assert_eq!(r.result, "All done");
+        assert_eq!(r.session_id.as_deref(), Some("T-1"));
+        let bad = r#"{"type":"result","is_error":true,"result":"denied","session_id":"T-1"}"#;
+        let r = AmpAdapter.parse(bad, false).unwrap();
+        assert!(r.is_error);
+        assert_eq!(r.result, "denied");
+        assert_eq!(r.total_cost_usd, 0.0);
+    }
+
+    #[test]
+    fn amp_config_notes_cover_what_it_cannot_do() {
+        let notes = AmpAdapter.config_notes(&amp_cfg("acceptEdits"));
+        assert!(notes.iter().any(|n| n.contains("allowed_tools is ignored")));
+        assert!(notes.iter().any(|n| n.contains("max_cost_usd")));
+        let mut cfg = amp_cfg("acceptEdits");
+        cfg.allowed_tools.clear();
+        let notes = AmpAdapter.config_notes(&cfg);
+        assert_eq!(notes.len(), 1);
+        assert!(ClaudeAdapter.config_notes(&cfg).is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn runs_a_fake_amp_script() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let run = |last: &str| {
+            let script = d.path().join("amp");
+            let body = format!(
+                "#!/bin/sh\ncat <<'EOF'\n{AMP_INIT}\n{AMP_TOOL}\n{AMP_TOOL_ERR}\n{last}\nEOF\n"
+            );
+            std::fs::write(&script, body).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let cfg = AgentConfig {
+                command: script.display().to_string(),
+                ..amp_cfg("acceptEdits")
+            };
+            let mut seen = 0;
+            let res = run_limited(
+                d.path(),
+                &cfg,
+                &amp_req("", None),
+                &mut |e| {
+                    seen += usize::from(!e.is_empty());
+                },
+                Duration::ZERO,
+                Duration::ZERO,
+            )
+            .unwrap();
+            (res, seen)
+        };
+        let (res, seen) = run(AMP_OK);
+        assert!(!res.is_error);
+        assert_eq!(res.result, "All done");
+        assert_eq!(res.session_id.as_deref(), Some("T-1"));
+        assert_eq!(res.tools.len(), 1);
+        assert!(seen > 0);
+        let (res, _) = run(AMP_FAIL);
+        assert!(res.is_error);
+        assert_eq!(res.result, "boom");
     }
 
     #[test]
