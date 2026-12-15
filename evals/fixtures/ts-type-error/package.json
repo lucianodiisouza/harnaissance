@@ -1,0 +1,11 @@
+{
+  "name": "ts-type-error",
+  "private": true,
+  "scripts": {
+    "build": "tsc -p .",
+    "test": "tsc -p . && node dist/test.js"
+  },
+  "devDependencies": {
+    "typescript": "~5.6.3"
+  }
+}

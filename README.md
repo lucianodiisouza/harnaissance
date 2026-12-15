@@ -100,6 +100,18 @@ task = "Add a --max-attempts ..." # the task text
 
 Each case writes one line to `.harn/evals/<unix-ms>.jsonl`; the command exits 1 if any case did not pass.
 
+### Benchmark
+
+```sh
+harn eval --suite bench
+```
+
+`evals/bench.toml` is the second suite: 12 realistic cases (Rust, TypeScript web, Python, a three-card plan with `depends_on`, two parallel cards that conflict on one file, a flaky test and a failing web build), each on a small fixture repository in `evals/fixtures/<case>/` with its own `harn.toml`. A case passes when its `pass` command succeeds in the finished repository. Cases whose `requires` program (`python3`, `npm`, `cargo`) is missing are skipped.
+
+It runs real agents, so it costs real money: roughly the price of a dozen small cards, a few dollars on a Sonnet-class model, and `npm` cases need network for `npm install`. Run a few cases with `--case <NAME>`.
+
+To add a case, copy a fixture folder to `evals/fixtures/<name>/` (a tiny repo with its own `harn.toml` and `checks`), then add a `[[case]]` to `evals/bench.toml` with `name`, `fixture`, `request` (or `cards`, each `{ id, request, depends_on }`), `pass`, `requires` and `timeout_secs`. The `pass` command may only use `sh`, `cargo`, `python3` and `npm`, and it must fail on the untouched fixture; `cargo test --test bench_suite_files` checks both.
+
 ## `harn index`
 
 ```sh
