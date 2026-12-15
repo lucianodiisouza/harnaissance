@@ -276,6 +276,62 @@ pub fn delete(root: &Path, id: &str) -> Result<bool> {
     })
 }
 
+/// The heading promoted lessons are collected under in `AGENTS.md`.
+pub const LEARNED_HEADING: &str = "## Learned";
+
+/// `doc` with `- text` under a `## Learned` heading: the heading is created
+/// at the end when missing, and a bullet already there is not repeated.
+pub fn merge_learned(doc: &str, text: &str) -> String {
+    let bullet = format!("- {}", text.trim());
+    let lines: Vec<&str> = doc.lines().collect();
+    let Some(h) = lines.iter().position(|l| l.trim_end() == LEARNED_HEADING) else {
+        let mut out = doc.trim_end().to_string();
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        return format!("{out}{LEARNED_HEADING}\n\n{bullet}\n");
+    };
+    let end = lines[h + 1..]
+        .iter()
+        .position(|l| l.starts_with('#'))
+        .map_or(lines.len(), |i| h + 1 + i);
+    if lines[h + 1..end].iter().any(|l| l.trim_end() == bullet) {
+        return doc.to_string();
+    }
+    // After the section's last non-blank line.
+    let at = (h + 1..end)
+        .rev()
+        .find(|&i| !lines[i].trim().is_empty())
+        .map_or(h + 1, |i| i + 1);
+    let mut out: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+    if at == h + 1 {
+        out.insert(at, String::new());
+        out.insert(at + 1, bullet);
+    } else {
+        out.insert(at, bullet);
+    }
+    out.join("\n") + "\n"
+}
+
+/// Moves entry `id` into `AGENTS.md` under `## Learned` (the file is created
+/// when missing) and out of memory. Returns the file's path, or None when
+/// there is no such entry. The file is only edited, not committed.
+pub fn promote(root: &Path, id: &str) -> Result<Option<PathBuf>> {
+    let Some(e) = load(root).into_iter().find(|e| e.id == id) else {
+        return Ok(None);
+    };
+    let file = root.join("AGENTS.md");
+    let doc = match std::fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", file.display())),
+    };
+    std::fs::write(&file, merge_learned(&doc, &e.text))
+        .with_context(|| format!("writing {}", file.display()))?;
+    delete(root, id)?;
+    Ok(Some(file))
+}
+
 /// The entries ranked best first, as markdown bullets, cut at whole entries
 /// to fit `max_bytes`. None when there is nothing to show.
 pub fn render(root: &Path, max_bytes: usize) -> Option<String> {
@@ -630,6 +686,50 @@ mod tests {
         assert!(all.iter().all(|e| e.text.chars().count() <= MAX_TEXT_CHARS));
         assert!(std::fs::metadata(path(d.path())).unwrap().len() as usize <= MAX_BYTES + 32);
         assert!(all.len() < MAX_ENTRIES);
+    }
+
+    #[test]
+    fn merge_learned_creates_the_heading() {
+        assert_eq!(merge_learned("", "use x"), "## Learned\n\n- use x\n");
+        assert_eq!(
+            merge_learned("# Rules\n\n- a\n", "use x"),
+            "# Rules\n\n- a\n\n## Learned\n\n- use x\n"
+        );
+    }
+
+    #[test]
+    fn merge_learned_appends_inside_its_section() {
+        let doc = "# R\n\n## Learned\n\n- one\n\n## Other\n\n- z\n";
+        assert_eq!(
+            merge_learned(doc, "two"),
+            "# R\n\n## Learned\n\n- one\n- two\n\n## Other\n\n- z\n"
+        );
+        assert_eq!(
+            merge_learned("## Learned\n", "two"),
+            "## Learned\n\n- two\n"
+        );
+    }
+
+    #[test]
+    fn merge_learned_is_idempotent() {
+        let once = merge_learned("# R\n", "use x");
+        assert_eq!(merge_learned(&once, "use x"), once);
+        let twice = merge_learned(&once, "use y");
+        assert_eq!(merge_learned(&twice, "use y"), twice);
+    }
+
+    #[test]
+    fn promote_moves_the_entry_into_agents_md() {
+        let d = tempfile::tempdir().unwrap();
+        let all = add(d.path(), vec![entry("one"), entry("two")]).unwrap();
+        let id = all[0].text.clone();
+        let id = all.iter().find(|e| e.text == id).unwrap().id.clone();
+        let file = promote(d.path(), &id).unwrap().unwrap();
+        assert_eq!(file, d.path().join("AGENTS.md"));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.starts_with("## Learned\n\n- "));
+        assert_eq!(load(d.path()).len(), 1);
+        assert_eq!(promote(d.path(), &id).unwrap(), None);
     }
 
     #[test]
