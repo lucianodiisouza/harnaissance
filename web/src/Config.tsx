@@ -151,6 +151,8 @@ type Knobs = {
   goal: string;
   /** How often the goal fires, in minutes. 0 means off. */
   goalEveryMinutes: number;
+  /** Whether the chat asks questions before building. */
+  ask: "auto" | "always" | "never";
 };
 
 /** Autopilot and limits as a form; it writes the same keys into harn.toml. */
@@ -256,6 +258,16 @@ function KnobsForm({ project, tomlDirty, onSaved }: { project: string; tomlDirty
           options={[
             { value: "on", label: "On", hint: "Reads the diff after the checks pass and approves or sends it back." },
             { value: "off", label: "Off", hint: "Cards go to Review as soon as the checks pass." },
+          ]}
+        />
+        <Choice
+          label="Ask before building"
+          value={k.ask ?? "auto"}
+          onChange={(v) => set({ ask: v })}
+          options={[
+            { value: "auto", label: "Auto", hint: "Asks only when open decisions would change the plan." },
+            { value: "always", label: "Always", hint: "Always asks questions before building." },
+            { value: "never", label: "Never", hint: "Never asks; goes straight to the plan." },
           ]}
         />
       </div>

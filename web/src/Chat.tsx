@@ -113,7 +113,10 @@ function Start({ project, onStarted }: { project: string; onStarted: (s: Session
         placeholder="Ask harn anything…"
         hint="Enter sends. Shift+Enter for a new line."
         send="Send"
-        onSend={async (t) => onStarted(await api<Session>("POST", `/api/projects/${encodeURIComponent(project)}/sessions`, { text: t }))}
+        project={project}
+        onSend={async (t, extra) =>
+          onStarted(await api<Session>("POST", `/api/projects/${encodeURIComponent(project)}/sessions`, { text: t, ...extra }))
+        }
       />
     </div>
   );
@@ -245,8 +248,9 @@ function Thread({
         placeholder={busy ? "harn is answering…" : "Reply…"}
         hint="harn continues this conversation where it left off."
         send="Send"
-        onSend={async (t) => {
-          await api("POST", url, { text: t });
+        project={project}
+        onSend={async (t, extra) => {
+          await api("POST", url, { text: t, ...extra });
           reload();
           onChange();
         }}
@@ -351,42 +355,66 @@ function Composer({
   send,
   disabled,
   inputRef,
+  project,
 }: {
   text: string;
   setText: (t: string) => void;
-  onSend: (t: string) => Promise<void>;
+  onSend: (t: string, extra: { ask?: "always" | "never" }) => Promise<void>;
   placeholder: string;
   hint: string;
   send: string;
   disabled?: boolean;
   inputRef?: React.RefObject<HTMLTextAreaElement>;
+  project: string;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Unset by default; a choice applies to the next message only.
+  const [ask, setAsk] = useState<"always" | "never" | null>(null);
+  const [setting, setSetting] = useState<string | null>(null);
+  useEffect(() => {
+    api<{ ask?: string }>("GET", `/api/projects/${encodeURIComponent(project)}/knobs`).then(
+      (k) => setSetting(k.ask ?? null),
+      () => setSetting(null),
+    );
+  }, [project]);
   const go = async () => {
     if (!text.trim() || busy || disabled) return;
     setBusy(true);
     setError(null);
     try {
-      await onSend(text.trim());
+      await onSend(text.trim(), ask ? { ask } : {});
       setText("");
+      setAsk(null);
     } catch (e) {
       setError((e as Error).message);
     } finally {
       setBusy(false);
     }
   };
+  const pick = (v: "always" | "never") => setAsk(ask === v ? null : v);
   return (
-    <ComposerBox
-      inputRef={inputRef}
-      text={text}
-      setText={setText}
-      onSend={go}
-      placeholder={placeholder}
-      hint={hint}
-      error={error}
-      send={send}
-      canSend={!busy && !disabled && !!text.trim()}
-    />
+    <>
+      <div className="choice" role="radiogroup" aria-label="Ask before building">
+        <ChoicePill role="radio" aria-checked={ask === "always"} on={ask === "always"} onClick={() => pick("always")}>
+          Ask first
+        </ChoicePill>
+        <ChoicePill role="radio" aria-checked={ask === "never"} on={ask === "never"} onClick={() => pick("never")}>
+          Just do it
+        </ChoicePill>
+        {!ask && setting && <span className="muted small">Project setting: {setting}</span>}
+      </div>
+      <ComposerBox
+        inputRef={inputRef}
+        text={text}
+        setText={setText}
+        onSend={go}
+        placeholder={placeholder}
+        hint={hint}
+        error={error}
+        send={send}
+        canSend={!busy && !disabled && !!text.trim()}
+      />
+    </>
   );
 }
