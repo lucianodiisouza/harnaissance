@@ -3,6 +3,7 @@
 //! the app's whole process group afterwards. The same verifier runs a short
 //! smoke check against a deployed URL.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::net::TcpListener;
 use std::os::unix::process::CommandExt;
@@ -77,14 +78,24 @@ pub struct App {
     child: Child,
     out: PathBuf,
     killed: bool,
+    /// Secret values hidden from the output the app wrote.
+    secrets: Vec<String>,
 }
 
 impl App {
-    pub fn start(dir: &Path, cmd: &str, port: u16, out: &Path) -> Result<Self> {
+    /// `env` is passed to the app (and only to it) on top of `PORT`.
+    pub fn start(
+        dir: &Path,
+        cmd: &str,
+        port: u16,
+        out: &Path,
+        env: &BTreeMap<String, String>,
+    ) -> Result<Self> {
         let file = File::create(out).with_context(|| out.display().to_string())?;
         let child = Command::new("sh")
             .args(["-c", cmd])
             .current_dir(dir)
+            .envs(env)
             .env("PORT", port.to_string())
             .process_group(0)
             .stdin(Stdio::null())
@@ -96,6 +107,7 @@ impl App {
             child,
             out: out.to_path_buf(),
             killed: false,
+            secrets: env.values().cloned().collect(),
         })
     }
 
@@ -103,7 +115,10 @@ impl App {
     pub fn output_tail(&self) -> String {
         let bytes = std::fs::read(&self.out).unwrap_or_default();
         let from = bytes.len().saturating_sub(4096);
-        String::from_utf8_lossy(&bytes[from..]).trim().to_string()
+        crate::secrets::redact(
+            String::from_utf8_lossy(&bytes[from..]).trim(),
+            &self.secrets,
+        )
     }
 
     fn exited(&mut self) -> bool {
@@ -121,6 +136,7 @@ impl App {
             .status();
         let _ = self.child.kill();
         let _ = self.child.wait();
+        crate::secrets::redact_file(&self.out, &self.secrets);
     }
 }
 
@@ -323,13 +339,14 @@ fn ask(
 
 /// Starts the app, waits for it, has the verifier walk the card's criteria
 /// and kills the app's process group, whatever happens. `cfg` is the config
-/// with the verifier profile applied.
+/// with the verifier profile applied; `env` goes to the start command only.
 pub fn verify(
     dir: &Path,
     cfg: &Config,
     v: &VerifyConfig,
     task: &str,
     shots: &Path,
+    env: &BTreeMap<String, String>,
     on_feed: &mut dyn FnMut(&str),
 ) -> Result<Outcome> {
     std::fs::create_dir_all(shots).with_context(|| shots.display().to_string())?;
@@ -341,6 +358,7 @@ pub fn verify(
             &subst(cmd, port),
             port,
             &shots.join("server.log"),
+            env,
         )?),
         None => None,
     };
@@ -448,6 +466,23 @@ mod tests {
     }
 
     #[test]
+    fn the_app_gets_the_secrets_and_its_output_hides_them() {
+        let t = tempfile::tempdir().unwrap();
+        let out = t.path().join("out.log");
+        let env = BTreeMap::from([("DB_PASS".to_string(), "hunter2-value".to_string())]);
+        let mut app = App::start(t.path(), "echo pw=$DB_PASS", 1, &out, &env).unwrap();
+        for _ in 0..100 {
+            if !app.output_tail().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(app.output_tail(), "pw=***");
+        app.kill();
+        assert!(!std::fs::read_to_string(&out).unwrap().contains("hunter2"));
+    }
+
+    #[test]
     fn port_placeholders_are_replaced() {
         assert_eq!(
             subst("run {port} http://h:{port}", 81),
@@ -471,7 +506,14 @@ mod tests {
             subst(SERVER, port),
             pidfile.display()
         );
-        let mut app = App::start(t.path(), &cmd, port, &t.path().join("out.log")).unwrap();
+        let mut app = App::start(
+            t.path(),
+            &cmd,
+            port,
+            &t.path().join("out.log"),
+            &BTreeMap::new(),
+        )
+        .unwrap();
         let url = format!("http://127.0.0.1:{port}/");
         wait_ready(
             Some(&mut app),
@@ -498,7 +540,14 @@ mod tests {
             "echo booting; sleep 30 & echo $! > {}; wait",
             pidfile.display()
         );
-        let mut app = App::start(t.path(), &cmd, port, &t.path().join("out.log")).unwrap();
+        let mut app = App::start(
+            t.path(),
+            &cmd,
+            port,
+            &t.path().join("out.log"),
+            &BTreeMap::new(),
+        )
+        .unwrap();
         let err = wait_ready(
             Some(&mut app),
             &format!("http://127.0.0.1:{port}/"),
@@ -527,6 +576,7 @@ mod tests {
             "echo boom >&2; exit 3",
             port,
             &t.path().join("out.log"),
+            &BTreeMap::new(),
         )
         .unwrap();
         let err = wait_ready(
@@ -549,7 +599,16 @@ mod tests {
             start: Some("echo nope; exit 1".into()),
             ..VerifyConfig::default()
         };
-        let o = verify(t.path(), &cfg, &v, "task", &t.path().join("s"), &mut |_| {}).unwrap();
+        let o = verify(
+            t.path(),
+            &cfg,
+            &v,
+            "task",
+            &t.path().join("s"),
+            &BTreeMap::new(),
+            &mut |_| {},
+        )
+        .unwrap();
         assert!(!o.passed());
         assert!(o.error.as_deref().unwrap().contains("nope"));
         assert!(feedback_prompt(&o).contains("nope"));
@@ -574,7 +633,15 @@ mod tests {
             ready_timeout_seconds: 20,
             ..VerifyConfig::default()
         };
-        let r = verify(t.path(), &cfg, &v, "task", &t.path().join("s"), &mut |_| {});
+        let r = verify(
+            t.path(),
+            &cfg,
+            &v,
+            "task",
+            &t.path().join("s"),
+            &BTreeMap::new(),
+            &mut |_| {},
+        );
         assert!(r.is_err());
         let pid = std::fs::read_to_string(&pidfile)
             .unwrap()
@@ -599,7 +666,16 @@ mod tests {
             ..VerifyConfig::default()
         };
         let shots = t.path().join("shots");
-        let o = verify(t.path(), &cfg, &v, "do it", &shots, &mut |_| {}).unwrap();
+        let o = verify(
+            t.path(),
+            &cfg,
+            &v,
+            "do it",
+            &shots,
+            &BTreeMap::new(),
+            &mut |_| {},
+        )
+        .unwrap();
         assert!(!o.passed());
         assert!((o.cost_usd - 0.02).abs() < 1e-9);
         assert!(o.results[0].screenshots[0].starts_with(shots.to_str().unwrap()));

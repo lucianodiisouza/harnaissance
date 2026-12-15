@@ -445,32 +445,65 @@ pub fn run_observed(
                     ));
                     break;
                 }
+                let env = match cfg.verify.environment.as_deref() {
+                    None => Ok(Default::default()),
+                    Some(name) => match reg {
+                        Some(r) => r.stage_secrets(&root, name),
+                        None => Err(format!("environment \"{name}\": no project registry")),
+                    },
+                };
+                let env = match env {
+                    Ok(e) => e,
+                    Err(why) => {
+                        summary.status = Status::Failed;
+                        summary.error = Some(format!("verification failed: {why}"));
+                        log.event(
+                            "verify",
+                            &json!({ "attempt": attempt, "passed": false, "error": why }),
+                        )?;
+                        break;
+                    }
+                };
+                let hidden: Vec<String> = env.values().cloned().collect();
+                log.hide(&hidden);
                 eprintln!("harn: attempt {attempt}: verifying the running app");
                 let shots = log
                     .path
                     .with_extension("shots")
                     .join(format!("attempt-{attempt}"));
-                let out = verify::verify(&wt.path, vcfg, &cfg.verify, task, &shots, &mut |line| {
-                    eprintln!("{line}");
-                    let _ = log.event(
+                let out = verify::verify(
+                    &wt.path,
+                    vcfg,
+                    &cfg.verify,
+                    task,
+                    &shots,
+                    &env,
+                    &mut |line| {
+                        eprintln!("{line}");
+                        let _ = log.event(
                         "feed",
                         &json!({ "attempt": attempt, "role": cfg.verify.agent, "line": line.trim_start() }),
                     );
-                })?;
+                    },
+                )?;
                 summary.usage.add(&out.usage);
                 summary.cost_usd += out.cost_usd;
                 summary.tools.extend(out.tools.iter().cloned());
                 let mut ev = out.event();
                 ev["attempt"] = json!(attempt);
+                crate::secrets::redact_json(&mut ev, &hidden);
                 log.event("verify", &ev)?;
                 if !out.passed() {
                     eprintln!("harn: attempt {attempt}: verification failed");
                     if attempt >= cfg.max_attempts {
                         summary.status = Status::Failed;
-                        summary.error = Some(format!("verification failed: {}", out.summary()));
+                        summary.error = Some(crate::secrets::redact(
+                            &format!("verification failed: {}", out.summary()),
+                            &hidden,
+                        ));
                         break;
                     }
-                    prompt = verify::feedback_prompt(&out);
+                    prompt = crate::secrets::redact(&verify::feedback_prompt(&out), &hidden);
                     continue;
                 }
             }

@@ -3832,12 +3832,17 @@ impl App {
         let card = card.map(str::to_string);
         std::thread::spawn(move || {
             let timeout = Duration::from_secs(cfg.deploy.timeout_minutes * 60);
+            let env = match cfg.deploy.environment.as_deref() {
+                Some(name) => app.reg.stage_secrets(&p.path, name),
+                None => Ok(Default::default()),
+            };
             let last = deploy::execute(
                 &p.path,
                 &cfg.deploy,
                 timeout,
                 Duration::from_secs(3),
                 card.as_deref(),
+                env,
             );
             let mut state = deploy::load_state(&p.path);
             state.held = !last.ok;
@@ -3882,8 +3887,16 @@ impl App {
     fn deploy_state(&self, p: &Project, with_log: bool) -> Value {
         let cfg = Config::load(&p.path).map(|c| c.deploy).unwrap_or_default();
         let state = deploy::load_state(&p.path);
+        // A running deploy's log is scrubbed only when it ends; hide the
+        // values from what the API shows meanwhile.
+        let hidden: Vec<String> = cfg
+            .environment
+            .as_deref()
+            .and_then(|e| self.reg.stage_secrets(&p.path, e).ok())
+            .map(|m| m.into_values().collect())
+            .unwrap_or_default();
         let log = match (&state.last, with_log) {
-            (Some(l), true) => Some(deploy::read_log(&p.path, &l.log)),
+            (Some(l), true) => Some(secrets::redact(&deploy::read_log(&p.path, &l.log), &hidden)),
             _ => None,
         };
         json!({

@@ -211,6 +211,8 @@ pub struct VerifyConfig {
     pub ready_timeout_seconds: u64,
     /// The profile that verifies. `verifier` is built in.
     pub agent: String,
+    /// A stored environment whose secrets `start` gets as env vars.
+    pub environment: Option<String>,
 }
 
 impl Default for VerifyConfig {
@@ -220,6 +222,7 @@ impl Default for VerifyConfig {
             url: None,
             ready_timeout_seconds: 60,
             agent: "verifier".into(),
+            environment: None,
         }
     }
 }
@@ -310,6 +313,9 @@ pub struct Deploy {
     pub health_url: Option<String>,
     /// Shell command run when the deploy fails.
     pub rollback: Option<String>,
+    /// A stored environment whose secrets the command, rollback and health
+    /// check get as env vars.
+    pub environment: Option<String>,
 }
 
 impl Default for Deploy {
@@ -320,6 +326,7 @@ impl Default for Deploy {
             timeout_minutes: 10,
             health_url: None,
             rollback: None,
+            environment: None,
         }
     }
 }

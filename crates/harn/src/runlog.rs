@@ -82,10 +82,10 @@ impl RunLog {
         }
         let mut line = obj.to_string();
         for s in &self.secrets {
-            line = line.replace(s.as_str(), "[redacted]");
+            line = line.replace(s.as_str(), crate::secrets::MASK);
             // The JSON-escaped form, for a value with quotes or backslashes.
             let escaped = serde_json::to_string(s)?;
-            line = line.replace(&escaped[1..escaped.len() - 1], "[redacted]");
+            line = line.replace(&escaped[1..escaped.len() - 1], crate::secrets::MASK);
         }
         writeln!(self.file, "{line}")?;
         self.file.flush()?;
@@ -126,6 +126,6 @@ mod tests {
             .unwrap();
         let text = std::fs::read_to_string(&log.path).unwrap();
         assert!(!text.contains("sk-secret"), "{text}");
-        assert!(text.contains("key is [redacted] ok"));
+        assert!(text.contains("key is *** ok"));
     }
 }

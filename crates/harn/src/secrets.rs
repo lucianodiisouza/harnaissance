@@ -272,6 +272,74 @@ impl Registry {
     }
 }
 
+/// What replaces a secret value in logs, output and error text.
+pub const MASK: &str = "***";
+
+/// Replaces every occurrence of every value in `text` with `***`, longest
+/// value first so one that contains another is hidden whole.
+pub fn redact<S: AsRef<str>>(text: &str, values: &[S]) -> String {
+    let mut vals: Vec<&str> = values
+        .iter()
+        .map(AsRef::as_ref)
+        .filter(|v| !v.is_empty())
+        .collect();
+    vals.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    let mut out = text.to_string();
+    for v in vals {
+        out = out.replace(v, MASK);
+    }
+    out
+}
+
+/// [`redact`] over every string inside a JSON value.
+pub fn redact_json<S: AsRef<str>>(v: &mut serde_json::Value, values: &[S]) {
+    match v {
+        serde_json::Value::String(s) => *s = redact(s, values),
+        serde_json::Value::Array(a) => a.iter_mut().for_each(|x| redact_json(x, values)),
+        serde_json::Value::Object(o) => o.values_mut().for_each(|x| redact_json(x, values)),
+        _ => {}
+    }
+}
+
+/// Rewrites the file at `path` with every value redacted.
+pub fn redact_file<S: AsRef<str>>(path: &std::path::Path, values: &[S]) {
+    if values.is_empty() {
+        return;
+    }
+    if let Ok(bytes) = std::fs::read(path) {
+        let text = String::from_utf8_lossy(&bytes);
+        let clean = redact(&text, values);
+        if clean != text {
+            let _ = std::fs::write(path, clean);
+        }
+    }
+}
+
+impl Registry {
+    /// The secrets of the environment a `[deploy]` or `[verify]` section
+    /// names, for the project at `root`. The error names the environment and
+    /// never carries a value.
+    pub fn stage_secrets(
+        &self,
+        root: &std::path::Path,
+        env: &str,
+    ) -> std::result::Result<BTreeMap<String, String>, String> {
+        let project = self
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|p| p.path == root)
+            .ok_or_else(|| format!("environment \"{env}\": this repository is not a project"))?;
+        let values = self
+            .secret_values(&project.id, env)
+            .map_err(|_| format!("environment \"{env}\": its secrets could not be read"))?;
+        if values.is_empty() {
+            return Err(format!("environment \"{env}\" has no stored secrets"));
+        }
+        Ok(values)
+    }
+}
+
 /// Writes `bytes` to a 0600 file next to `path`, then renames it into place,
 /// so the secrets are never readable by others, even briefly.
 fn write_private_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
@@ -326,6 +394,43 @@ mod tests {
         let values = r.secret_values("p", "staging").unwrap();
         assert_eq!(values["API_KEY"], "hunter2-value");
         assert!(r.secret_values("p", "production").unwrap().is_empty());
+    }
+
+    #[test]
+    fn redact_hides_values_inside_longer_lines() {
+        let vals = ["hunter2-value".to_string(), "tok".to_string()];
+        assert_eq!(
+            redact("login ok: key=hunter2-value; next", &vals),
+            "login ok: key=***; next"
+        );
+        assert_eq!(redact("a tok b tok", &vals), "a *** b ***");
+        assert_eq!(redact("nothing here", &vals), "nothing here");
+        // The longer value wins over one it contains.
+        let nested = ["abc".to_string(), "abcdef".to_string()];
+        assert_eq!(redact("x abcdef y", &nested), "x *** y");
+        // Empty values never match everything.
+        assert_eq!(redact("keep", &[String::new()]), "keep");
+    }
+
+    #[test]
+    fn redact_json_and_file() {
+        let vals = ["s3cr3t".to_string()];
+        let mut v = serde_json::json!({"a": ["x s3cr3t y"], "n": 1, "o": {"k": "s3cr3t"}});
+        redact_json(&mut v, &vals);
+        assert_eq!(v.to_string(), r#"{"a":["x *** y"],"n":1,"o":{"k":"***"}}"#);
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("log");
+        std::fs::write(&f, "got s3cr3t\n").unwrap();
+        redact_file(&f, &vals);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "got ***\n");
+    }
+
+    #[test]
+    fn a_stage_without_stored_secrets_fails_naming_the_environment() {
+        let (_dir, r) = reg();
+        let root = std::path::Path::new("/nowhere");
+        let e = r.stage_secrets(root, "staging").unwrap_err();
+        assert!(e.contains("staging"), "{e}");
     }
 
     #[test]
