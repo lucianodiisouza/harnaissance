@@ -1924,3 +1924,105 @@ fn evals_flag_a_regression_against_the_previous_version() {
     assert_eq!(runs[0]["regressions"][0]["name"], "c1");
     assert!(runs[1]["regressions"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn allow_resumes_a_blocked_card_on_its_branch_and_the_next_run_finishes() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let agent = d.path().join("fake-agent");
+    // The first call is refused a command and writes the wrong word; after
+    // that the agent gets through.
+    std::fs::write(
+        &agent,
+        "#!/bin/sh\nmarker=\"$(dirname \"$0\")/calls\"\n\
+         if [ -f \"$marker\" ]; then echo fixed > done.txt; echo '{\"type\":\"result\",\"is_error\":false,\"result\":\"ok\",\"session_id\":\"s2\",\"usage\":{}}'; \
+         else echo x > \"$marker\"; echo broken > done.txt; \
+         echo '{\"type\":\"result\",\"is_error\":false,\"result\":\"blocked\",\"session_id\":\"s1\",\"usage\":{},\
+         \"permission_denials\":[{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"git log -1\"}}]}'; fi\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = [\"grep -q fixed done.txt\"]\nfixes = []\nmax_attempts = 1\n\
+             [review]\nenabled = false\n[agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    let card = new_card(&app, "the card", "ready");
+    assert_eq!(app.tick().unwrap(), 1);
+    let failed = wait_until(&app, &card, |t| t["column"] != "running");
+    assert_eq!(failed["column"], "failed", "{failed}");
+    let branch = failed["branch"].clone();
+    assert!(branch.is_string());
+
+    let r = call(
+        &app,
+        Method::Post,
+        &format!("{card}/allow"),
+        json!({ "rule": "Bash(git log *)" }),
+    );
+    assert_eq!(r["rule"], "Bash(git log *)");
+    assert_eq!(r["task"]["column"], "ready");
+    assert_eq!(r["task"]["branch"], branch);
+    let note = "Bash(git log *) is now allowed; continue where you stopped.";
+    assert_eq!(r["task"]["feedback"], note);
+    let chat = call(&app, Method::Get, &format!("{card}/chat"), json!(null)).to_string();
+    assert!(chat.contains(note), "{chat}");
+
+    // A second Allow on a card already in Ready neither moves nor repeats it.
+    let r = call(
+        &app,
+        Method::Post,
+        &format!("{card}/allow"),
+        json!({ "rule": "Bash(git show *)" }),
+    );
+    assert_eq!(r["task"]["feedback"], note);
+    assert_eq!(r["task"]["column"], "ready");
+
+    assert_eq!(app.tick().unwrap(), 1);
+    let t = wait_until(&app, &card, |t| t["column"] != "running");
+    assert_eq!(t["column"], "review", "{t}");
+    assert_eq!(t["branch"], branch);
+}
+
+#[test]
+fn allow_on_a_running_card_saves_the_rule_and_leaves_it_running() {
+    let (d, app) = gated_repo("fixed");
+    let card = new_card(&app, "the card", "ready");
+    app.tick().unwrap();
+    let r = call(
+        &app,
+        Method::Post,
+        &format!("{card}/allow"),
+        json!({ "rule": "Bash(git log *)" }),
+    );
+    assert_eq!(r["task"]["column"], "running");
+    assert!(r["task"]["pending"].is_null());
+    assert!(r["task"]["feedback"].is_null());
+    let chat = call(&app, Method::Get, &format!("{card}/chat"), json!(null)).to_string();
+    assert!(chat.contains("applies to the next run"), "{chat}");
+    let saved = std::fs::read_to_string(d.path().join("repo/.harn/allow.toml")).unwrap();
+    assert!(saved.contains("Bash(git log *)"), "{saved}");
+    assert_eq!(
+        call(&app, Method::Get, &card, json!(null))["column"],
+        "running"
+    );
+    std::fs::write(d.path().join("go"), "").unwrap();
+    wait_until(&app, &card, |t| t["column"] != "running");
+}

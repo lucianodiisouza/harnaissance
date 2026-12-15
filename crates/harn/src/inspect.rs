@@ -20,6 +20,9 @@ pub struct Stack {
     pub hint: String,
     pub checks: Vec<String>,
     pub fixes: Vec<String>,
+    /// The Node package manager ("npm", "pnpm", ...); empty for other stacks.
+    #[serde(skip)]
+    pub pm: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -100,13 +103,14 @@ fn detect(root: &Path, dir: &str) -> Vec<Stack> {
     let has = |f: &str| at.join(f).is_file();
     let read = |f: &str| std::fs::read_to_string(at.join(f)).unwrap_or_default();
     let mut out = Vec::new();
-    let mut push = |name: &str, hint: String, checks: Vec<String>, fixes: Vec<String>| {
+    let mut push = |name: &str, hint: String, checks: Vec<String>, fixes: Vec<String>, pm: &str| {
         out.push(Stack {
             name: name.into(),
             dir: dir.into(),
             hint,
             checks,
             fixes,
+            pm: pm.into(),
         })
     };
 
@@ -120,6 +124,7 @@ fn detect(root: &Path, dir: &str) -> Vec<Stack> {
                 "cargo test".into(),
             ],
             vec!["cargo fmt".into()],
+            "",
         );
     }
 
@@ -166,7 +171,7 @@ fn detect(root: &Path, dir: &str) -> Vec<Stack> {
             Some(l) => format!("package.json + {l}"),
             None => "package.json".into(),
         };
-        push("Node", hint, checks, fixes);
+        push("Node", hint, checks, fixes, pm);
     }
 
     let py = if has("pyproject.toml") {
@@ -191,7 +196,7 @@ fn detect(root: &Path, dir: &str) -> Vec<Stack> {
         } else {
             vec![]
         };
-        push("Python", manifest.into(), checks, fixes);
+        push("Python", manifest.into(), checks, fixes, "");
     }
 
     if has("go.mod") {
@@ -204,6 +209,7 @@ fn detect(root: &Path, dir: &str) -> Vec<Stack> {
                 "go test ./...".into(),
             ],
             vec!["gofmt -w .".into()],
+            "",
         );
     }
     out
@@ -291,6 +297,42 @@ pub fn accept_proposal(root: &Path) -> Result<Option<Proposal>> {
     Ok(Some(p))
 }
 
+/// Read-only git, plus the build tool of each stack found.
+fn allowed_tools(stacks: &[Stack]) -> Vec<String> {
+    let mut rules: Vec<String> = [
+        "git status",
+        "git diff",
+        "git log",
+        "git show",
+        "git merge-tree",
+        "git rev-list",
+        "git merge-base",
+        "git branch --list",
+        "git ls-files",
+    ]
+    .iter()
+    .map(|c| format!("Bash({c} *)"))
+    .collect();
+    let mut add = |c: &str| {
+        let r = format!("Bash({c} *)");
+        if !rules.contains(&r) {
+            rules.push(r);
+        }
+    };
+    for s in stacks {
+        match s.name.as_str() {
+            "Rust" => add("cargo"),
+            "Node" if s.pm == "npm" || s.pm.is_empty() => {
+                add("npm");
+                add("npx");
+            }
+            "Node" => add(&s.pm),
+            _ => {}
+        }
+    }
+    rules
+}
+
 /// A starting harn.toml for `stacks`. Commands of a stack in a subfolder run
 /// from it (`cd web && …`). Without any stack the checks are left empty, and
 /// the comment says so: an agent's work then passes as soon as it ends.
@@ -312,9 +354,12 @@ pub fn propose_toml(stacks: &[Stack]) -> String {
     };
     format!(
         "{note}checks = {}\n\n# Run before the checks, to format what the agent wrote.\nfixes = {}\n\n\
-         # How many times the agent gets the errors back.\nmax_attempts = 3\n",
+         # How many times the agent gets the errors back.\nmax_attempts = 3\n\n\
+         # Commands the agent may run without asking. Read-only git is safe anywhere.\n\
+         [agent]\nallowed_tools = {}\n",
         list(checks),
         list(fixes),
+        list(allowed_tools(stacks)),
     )
 }
 
@@ -433,5 +478,33 @@ mod tests {
         let none = repo(&[("README.md", "x")]);
         assert!(propose_checks(none.path()).unwrap().is_none());
         assert!(load_proposal(none.path()).is_none());
+    }
+
+    #[test]
+    fn proposed_allowed_tools_follow_the_stacks() {
+        let tools = |files: &[(&str, &str)]| {
+            let d = repo(files);
+            let f = inspect(d.path()).unwrap();
+            config::Config::parse(&f.toml).unwrap().agent.allowed_tools
+        };
+        let git = "Bash(git log *)".to_string();
+        let none = tools(&[("notes.txt", "hi")]);
+        assert!(none.contains(&git) && none.contains(&"Bash(git ls-files *)".to_string()));
+        assert!(!none
+            .iter()
+            .any(|r| r.contains("cargo") || r.contains("npm")));
+        let rust = tools(&[("Cargo.toml", "")]);
+        assert!(rust.contains(&"Bash(cargo *)".to_string()) && rust.contains(&git));
+        assert!(!rust.contains(&"Bash(npm *)".to_string()));
+        let node = tools(&[("package.json", "{}")]);
+        assert!(node.contains(&"Bash(npm *)".to_string()));
+        assert!(node.contains(&"Bash(npx *)".to_string()));
+        assert!(!node.contains(&"Bash(cargo *)".to_string()));
+        let pnpm = tools(&[("package.json", "{}"), ("pnpm-lock.yaml", "")]);
+        assert!(pnpm.contains(&"Bash(pnpm *)".to_string()));
+        let both = tools(&[("Cargo.toml", ""), ("web/package.json", "{}")]);
+        for r in ["Bash(cargo *)", "Bash(npm *)", "Bash(npx *)"] {
+            assert!(both.contains(&r.to_string()), "{r}");
+        }
     }
 }
