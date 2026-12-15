@@ -196,6 +196,16 @@ export type Project = {
   indexed?: { files: number; symbols: number };
 };
 
+export type CatalogEntry = {
+  kind: string;
+  command: string;
+  found: boolean;
+  version: string | null;
+  logged_in: boolean | null;
+  models: string[];
+  effort: { levels: string[]; flag: string } | null;
+};
+
 export type Settings = {
   maxParallel: number;
   dailyBudgetUsd: number;
