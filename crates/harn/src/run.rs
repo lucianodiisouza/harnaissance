@@ -8,12 +8,14 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::agent::{self, ToolCall, Usage};
+use crate::board::{Column, Task};
 use crate::checks;
 use crate::config::Config;
 use crate::container::{self, Container};
 use crate::context;
 use crate::git;
 use crate::index;
+use crate::models;
 use crate::projects::Registry;
 use crate::runlog::RunLog;
 use crate::slug::slugify;
@@ -52,6 +54,11 @@ pub struct Summary {
     /// (epoch ms), or 0 when the message did not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_limit: Option<u64>,
+    /// The model of the last agent call and why it was chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_reason: Option<String>,
 }
 
 /// The cost cap for this run is spent (`max_cost_usd`, 0 meaning none).
@@ -174,7 +181,7 @@ fn read_decisions(path: &Path) -> Vec<serde_json::Value> {
 /// Runs `task` in the repo containing `cwd`. `base` is the revision the task
 /// branch starts from (defaults to HEAD when `None`). Progress goes to stderr.
 pub fn run(cwd: &Path, task: &str, cfg: &Config, base: Option<&str>) -> Result<Summary> {
-    run_observed(cwd, task, cfg, base, None, None, &mut |_| {})
+    run_observed(cwd, task, cfg, base, None, None, None, &mut |_| {})
 }
 
 /// Like [`run`], calling `on_start` once the branch and run log exist, so a
@@ -182,7 +189,9 @@ pub fn run(cwd: &Path, task: &str, cfg: &Config, base: Option<&str>) -> Result<S
 /// the run continues on that worktree and branch instead of making new ones
 /// (a change request on work already done). `reg`, when given, is used to
 /// find the group `cwd`'s project belongs to, if any, so the group's shared
-/// context files are included.
+/// context files are included. `card` is the board card behind the task, for
+/// the model choice; without one it is made from the task text.
+#[allow(clippy::too_many_arguments)]
 pub fn run_observed(
     cwd: &Path,
     task: &str,
@@ -190,8 +199,18 @@ pub fn run_observed(
     base: Option<&str>,
     existing: Option<&git::Worktree>,
     reg: Option<&Registry>,
+    card: Option<&Task>,
     on_start: &mut dyn FnMut(&Started),
 ) -> Result<Summary> {
+    let made;
+    let card = match card {
+        Some(c) => c,
+        None => {
+            let (title, body) = task.split_once('\n').unwrap_or((task, ""));
+            made = Task::new("", title, body, Column::Ready, 0.0);
+            &made
+        }
+    };
     let root = git::repo_root(cwd)?;
     // The branch is named after the first line, the task's title.
     let slug = slugify(task.lines().next().unwrap_or(task));
@@ -258,6 +277,10 @@ pub fn run_observed(
     for c in review_cfg.iter_mut().chain(verify_cfg.iter_mut()) {
         c.agent.load_provider_key(reg);
     }
+    let first = models::choose(cfg, models::Role::Implementer, card, 1);
+    let first_review = review_cfg
+        .as_ref()
+        .map(|r| models::choose(r, models::Role::Reviewer, card, 1));
     log.event(
         "run_start",
         &json!({
@@ -274,8 +297,20 @@ pub fn run_observed(
             "checks": cfg.checks,
             "max_attempts": cfg.max_attempts,
             "role": cfg.role.as_ref().map(|r| &r.name),
-            "review": review_cfg.as_ref().map(|r| json!({ "agent": cfg.review.agent, "model": r.agent.model, "max_rounds": cfg.review.max_rounds })),
-            "agent": { "command": cfg.agent.command, "model": cfg.agent.model, "provider": cfg.agent.provider },
+            "review": review_cfg.as_ref().map(|r| json!({
+                "agent": cfg.review.agent,
+                "model": first_review.as_ref().and_then(|c| c.model.clone()).or(r.agent.model.clone()),
+                "model_tier": first_review.as_ref().and_then(|c| c.tier).map(|t| t.as_str()),
+                "model_reason": first_review.as_ref().map(|c| c.reason.clone()),
+                "max_rounds": cfg.review.max_rounds,
+            })),
+            "agent": {
+                "command": cfg.agent.command,
+                "model": first.model.clone().or(cfg.agent.model.clone()),
+                "model_tier": first.tier.map(|t| t.as_str()),
+                "model_reason": first.reason,
+                "provider": cfg.agent.provider,
+            },
         }),
     )?;
 
@@ -295,6 +330,8 @@ pub fn run_observed(
         error: None,
         review: None,
         usage_limit: None,
+        model: None,
+        model_reason: None,
     };
     // With `[env]`, the agent and the checks run in this card's container.
     // It goes with the run, except across a usage-limit pause that resumes it.
@@ -362,6 +399,17 @@ pub fn run_observed(
         ));
         let _ = std::fs::remove_file(&approver_log);
         let approver_task = approver_task(task);
+        let choice = models::choose(cfg, models::Role::Implementer, card, attempt);
+        if let Some(m) = &choice.model {
+            agent_cfg.model = Some(m.clone());
+        }
+        summary.model = agent_cfg.model.clone();
+        summary.model_reason = Some(choice.reason.clone());
+        let model_event = json!({
+            "model": agent_cfg.model,
+            "model_tier": choice.tier.map(|t| t.as_str()),
+            "model_reason": choice.reason,
+        });
         let req = agent::Request {
             prompt: &prompt,
             // The first call carries the context; resumed sessions already have it.
@@ -400,7 +448,7 @@ pub fn run_observed(
                 agent::limit_hit(&res, crate::runlog::now_ms() as u64).map(|r| r.unwrap_or(0));
             log.event(
                 "attempt",
-                &json!({ "n": attempt, "agent": res, "checks": [] }),
+                &json!({ "n": attempt, "agent": res, "checks": [], "model": model_event }),
             )?;
             break;
         }
@@ -418,7 +466,7 @@ pub fn run_observed(
         }
         log.event(
             "attempt",
-            &json!({ "n": attempt, "agent": res, "fixes": fixes, "checks": results, "passed": passed, "commit": commit }),
+            &json!({ "n": attempt, "agent": res, "fixes": fixes, "checks": results, "passed": passed, "commit": commit, "model": model_event }),
         )?;
         if let Some(c) = commit {
             summary.commits.push(c);
@@ -481,7 +529,13 @@ pub fn run_observed(
             }
             review_rounds += 1;
             eprintln!("harn: attempt {attempt}: review round {review_rounds}");
-            let (verdict, rres) = review(&wt, task, cfg, rcfg, &ctx.text, review_rounds, &mut log)?;
+            let mut rcfg = rcfg.clone();
+            let rc = models::choose(&rcfg, models::Role::Reviewer, card, attempt);
+            if let Some(m) = rc.model {
+                rcfg.agent.model = Some(m);
+            }
+            let (verdict, rres) =
+                review(&wt, task, cfg, &rcfg, &ctx.text, review_rounds, &mut log)?;
             summary.usage.add(&rres.usage);
             summary.cost_usd += rres.total_cost_usd;
             summary.tools.extend(rres.tools.iter().cloned());
@@ -794,6 +848,8 @@ mod tests {
             error: None,
             review: None,
             usage_limit: None,
+            model: None,
+            model_reason: None,
         };
         assert!(render(&s).contains("tools:    Bash 2, Edit 1 (1 failed)\n"));
         assert!(!render(&Summary {

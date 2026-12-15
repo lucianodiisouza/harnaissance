@@ -27,6 +27,7 @@ pub mod index;
 pub mod inspect;
 pub mod land;
 pub mod memory;
+pub mod models;
 pub mod oidc;
 pub mod planner;
 pub mod power;
