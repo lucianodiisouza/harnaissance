@@ -469,3 +469,11 @@ export type ApproverStatus = {
   keySource: "env" | "file" | null;
   recent: ApproverDecision[];
 };
+
+/** A stored secret's name and when it was set. The value never reaches the browser. */
+export type SecretInfo = { name: string; setAt: number };
+
+export type SecretEnvironment = { name: string; secrets: SecretInfo[] };
+
+/** `GET /api/projects/:id/secrets`. */
+export type SecretsList = { environments: SecretEnvironment[] };
