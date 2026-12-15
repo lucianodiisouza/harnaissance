@@ -978,30 +978,41 @@ impl App {
                     continue;
                 }
             };
-            let existing = match Board::open(&p.path).list() {
-                Ok(t) => t,
-                Err(e) => {
-                    errlog::error_of("triggers", &e);
-                    continue;
-                }
-            };
-            for i in crate::triggers::new_issues(issues, &existing) {
-                let (title, text, source) = crate::triggers::to_task_fields(&i);
-                let made = self.create_task(
-                    &json!({
-                        "project": p.id,
-                        "title": title,
-                        "body": text,
-                        "column": "backlog",
-                        "source": source,
-                    })
-                    .to_string(),
-                );
-                if let Err(Fail(_, msg)) = made {
-                    errlog::error("triggers", "could not create a card from an issue", &msg);
+            self.import_issues(&p, issues);
+        }
+    }
+
+    /// Puts the issues not yet on the project's board into Backlog. Shared by
+    /// polling and the GitHub webhook.
+    fn import_issues(&self, p: &Project, issues: Vec<gh::Issue>) -> usize {
+        let existing = match Board::open(&p.path).list() {
+            Ok(t) => t,
+            Err(e) => {
+                errlog::error_of("triggers", &e);
+                return 0;
+            }
+        };
+        let mut made_count = 0;
+        for i in crate::triggers::new_issues(issues, &existing) {
+            let (title, text, source) = crate::triggers::to_task_fields(&i);
+            let made = self.create_task(
+                &json!({
+                    "project": p.id,
+                    "title": title,
+                    "body": text,
+                    "column": "backlog",
+                    "source": source,
+                })
+                .to_string(),
+            );
+            match made {
+                Ok(_) => made_count += 1,
+                Err(Fail(_, msg)) => {
+                    errlog::error("triggers", "could not create a card from an issue", &msg)
                 }
             }
         }
+        made_count
     }
 
     /// Slack, for each project with `[triggers.slack] channel` and a stored
@@ -1127,56 +1138,199 @@ impl App {
                 }
             };
             for t in cards {
-                let Some(url) = t.pr_url.clone().filter(|_| t.column == Column::Review) else {
-                    continue;
-                };
-                // `gh` is a network round trip: no lock while it runs.
-                let mut found = PrFindings {
-                    requests: Vec::new(),
-                    ci: None,
-                };
-                if gt.comments {
-                    match gh::pr_comments(&p.path, &url) {
-                        Ok(cs) => {
-                            found.requests = crate::triggers::new_requests(&cs, &t.handled_comments)
-                        }
-                        Err(e) => errlog::error_of("triggers", &e),
-                    }
-                }
-                if found.requests.is_empty()
-                    && gt.ci_fix
-                    && crate::triggers::ci_step(t.ci_fix_rounds, gt.ci_fix_max)
-                        != crate::triggers::CiStep::Quiet
-                {
-                    match inbox::fetch(&url) {
-                        Ok(s) if s.state == "OPEN" => {
-                            if let Some(c) = s.checks.iter().find(|c| c.failed()) {
-                                let sending =
-                                    crate::triggers::ci_step(t.ci_fix_rounds, gt.ci_fix_max)
-                                        == crate::triggers::CiStep::SendBack;
-                                let log = if sending {
-                                    match gh::failed_log(&p.path, &c.link) {
-                                        Ok(l) => crate::compress::compress(&l),
-                                        Err(e) => format!("(could not fetch the log: {e:#})"),
-                                    }
-                                } else {
-                                    String::new()
-                                };
-                                found.ci = Some((c.name.clone(), log));
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(e) => errlog::error_of("triggers", &e),
-                    }
-                }
-                if found.requests.is_empty() && found.ci.is_none() {
-                    continue;
-                }
-                if let Err(e) = self.apply_pr_findings(&p, &t.id, &url, found, gt.ci_fix_max) {
-                    errlog::error_of("triggers", &e);
-                }
+                self.card_feedback(&p, &gt, &t, None, gt.ci_fix);
             }
         }
+    }
+
+    /// One Review card with a pull request: new `@harn` requests and a
+    /// failing CI become feedback. `comments` is `None` to fetch them (only
+    /// when `[triggers.github] comments` is on) or the comments a webhook
+    /// delivered; `check_ci` says whether to look at the checks.
+    fn card_feedback(
+        &self,
+        p: &Project,
+        gt: &config::GithubTrigger,
+        t: &Task,
+        comments: Option<Vec<gh::Comment>>,
+        check_ci: bool,
+    ) {
+        let Some(url) = t.pr_url.clone().filter(|_| t.column == Column::Review) else {
+            return;
+        };
+        // `gh` is a network round trip: no lock while it runs.
+        let mut found = PrFindings {
+            requests: Vec::new(),
+            ci: None,
+        };
+        let fetched = match comments {
+            Some(cs) => Some(cs),
+            None if gt.comments => match gh::pr_comments(&p.path, &url) {
+                Ok(cs) => Some(cs),
+                Err(e) => {
+                    errlog::error_of("triggers", &e);
+                    None
+                }
+            },
+            None => None,
+        };
+        if let Some(cs) = fetched {
+            found.requests = crate::triggers::new_requests(&cs, &t.handled_comments);
+        }
+        if found.requests.is_empty()
+            && check_ci
+            && crate::triggers::ci_step(t.ci_fix_rounds, gt.ci_fix_max)
+                != crate::triggers::CiStep::Quiet
+        {
+            match inbox::fetch(&url) {
+                Ok(s) if s.state == "OPEN" => {
+                    if let Some(c) = s.checks.iter().find(|c| c.failed()) {
+                        let sending = crate::triggers::ci_step(t.ci_fix_rounds, gt.ci_fix_max)
+                            == crate::triggers::CiStep::SendBack;
+                        let log = if sending {
+                            match gh::failed_log(&p.path, &c.link) {
+                                Ok(l) => crate::compress::compress(&l),
+                                Err(e) => format!("(could not fetch the log: {e:#})"),
+                            }
+                        } else {
+                            String::new()
+                        };
+                        found.ci = Some((c.name.clone(), log));
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => errlog::error_of("triggers", &e),
+            }
+        }
+        if found.requests.is_empty() && found.ci.is_none() {
+            return;
+        }
+        if let Err(e) = self.apply_pr_findings(p, &t.id, &url, found, gt.ci_fix_max) {
+            errlog::error_of("triggers", &e);
+        }
+    }
+
+    /// A signed GitHub webhook delivery: does what polling would for the
+    /// same event.
+    fn github_hook(&self, event: &str, body: &str) -> Reply {
+        use crate::webhooks::GithubEvent;
+        let v: Value = serde_json::from_str(body).map_err(|_| bad("body must be JSON"))?;
+        let mut handled = 0usize;
+        match crate::webhooks::parse_github(event, &v) {
+            GithubEvent::Issue { labels, issue } => {
+                for p in self.reg.list()? {
+                    let Ok(cfg) = Config::load(&p.path) else {
+                        continue;
+                    };
+                    let label = cfg.triggers.github.label.trim().to_string();
+                    if label.is_empty() || !labels.contains(&label) {
+                        continue;
+                    }
+                    handled += self.import_issues(&p, vec![issue.clone()]);
+                }
+            }
+            GithubEvent::Comment { pr_url, comment } => {
+                for p in self.reg.list()? {
+                    let Ok(cfg) = Config::load(&p.path) else {
+                        continue;
+                    };
+                    let gt = cfg.triggers.github;
+                    if !gt.comments {
+                        continue;
+                    }
+                    for t in Board::open(&p.path).list()? {
+                        if t.pr_url.as_deref() == Some(pr_url.as_str()) {
+                            self.card_feedback(&p, &gt, &t, Some(vec![comment.clone()]), false);
+                            handled += 1;
+                        }
+                    }
+                }
+            }
+            GithubEvent::CiFailed { pr_urls } => {
+                for p in self.reg.list()? {
+                    let Ok(cfg) = Config::load(&p.path) else {
+                        continue;
+                    };
+                    let gt = cfg.triggers.github;
+                    if !gt.ci_fix {
+                        continue;
+                    }
+                    for t in Board::open(&p.path).list()? {
+                        if t.pr_url.as_ref().is_some_and(|u| pr_urls.contains(u)) {
+                            self.card_feedback(&p, &gt, &t, Some(Vec::new()), true);
+                            handled += 1;
+                        }
+                    }
+                }
+            }
+            GithubEvent::Ignored => {}
+        }
+        Ok(json!({ "ok": true, "handled": handled }))
+    }
+
+    /// A signed Slack delivery: a slash command creates a Backlog card in the
+    /// project whose `[triggers.slack] channel` is the command's channel (or
+    /// the first project with a Slack channel set); `url_verification`
+    /// answers Slack's challenge.
+    fn slack_hook(&self, content_type: &str, body: &str) -> Reply {
+        if content_type.starts_with("application/json") {
+            let v: Value = serde_json::from_str(body).map_err(|_| bad("body must be JSON"))?;
+            if v["type"] == "url_verification" {
+                return Ok(json!({ "challenge": v["challenge"] }));
+            }
+            return Ok(json!({ "ok": true }));
+        }
+        let form = crate::webhooks::parse_form(body);
+        let get = |k: &str| form.get(k).map(String::as_str).unwrap_or("");
+        let text = get("text").trim();
+        if text.is_empty() {
+            return Ok(json!({
+                "response_type": "ephemeral",
+                "text": "Say what the card should do: /harn <request>"
+            }));
+        }
+        let channel = get("channel_id");
+        let mut chosen: Option<Project> = None;
+        for p in self.reg.list()? {
+            let Ok(cfg) = Config::load(&p.path) else {
+                continue;
+            };
+            let c = cfg.triggers.slack.channel.trim().to_string();
+            if c.is_empty() {
+                continue;
+            }
+            if c == channel {
+                chosen = Some(p);
+                break;
+            }
+            chosen.get_or_insert(p);
+        }
+        let Some(p) = chosen else {
+            return Err(Fail(404, "no project has [triggers.slack] set".into()));
+        };
+        let title: String = text
+            .lines()
+            .next()
+            .unwrap_or(text)
+            .trim()
+            .chars()
+            .take(80)
+            .collect();
+        let made = self.create_task(
+            &json!({
+                "project": p.id,
+                "title": title,
+                "body": text,
+                "column": "backlog",
+                "source": { "kind": "slack-command" },
+            })
+            .to_string(),
+        )?;
+        let number = made["number"].as_u64().unwrap_or(0);
+        Ok(json!({
+            "response_type": "ephemeral",
+            "text": if number > 0 { format!("Created card #{number}: {title}") } else { format!("Created card: {title}") },
+        }))
     }
 
     fn apply_pr_findings(
@@ -2866,6 +3020,8 @@ impl App {
                 | ["api", "auth", "github", "login"]
                 | ["api", "auth", "github", "callback"]
                 | ["api", "auth", "providers"]
+                | ["api", "hooks", "github"]
+                | ["api", "hooks", "slack"]
         ) || (matches!(
             seg.as_slice(),
             ["api", "auth", "totp", "enroll"] | ["api", "auth", "totp", "confirm"]
@@ -2943,6 +3099,47 @@ impl App {
                 let t: TokenBody = serde_json::from_str(body)
                     .map_err(|_| bad("body must be {\"token\": \"...\"}"))?;
                 crate::triggers::save_slack_token(self.reg.home(), &t.token)
+                    .map_err(|e| bad(format!("{e:#}")))?;
+                Ok(json!({ "present": true }))
+            }
+            (Post, ["api", "hooks", "github"]) => {
+                let secret = crate::webhooks::secret(self.reg.home(), crate::webhooks::GITHUB)
+                    .ok_or_else(|| Fail(404, "GitHub webhooks are off: no secret stored".into()))?;
+                if !crate::webhooks::verify_github(
+                    &secret,
+                    body,
+                    auth.header("X-Hub-Signature-256"),
+                ) {
+                    return Err(Fail(401, "invalid signature".into()));
+                }
+                self.github_hook(auth.header("X-GitHub-Event").unwrap_or(""), body)
+            }
+            (Post, ["api", "hooks", "slack"]) => {
+                let secret = crate::webhooks::secret(self.reg.home(), crate::webhooks::SLACK)
+                    .ok_or_else(|| Fail(404, "Slack webhooks are off: no secret stored".into()))?;
+                let now = (crate::runlog::now_ms() / 1000) as i64;
+                if !crate::webhooks::verify_slack(
+                    &secret,
+                    auth.header("X-Slack-Request-Timestamp"),
+                    auth.header("X-Slack-Signature"),
+                    body,
+                    now,
+                ) {
+                    return Err(Fail(401, "invalid signature".into()));
+                }
+                self.slack_hook(auth.header("Content-Type").unwrap_or(""), body)
+            }
+            (Get, ["api", "triggers", name]) if crate::webhooks::is_secret_name(name) => {
+                Ok(json!({ "present": crate::webhooks::secret(self.reg.home(), name).is_some() }))
+            }
+            (Put, ["api", "triggers", name]) if crate::webhooks::is_secret_name(name) => {
+                #[derive(Deserialize)]
+                struct SecretBody {
+                    secret: String,
+                }
+                let s: SecretBody = serde_json::from_str(body)
+                    .map_err(|_| bad("body must be {\"secret\": \"...\"}"))?;
+                crate::webhooks::save_secret(self.reg.home(), name, &s.secret)
                     .map_err(|e| bad(format!("{e:#}")))?;
                 Ok(json!({ "present": true }))
             }

@@ -245,6 +245,50 @@ done_state = "Shipped" # optional: name of the done state; else the team's first
 
 The API key is never in `harn.toml`. harn reads `HARN_LINEAR_API_KEY`, else the file `linear_api_key` in harn's home (`~/.harn`, or `HARN_HOME`), which is written with mode 0600. In the web app, the project's Config screen shows a Tracker section (only when `[tracker]` is set) with `Key stored` or `No key`, a password field that saves or replaces the key (it is never shown back), and an `Import issues` button that answers `Imported N, skipped M`. Issues already on the board are skipped. Cards from Linear link back to the issue in their panel.
 
+## Triggers: GitHub and Slack
+
+Triggers turn outside events into card work. Both are off until a project's `harn.toml` asks for them.
+
+```toml
+[triggers.github]
+label = "harn"        # open issues with this label become Backlog cards (empty: off)
+poll_seconds = 120    # polling interval
+comments = false      # a PR comment starting with "@harn " sends its Review card back
+ci_fix = false        # a failing CI on the card's PR sends it back with the failure log
+ci_fix_max = 2        # how many times CI may send a card back
+
+[triggers.slack]
+channel = "C0123456"  # a message mentioning the bot here becomes a card (empty: off)
+poll_seconds = 15
+```
+
+Slack also posts each card's column changes (running, review, failed, done) once in the message's thread.
+
+### Polling and webhooks
+
+By default harn **polls**: GitHub through the `gh` CLI (whatever it is logged into) and Slack through its Web API. Polling needs no public address. When `harn serve` is reachable from GitHub and Slack (behind its login, with a public URL you set up yourself), they can **push** events instead; the handlers call the same functions polling does, so a card ends up the same either way. Webhooks and polling can run together: an issue or comment is never handled twice.
+
+| Endpoint | Signature | Events |
+|---|---|---|
+| `POST /api/hooks/github` | `X-Hub-Signature-256` (HMAC-SHA256 of the body) | `issues` (opened, reopened or labelled with the project's `label`), `issue_comment` (created on a PR, `comments = true`), `check_suite` (completed and failed, `ci_fix = true`) |
+| `POST /api/hooks/slack` | `X-Slack-Signature` over `v0:<timestamp>:<body>`; a timestamp more than 5 minutes old is refused | Slash commands: `/harn <request>` creates a Backlog card in the project whose `[triggers.slack] channel` is the command's channel (else the first project with a Slack channel). Slack's `url_verification` challenge is answered. |
+
+These two routes need no session cookie, since GitHub and Slack cannot log in; a missing or wrong signature gets `401` and changes nothing. Issues go to every project whose `label` is on the issue; comments and CI failures go to the card whose `pr_url` is the PR.
+
+In GitHub, add a webhook with content type `application/json` and the events above; in Slack, point a slash command's Request URL at the Slack endpoint.
+
+### Where tokens and secrets live
+
+Never in `harn.toml`. They are files in harn's home (`~/.harn`, or `HARN_HOME`), written with mode 0600:
+
+| File | What | Set with |
+|---|---|---|
+| `slack-token` | The Slack bot token (polling and thread replies) | `PUT /api/triggers/slack-token` with `{"token": "..."}` |
+| `github-webhook-secret` | The secret of the GitHub webhook | `PUT /api/triggers/github-webhook-secret` with `{"secret": "..."}` |
+| `slack-signing-secret` | Slack's signing secret | `PUT /api/triggers/slack-signing-secret` with `{"secret": "..."}` |
+
+These calls need a session or API token like any other, and `GET` on the same path answers only `{"present": true|false}`: a stored value is never returned. With no secret stored, the matching webhook is disabled (`404`). GitHub itself is reached through `gh`, so its login is `gh`'s own.
+
 ## Deploys
 
 A project can tell harn how to put merged code live. Without a `[deploy]` section nothing changes: harn never deploys.

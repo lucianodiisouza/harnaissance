@@ -56,3 +56,4 @@ pub mod triggers;
 pub mod update;
 pub mod verify;
 pub mod versions;
+pub mod webhooks;
