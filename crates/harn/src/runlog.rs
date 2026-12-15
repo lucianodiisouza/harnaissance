@@ -35,6 +35,18 @@ impl RunLog {
         Self::open(&dir, &format!("{}.jsonl", now_ms()))
     }
 
+    /// Opens an existing log to add events at its end.
+    pub fn append(path: &Path) -> Result<Self> {
+        let file = OpenOptions::new()
+            .append(true)
+            .open(path)
+            .with_context(|| path.display().to_string())?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            file,
+        })
+    }
+
     fn open(dir: &Path, file_name: &str) -> Result<Self> {
         std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
         let path = dir.join(file_name);

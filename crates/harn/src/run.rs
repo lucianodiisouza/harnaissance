@@ -16,6 +16,7 @@ use crate::index;
 use crate::projects::Registry;
 use crate::runlog::RunLog;
 use crate::slug::slugify;
+use crate::verify;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -231,6 +232,11 @@ pub fn run_observed(
     } else {
         None
     };
+    let verify_cfg = if cfg.verify.enabled() {
+        Some(cfg.for_agent(&cfg.verify.agent)?)
+    } else {
+        None
+    };
     log.event(
         "run_start",
         &json!({
@@ -367,6 +373,44 @@ pub fn run_observed(
             break;
         }
         if passed {
+            if let Some(vcfg) = &verify_cfg {
+                if over_budget(cfg, summary.cost_usd) {
+                    summary.status = Status::Passed;
+                    summary.error = Some(format!(
+                        "not verified: cost cap reached (${:.2} of ${:.2})",
+                        summary.cost_usd, cfg.max_cost_usd
+                    ));
+                    break;
+                }
+                eprintln!("harn: attempt {attempt}: verifying the running app");
+                let shots = log
+                    .path
+                    .with_extension("shots")
+                    .join(format!("attempt-{attempt}"));
+                let out = verify::verify(&wt.path, vcfg, &cfg.verify, task, &shots, &mut |line| {
+                    eprintln!("{line}");
+                    let _ = log.event(
+                        "feed",
+                        &json!({ "attempt": attempt, "role": cfg.verify.agent, "line": line.trim_start() }),
+                    );
+                })?;
+                summary.usage.add(&out.usage);
+                summary.cost_usd += out.cost_usd;
+                summary.tools.extend(out.tools.iter().cloned());
+                let mut ev = out.event();
+                ev["attempt"] = json!(attempt);
+                log.event("verify", &ev)?;
+                if !out.passed() {
+                    eprintln!("harn: attempt {attempt}: verification failed");
+                    if attempt >= cfg.max_attempts {
+                        summary.status = Status::Failed;
+                        summary.error = Some(format!("verification failed: {}", out.summary()));
+                        break;
+                    }
+                    prompt = verify::feedback_prompt(&out);
+                    continue;
+                }
+            }
             summary.status = Status::Passed;
             let Some(rcfg) = &review_cfg else { break };
             if review_rounds >= cfg.review.max_rounds {

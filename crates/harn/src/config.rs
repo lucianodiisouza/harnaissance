@@ -24,6 +24,8 @@ pub struct Config {
     pub agents: BTreeMap<String, Profile>,
     /// A reviewer agent that reads the diff after the checks pass.
     pub review: ReviewConfig,
+    /// Start the app and check the card's acceptance criteria against it.
+    pub verify: VerifyConfig,
     /// Stop a card once its runs cost this much (USD), counting every
     /// attempt and review. 0 means no cap.
     pub max_cost_usd: f64,
@@ -125,6 +127,39 @@ impl Default for ReviewConfig {
             agent: "reviewer".into(),
             max_rounds: 1,
         }
+    }
+}
+
+/// Runs the app in the card's worktree and has a read-only agent walk the
+/// card's acceptance criteria against it. Off without `start` or `url`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VerifyConfig {
+    /// Shell command that starts the app. `{port}` and `$PORT` are a free port.
+    pub start: Option<String>,
+    /// Where the app answers; `{port}` is replaced. Defaults to
+    /// `http://127.0.0.1:{port}/` when only `start` is set.
+    pub url: Option<String>,
+    /// How long to wait for the URL to answer after `start`.
+    pub ready_timeout_seconds: u64,
+    /// The profile that verifies. `verifier` is built in.
+    pub agent: String,
+}
+
+impl Default for VerifyConfig {
+    fn default() -> Self {
+        Self {
+            start: None,
+            url: None,
+            ready_timeout_seconds: 60,
+            agent: "verifier".into(),
+        }
+    }
+}
+
+impl VerifyConfig {
+    pub fn enabled(&self) -> bool {
+        self.start.is_some() || self.url.is_some()
     }
 }
 
@@ -296,6 +331,27 @@ pub fn builtin_profile(name: &str) -> Option<Profile> {
             sandbox: Some(false),
             ..Profile::default()
         }),
+        "verifier" => {
+            let mut tools: Vec<String> = READ_ONLY_TOOLS.iter().map(|s| s.to_string()).collect();
+            tools.extend([
+                "Bash(curl *)".to_string(),
+                "Bash(chromium --headless *)".to_string(),
+                "Bash(google-chrome --headless *)".to_string(),
+            ]);
+            Some(Profile {
+                description: "Walks the acceptance criteria against the running app".into(),
+                prompt: "You are the verifier. The app is running and you check it against the \
+                         card's acceptance criteria. You cannot edit files. Use curl or a \
+                         headless browser to look at the app. Walk each criterion in turn, with \
+                         evidence for each. End with one line: `VERIFY: ` followed by JSON \
+                         {\"results\": [{\"criterion\": \"...\", \"pass\": true, \"evidence\": \"...\"}]}."
+                    .into(),
+                permission_mode: Some("default".into()),
+                allowed_tools: Some(tools),
+                sandbox: Some(false),
+                ..Profile::default()
+            })
+        }
         _ => None,
     }
 }
@@ -383,6 +439,7 @@ impl Default for Config {
             agent: AgentConfig::default(),
             agents: BTreeMap::new(),
             review: ReviewConfig::default(),
+            verify: VerifyConfig::default(),
             max_cost_usd: 0.0,
             autopilot: Autopilot::default(),
             board: BoardConfig::default(),
@@ -1132,6 +1189,33 @@ mod tests {
         let c = Config::parse("[autopilot]\nqueue = true\nplan = true").unwrap();
         assert!(c.autopilot.plan);
         assert!(!Config::default().autopilot.plan);
+    }
+
+    #[test]
+    fn verify_is_off_by_default_and_parses() {
+        let c = Config::parse("").unwrap();
+        assert!(!c.verify.enabled());
+        assert_eq!(c.verify.ready_timeout_seconds, 60);
+        assert_eq!(c.verify.agent, "verifier");
+        let c =
+            Config::parse("[verify]\nstart = \"npm start\"\nready_timeout_seconds = 5\n").unwrap();
+        assert!(c.verify.enabled());
+        assert_eq!(c.verify.start.as_deref(), Some("npm start"));
+        assert_eq!(c.verify.ready_timeout_seconds, 5);
+        let c = Config::parse("[verify]\nurl = \"http://x/\"\nagent = \"qa\"").unwrap();
+        assert!(c.verify.enabled() && c.verify.agent == "qa");
+        assert!(Config::parse("[verify]\nbogus = 1").is_err());
+    }
+
+    #[test]
+    fn the_verifier_profile_cannot_edit() {
+        let c = Config::parse("").unwrap().for_agent("verifier").unwrap();
+        let t = &c.agent.allowed_tools;
+        assert!(t.iter().any(|x| x == "Bash(curl *)"));
+        assert!(!t
+            .iter()
+            .any(|x| x.starts_with("Edit") || x.starts_with("Write")));
+        assert!(c.role.unwrap().prompt.contains("VERIFY:"));
     }
 
     #[test]
