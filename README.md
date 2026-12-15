@@ -112,6 +112,21 @@ It runs real agents, so it costs real money: roughly the price of a dozen small 
 
 To add a case, copy a fixture folder to `evals/fixtures/<name>/` (a tiny repo with its own `harn.toml` and `checks`), then add a `[[case]]` to `evals/bench.toml` with `name`, `fixture`, `request` (or `cards`, each `{ id, request, depends_on }`), `pass`, `requires` and `timeout_secs`. The `pass` command may only use `sh`, `cargo`, `python3` and `npm`, and it must fail on the untouched fixture; `cargo test --test bench_suite_files` checks both.
 
+### `[bench]`: gate updates and run on a schedule
+
+```toml
+[bench]
+suite = "bench"      # evals/bench.toml; a path ending in .toml also works. Default: none
+gate = true          # an update installs only if every case passes. Default: false
+every_hours = 24     # `harn serve` runs the suite when its last result is older. 0 = off
+max_cost_usd = 5.0   # a scheduled run stops before its next case once it cost this much. 0 = no cap
+```
+
+Unknown keys are rejected, `max_cost_usd` cannot be negative, and `gate` and `every_hours` need a `suite`.
+
+- **`gate`**: the update gate (build, checks, `evals/suite.toml`) also runs the suite in the new revision's worktree. A failed or timed out case blocks the swap with `bench case failed: <name>`; skipped cases do not.
+- **`every_hours`**: each server tick starts one background run when the newest `.harn/evals/*.jsonl` for that suite is older than the interval. It never runs two at once, and not while the worker is paused or finish mode holds new cards. When `max_cost_usd` is reached the run ends with a `stopped` line in its result file saying why.
+
 ## `harn index`
 
 ```sh

@@ -39,6 +39,8 @@ pub struct Config {
     pub catalog: CatalogConfig,
     /// Related code put in the context pack.
     pub retrieval: RetrievalConfig,
+    /// A bench suite that gates updates and can run on a schedule.
+    pub bench: BenchConfig,
     /// Project memory: lessons from landed cards.
     pub memory: MemoryConfig,
     /// Model tiers, picked per role and per card (see `models.rs`).
@@ -103,6 +105,22 @@ impl CatalogConfig {
             AgentKind::Agy => self.agy.models.as_deref(),
         }
     }
+}
+
+/// `[bench]`: a bench suite (`evals/<suite>.toml`, see `harn eval --suite`)
+/// that can gate updates and run on a schedule under `harn serve`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BenchConfig {
+    /// The suite name or path; none means no bench.
+    pub suite: Option<String>,
+    /// An update installs only when every case of the suite passes.
+    pub gate: bool,
+    /// The server runs the suite when its last result is older than this many
+    /// hours. 0 means off.
+    pub every_hours: u64,
+    /// A scheduled run stops once its cases cost this much (USD). 0 means no cap.
+    pub max_cost_usd: f64,
 }
 
 /// The effort levels `effort` accepts.
@@ -798,6 +816,7 @@ impl Default for Config {
             board: BoardConfig::default(),
             catalog: CatalogConfig::default(),
             retrieval: RetrievalConfig::default(),
+            bench: BenchConfig::default(),
             memory: MemoryConfig::default(),
             models: ModelsConfig::default(),
             routing: RoutingConfig::default(),
@@ -908,6 +927,22 @@ impl Config {
         anyhow::ensure!(
             config.max_cost_usd >= 0.0,
             "max_cost_usd cannot be negative"
+        );
+        anyhow::ensure!(
+            config.bench.max_cost_usd >= 0.0,
+            "bench.max_cost_usd cannot be negative"
+        );
+        anyhow::ensure!(
+            config
+                .bench
+                .suite
+                .as_deref()
+                .is_none_or(|s| !s.trim().is_empty()),
+            "bench.suite cannot be empty"
+        );
+        anyhow::ensure!(
+            config.bench.suite.is_some() || (!config.bench.gate && config.bench.every_hours == 0),
+            "bench.gate and bench.every_hours need bench.suite"
         );
         anyhow::ensure!(
             config.approvals.cost_usd >= 0.0,
@@ -1910,6 +1945,30 @@ provider = "openai"
         let names: Vec<String> = c.profile_names().into_iter().map(|p| p.0).collect();
         assert_eq!(names, vec!["web", "planner", "reviewer"]);
         assert_eq!(c.agents["web"].paths, Vec::<String>::new());
+    }
+
+    #[test]
+    fn bench_defaults_parse_and_reject_bad_values() {
+        let d = Config::parse("").unwrap().bench;
+        assert_eq!(d, BenchConfig::default());
+        assert_eq!(d.suite, None);
+        assert!(!d.gate);
+        assert_eq!(d.every_hours, 0);
+        assert_eq!(d.max_cost_usd, 0.0);
+        let c = Config::parse(
+            "[bench]\nsuite = \"bench\"\ngate = true\nevery_hours = 24\nmax_cost_usd = 5.5\n",
+        )
+        .unwrap();
+        assert_eq!(c.bench.suite.as_deref(), Some("bench"));
+        assert!(c.bench.gate);
+        assert_eq!(c.bench.every_hours, 24);
+        assert_eq!(c.bench.max_cost_usd, 5.5);
+        assert!(Config::parse("[bench]\nsuite = \"b\"\nmax_cost_usd = -1\n").is_err());
+        assert!(Config::parse("[bench]\nsuite = \"b\"\nevery_hours = -1\n").is_err());
+        assert!(Config::parse("[bench]\nsuite = \"b\"\nbogus = 1\n").is_err());
+        assert!(Config::parse("[bench]\nsuite = \" \"\n").is_err());
+        assert!(Config::parse("[bench]\ngate = true\n").is_err());
+        assert!(Config::parse("[bench]\nevery_hours = 2\n").is_err());
     }
 
     #[test]

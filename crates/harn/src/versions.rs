@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+use crate::bench::{self, BenchStatus, BenchSummary};
 use crate::checks::{self, CheckResult};
 use crate::config::Config;
 use crate::eval::{self, EvalSummary};
@@ -118,9 +119,23 @@ fn read_link_name(link: &Path) -> Option<String> {
 pub fn build_and_swap(
     home: &Path,
     version: &str,
+    build: impl FnMut() -> Result<Artifact>,
+    run_checks: impl FnMut() -> Result<Vec<CheckResult>>,
+    run_eval: impl FnMut() -> Result<EvalSummary>,
+) -> Result<Outcome> {
+    build_and_swap_with_bench(home, version, build, run_checks, run_eval, || Ok(None))
+}
+
+/// [`build_and_swap`] plus a bench gate: `run_bench` returns `None` when the
+/// gate is off, or the suite's summary, whose failed or timed out cases keep
+/// the version from being installed (skipped cases do not).
+pub fn build_and_swap_with_bench(
+    home: &Path,
+    version: &str,
     mut build: impl FnMut() -> Result<Artifact>,
     mut run_checks: impl FnMut() -> Result<Vec<CheckResult>>,
     mut run_eval: impl FnMut() -> Result<EvalSummary>,
+    mut run_bench: impl FnMut() -> Result<Option<BenchSummary>>,
 ) -> Result<Outcome> {
     if current_version(home).as_deref() == Some(version) {
         return Ok(Outcome::UpToDate {
@@ -146,6 +161,17 @@ pub fn build_and_swap(
         return Ok(Outcome::Skipped {
             reason: format!("eval case failed: {}", bad.name),
         });
+    }
+    if let Some(bench) = run_bench()? {
+        let failed = bench
+            .reports
+            .iter()
+            .find(|r| matches!(r.status, BenchStatus::Failed | BenchStatus::Timeout));
+        if let Some(bad) = failed {
+            return Ok(Outcome::Skipped {
+                reason: format!("bench case failed: {}", bad.name),
+            });
+        }
     }
     install(home, version, &built)?;
     swap_current(home, version)?;
@@ -239,10 +265,12 @@ pub fn build_artifact(repo: &Path, release: bool, build_web: bool) -> Result<Art
 }
 
 /// Builds `rev` in a fresh worktree off `repo`, runs the project's checks
-/// (`cfg.checks`) and its reference eval suite (`eval_cases`) there, and on
-/// full success installs the result as the new `current` version (see
+/// (`cfg.checks`) and its reference eval suite (`eval_cases`) there, plus the
+/// `[bench]` suite (`bench_cases`) when `cfg.bench.gate` is on, and on full
+/// success installs the result as the new `current` version (see
 /// [`build_and_swap`]). The worktree is always removed afterward, whatever
 /// the outcome.
+#[allow(clippy::too_many_arguments)]
 pub fn gate_and_swap_revision(
     repo: &Path,
     home: &Path,
@@ -251,6 +279,7 @@ pub fn gate_and_swap_revision(
     build_web: bool,
     cfg: &Config,
     eval_cases: &[eval::Case],
+    bench_cases: &[bench::Case],
 ) -> Result<Outcome> {
     let root = git::repo_root(repo)?;
     let version = git::resolve_rev(&root, rev)?;
@@ -259,7 +288,7 @@ pub fn gate_and_swap_revision(
     }
     let slug = format!("upgrade-{}", &version[..12.min(version.len())]);
     let wt = git::create_worktree(&root, &slug, &version)?;
-    let outcome = build_and_swap(
+    let outcome = build_and_swap_with_bench(
         home,
         &version,
         || build_artifact(&wt.path, release, build_web),
@@ -267,6 +296,14 @@ pub fn gate_and_swap_revision(
         || {
             let cases: Vec<&eval::Case> = eval_cases.iter().collect();
             eval::run_suite(&wt.path, &cases, cfg, false)
+        },
+        || {
+            let Some(suite) = cfg.bench.suite.as_deref().filter(|_| cfg.bench.gate) else {
+                return Ok(None);
+            };
+            let name = bench::suite_name(&bench::resolve_suite(&wt.path, suite));
+            let cases: Vec<&bench::Case> = bench_cases.iter().collect();
+            bench::run_suite(&wt.path, &name, &cases, cfg).map(Some)
         },
     );
     git::remove_worktree(&root, &wt)?;
@@ -318,6 +355,93 @@ mod tests {
             binary: bin,
             web_dist: None,
         })
+    }
+
+    fn bench_report(name: &str, status: BenchStatus) -> crate::bench::BenchReport {
+        crate::bench::BenchReport {
+            suite: "bench".into(),
+            name: name.to_string(),
+            base: "f".into(),
+            status,
+            attempts: 1,
+            usage: crate::agent::Usage::default(),
+            cost_usd: 0.0,
+            duration_ms: 1,
+            log: PathBuf::new(),
+            review_rounds: None,
+            turns: 1,
+            cards: crate::bench::CardCount {
+                landed: 1,
+                total: 1,
+            },
+            harn_version: "t".into(),
+        }
+    }
+
+    fn bench_of(reports: Vec<crate::bench::BenchReport>) -> BenchSummary {
+        BenchSummary {
+            reports,
+            results_log: PathBuf::from("results.jsonl"),
+        }
+    }
+
+    fn gate_with_bench(home: &Path, bench: Option<BenchSummary>, ran: &mut bool) -> Outcome {
+        build_and_swap_with_bench(
+            home,
+            "v1",
+            || artifact(home),
+            || Ok(passing_checks()),
+            || Ok(passing_eval()),
+            || {
+                *ran = true;
+                Ok(bench.clone())
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn gate_off_ignores_the_bench_suite() {
+        let home = tempfile::tempdir().unwrap();
+        let outcome = build_and_swap(
+            home.path(),
+            "v1",
+            || artifact(home.path()),
+            || Ok(passing_checks()),
+            || Ok(passing_eval()),
+        )
+        .unwrap();
+        assert!(matches!(outcome, Outcome::Swapped { .. }));
+        let mut ran = false;
+        let home2 = tempfile::tempdir().unwrap();
+        let outcome = gate_with_bench(home2.path(), None, &mut ran);
+        assert!(ran && matches!(outcome, Outcome::Swapped { .. }));
+    }
+
+    #[test]
+    fn gate_on_blocks_a_failing_bench_case_and_swaps_on_pass() {
+        let home = tempfile::tempdir().unwrap();
+        let mut ran = false;
+        let failing = bench_of(vec![
+            bench_report("ok", BenchStatus::Passed),
+            bench_report("broken", BenchStatus::Failed),
+        ]);
+        let outcome = gate_with_bench(home.path(), Some(failing), &mut ran);
+        assert_eq!(
+            outcome,
+            Outcome::Skipped {
+                reason: "bench case failed: broken".into()
+            }
+        );
+        assert_eq!(current_version(home.path()), None);
+
+        let passing = bench_of(vec![
+            bench_report("ok", BenchStatus::Passed),
+            bench_report("no-docker", BenchStatus::Skipped),
+        ]);
+        let outcome = gate_with_bench(home.path(), Some(passing), &mut ran);
+        assert!(matches!(outcome, Outcome::Swapped { .. }));
+        assert_eq!(current_version(home.path()), Some("v1".into()));
     }
 
     #[test]
@@ -551,7 +675,7 @@ mod tests {
 
         let home = tempfile::tempdir().unwrap();
         let outcome =
-            gate_and_swap_revision(&root, home.path(), "HEAD", false, false, &cfg, &[case])
+            gate_and_swap_revision(&root, home.path(), "HEAD", false, false, &cfg, &[case], &[])
                 .unwrap();
 
         assert_eq!(

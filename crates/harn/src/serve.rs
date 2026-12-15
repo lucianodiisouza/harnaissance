@@ -122,6 +122,11 @@ pub struct App {
     cleanup: Mutex<CleanupState>,
     /// Each project's worktree and build folder bytes, with when measured.
     usage: Mutex<HashMap<String, (std::time::Instant, u64, u64)>>,
+    /// Ids of projects whose scheduled bench run is in flight.
+    benching: Mutex<HashSet<String>>,
+    /// When a project's scheduled bench run last failed to run at all
+    /// (ms), so a broken suite is retried once per interval, not each tick.
+    bench_failed: Mutex<HashMap<String, u64>>,
 }
 
 /// Every known agent CLI, looked up on `PATH`.
@@ -266,6 +271,21 @@ impl From<anyhow::Error> for Fail {
 
 fn no_source() -> Fail {
     conflict("no source checkout to update from: run `harn service install` from one")
+}
+
+/// When the newest result file of bench suite `name` under `root` started
+/// (ms), read from its `<unix-ms>.jsonl` name; files with no case of that
+/// suite are ignored.
+fn last_bench_ms(root: &Path, name: &str) -> Option<u64> {
+    let dir = runs::evals_dir(root);
+    runs::list_jsonl(&dir).into_iter().find_map(|f| {
+        let started: u64 = f.split('.').next()?.parse().ok()?;
+        let events = runs::read_jsonl(&dir.join(&f)).ok()?;
+        events
+            .iter()
+            .any(|e| e["event"] == "case" && e["suite"] == name)
+            .then_some(started)
+    })
 }
 
 fn bad(msg: impl Into<String>) -> Fail {
@@ -450,6 +470,8 @@ impl App {
             catalog: Mutex::new(detect_catalog()),
             cleanup: Mutex::new(CleanupState::default()),
             usage: Mutex::new(HashMap::new()),
+            benching: Mutex::new(HashSet::new()),
+            bench_failed: Mutex::new(HashMap::new()),
         });
         let _ = app.this.set(Arc::downgrade(&app));
         app
@@ -718,6 +740,7 @@ impl App {
         let review_only = self.reg.review_only();
         if !review_only {
             self.check_goals()?;
+            self.check_bench()?;
         }
         self.check_land_retries()?;
         let max = self.reg.settings()?.max_parallel as usize;
@@ -853,6 +876,59 @@ impl App {
                 let (p2, id, text) = (p.clone(), s.id.clone(), goal_text);
                 std::thread::spawn(move || app.answer(&p2, &id, &text));
             }
+        }
+        Ok(())
+    }
+
+    /// For each project whose `[bench] every_hours` is due (its last result
+    /// for the suite is older than the interval), starts one bench run in the
+    /// background. Never two at once for a project, and not while finish mode
+    /// is holding new work (the caller has already checked the worker holds).
+    fn check_bench(self: &Arc<Self>) -> Result<()> {
+        let now = crate::runlog::now_ms() as u64;
+        for p in self.reg.list()? {
+            let Ok(cfg) = Config::load(&p.path) else {
+                continue;
+            };
+            let Some(suite) = cfg.bench.suite.clone() else {
+                continue;
+            };
+            if cfg.bench.every_hours == 0 || self.finish_active(&cfg.limits, now) {
+                continue;
+            }
+            let interval = cfg.bench.every_hours * 3_600_000;
+            let path = crate::bench::resolve_suite(&p.path, &suite);
+            let name = crate::bench::suite_name(&path);
+            let last = last_bench_ms(&p.path, &name)
+                .max(self.bench_failed.lock().unwrap().get(&p.id).copied())
+                .unwrap_or(0);
+            if now.saturating_sub(last) < interval {
+                continue;
+            }
+            if !self.benching.lock().unwrap().insert(p.id.clone()) {
+                continue;
+            }
+            let app = Arc::clone(self);
+            std::thread::spawn(move || {
+                let result = crate::bench::load(&path).and_then(|cases| {
+                    let refs: Vec<&crate::bench::Case> = cases.iter().collect();
+                    crate::bench::run_suite_capped(
+                        &p.path,
+                        &name,
+                        &refs,
+                        &cfg,
+                        cfg.bench.max_cost_usd,
+                    )
+                });
+                if let Err(e) = result {
+                    errlog::error_of("bench", &e);
+                    app.bench_failed
+                        .lock()
+                        .unwrap()
+                        .insert(p.id.clone(), crate::runlog::now_ms() as u64);
+                }
+                app.benching.lock().unwrap().remove(&p.id);
+            });
         }
         Ok(())
     }
@@ -1183,6 +1259,10 @@ impl App {
         self.set_update("building", "Building and checking the new version");
         let cfg = Config::load(&src.repo)?;
         let cases = crate::eval::load(&src.repo.join(crate::eval::DEFAULT_SUITE))?;
+        let bench_cases = match cfg.bench.suite.as_deref().filter(|_| cfg.bench.gate) {
+            Some(s) => crate::bench::load(&crate::bench::resolve_suite(&src.repo, s))?,
+            None => Vec::new(),
+        };
         crate::versions::gate_and_swap_revision(
             &src.repo,
             self.reg.home(),
@@ -1191,6 +1271,7 @@ impl App {
             src.repo.join("web/package.json").is_file(),
             &cfg,
             &cases,
+            &bench_cases,
         )
     }
 
