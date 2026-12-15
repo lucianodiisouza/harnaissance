@@ -38,6 +38,8 @@ fn default_models(kind: AgentKind) -> Vec<String> {
     let list: &[&str] = match kind {
         AgentKind::Claude => &["sonnet", "opus", "haiku", "fable"],
         AgentKind::Codex => &["gpt-5-codex", "gpt-5"],
+        // agy has no documented model list: set one with `[catalog.agy]`.
+        AgentKind::Agy => &[],
     };
     list.iter().map(|s| s.to_string()).collect()
 }
@@ -46,6 +48,7 @@ fn effort_info(kind: AgentKind) -> Option<EffortInfo> {
     let flag = match kind {
         AgentKind::Claude => "--effort <level>",
         AgentKind::Codex => "-c model_reasoning_effort=\"<level>\"",
+        AgentKind::Agy => return None,
     };
     Some(EffortInfo {
         levels: EFFORT_LEVELS.iter().map(|s| s.to_string()).collect(),
@@ -54,10 +57,12 @@ fn effort_info(kind: AgentKind) -> Option<EffortInfo> {
 }
 
 /// The status subcommand that reports login without side effects, if the CLI has one.
-fn status_args(kind: AgentKind) -> &'static [&'static str] {
+fn status_args(kind: AgentKind) -> Option<&'static [&'static str]> {
     match kind {
-        AgentKind::Claude => &["auth", "status"],
-        AgentKind::Codex => &["login", "status"],
+        AgentKind::Claude => Some(&["auth", "status"]),
+        AgentKind::Codex => Some(&["login", "status"]),
+        // Run with no arguments, agy starts a session: never probe it.
+        AgentKind::Agy => None,
     }
 }
 
@@ -124,7 +129,7 @@ fn detect_in(kind: AgentKind, command: &str, path: &OsStr, overrides: &CatalogCo
         .filter(|v| !v.is_empty());
     let logged_in = bin
         .as_ref()
-        .and_then(|b| capture(b, status_args(kind)))
+        .and_then(|b| capture(b, status_args(kind)?))
         .map(|(ok, _)| ok);
     Entry {
         kind,
