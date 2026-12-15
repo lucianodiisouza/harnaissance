@@ -90,8 +90,6 @@ export type Task = {
   branch: string | null;
   worktree: string | null;
   base: string | null;
-  /** The GitHub pull request opened for this branch, when autopilot landed it that way. */
-  prUrl: string | null;
   runs: string[];
   error: string | null;
   attempts: number;
@@ -117,7 +115,7 @@ export type Task = {
   landAttempts?: number;
   /** Epoch ms when autopilot retries landing again; absent when not waiting. */
   landRetryAt?: number | null;
-  /** The card's pull request, when it has one (omitted by the server otherwise). */
+  /** The GitHub pull request opened for this branch, when autopilot landed it that way (omitted by the server otherwise). */
   prUrl?: string | null;
   /** The commit the card landed as, and when (ms). */
   landedSha?: string | null;
