@@ -49,6 +49,12 @@ enum Command {
     },
     /// Build or update the repository's hash index.
     Index,
+    /// Hooks called by the agent CLI, not by people.
+    #[command(hide = true)]
+    Hook {
+        #[command(subcommand)]
+        action: HookAction,
+    },
     /// Serve the board: HTTP API plus a worker that runs Ready tasks.
     Serve {
         /// Address to listen on.
@@ -70,6 +76,13 @@ enum Command {
         #[command(subcommand)]
         action: ServiceAction,
     },
+}
+
+#[derive(Subcommand)]
+enum HookAction {
+    /// Claude Code's `PermissionRequest` hook: reads the request on stdin,
+    /// prints the allow decision only when the approver approves.
+    Permission,
 }
 
 #[derive(Subcommand)]
@@ -140,6 +153,17 @@ fn main() -> Result<()> {
             print!("{}", eval::render(&summary));
             if !summary.all_passed() {
                 std::process::exit(1);
+            }
+            Ok(())
+        }
+        Command::Hook {
+            action: HookAction::Permission,
+        } => {
+            // Always exit 0: no output leaves the call denied.
+            let mut input = String::new();
+            let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
+            if let Some(out) = harn::approver::hook_permission(&input) {
+                println!("{out}");
             }
             Ok(())
         }
@@ -267,6 +291,7 @@ mod tests {
                     Command::Run { max_attempts, .. } => max_attempts,
                     Command::Eval { .. }
                     | Command::Index
+                    | Command::Hook { .. }
                     | Command::Serve { .. }
                     | Command::Rollback
                     | Command::Service { .. } => None,
