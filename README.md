@@ -335,6 +335,32 @@ approver = "jev"
 approver_threshold = 0.9
 ```
 
+### The approver and auto mode
+
+**Not yet verified against the real CLI.** Whether Claude Code calls the `PermissionRequest` hook for a call the auto-mode classifier refuses ("the hook can turn auto-mode denials into approvals"), or only for calls that would otherwise show a permission prompt ("it only sees calls that would otherwise prompt"), has not been measured: the check needs an OpenRouter key, which was not available on 2026-12-15 (Claude Code 2.1.332). Until it is, do not count on the approver to override the classifier. The tests in `crates/harn/tests/approver_fake_jev.rs` prove harn's side with a fake agent (`--permission-mode auto` and the hook go out in the same `--settings`; the hook approves a call no allow rule covers and refuses a deny-list call). Settle the question with the ignored test, which asks the real `claude` to run `cd sub && git status` under auto mode and prints whether the hook was called, with what verdict, and whether the call ran:
+
+```sh
+OPENROUTER_API_KEY=... cargo test -p harn --test approver_fake_jev -- --ignored --nocapture
+```
+
+Then replace this paragraph with the result, the date and `claude --version`.
+
+**Recommended for unattended runs:**
+
+| Setting | Value | Why |
+|---|---|---|
+| `permission_mode` | `"auto"` | The classifier decides each action without a person; with `acceptEdits`, any shell call outside the allow list is refused. |
+| `allowed_tools` | A narrow list (`Bash(cargo *)`, `Read`...) | Allowed calls never wait on a model, and the list is the only gate on models without the classifier (haiku). |
+| `sandbox` | `true` | It bounds where the shell writes and what it reaches, whatever any approver says. It is the one control that does not depend on a model's judgment. |
+| `approver` | `"off"` until verified, then `"jev"` if you want fewer refusals | It adds a paid, networked judge on top; its deny list and threshold still apply, but it is not a substitute for the sandbox. |
+
+**To opt in:**
+
+1. Set `approver = "jev"` in `[agent]` (or in one `[agents.<name>]` profile) in `harn.toml`.
+2. Put the key in the `OPENROUTER_API_KEY` environment variable of the process that runs harn, or in the file `openrouter.key` in harn's home folder (`~/.harn`, or `HARN_HOME`). Never in `harn.toml`.
+3. Keep `sandbox = true`.
+4. Read the decisions: in the run log (`.harn/runs/*.jsonl`, `approver` events) and on the card ("Blocked by permissions", plus a note listing approved calls).
+
 ## Security
 
 `harn serve` can run agents with this machine's Claude login, git push keys and any configured API keys, so anyone who can send it a request controls them. With authentication off (the default, `[auth] mode = "off"` in settings), it relies on two guards:

@@ -232,3 +232,114 @@ fn with_the_approver_off_the_settings_and_env_are_unchanged() {
     let runs = sh(&d.path().join("repo"), "cat .harn/runs/*.jsonl");
     assert!(!runs.contains("\"approver\""));
 }
+
+/// Under `permission_mode = "auto"` harn passes `--permission-mode auto` and
+/// the hook in the same `--settings`, and the hook approves a call no allow
+/// rule covers but not a deny-list call.
+///
+/// What a fake agent cannot prove: whether the real `claude` calls the
+/// `PermissionRequest` hook for a call the auto-mode classifier refuses, or
+/// only for calls that would show a permission prompt. Here the "agent" asks
+/// the hook by itself. See `real_claude_auto_mode_refusal_reaches_the_hook`.
+#[test]
+fn auto_mode_and_the_hook_are_passed_together_and_the_hook_judges() {
+    let d = setup(
+        &hooking_agent(),
+        "permission_mode = \"auto\"\napprover = \"jev\"",
+    );
+    let (url, count) = fake_jev();
+    let out = run_harn(d.path(), Some(&url));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let args: Vec<String> = std::fs::read_to_string(d.path().join("args"))
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    let at = |flag: &str| args.iter().position(|a| a == flag).unwrap();
+    assert_eq!(args[at("--permission-mode") + 1], "auto");
+    assert_eq!(args.iter().filter(|a| *a == "--settings").count(), 1);
+    let settings: serde_json::Value = serde_json::from_str(&args[at("--settings") + 1]).unwrap();
+    assert!(
+        settings["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with(" hook permission")
+    );
+
+    // The typecheck (no allow rule covers it) is approved; the two deny-list
+    // calls never reach Jev and print nothing.
+    let hook_out = std::fs::read_to_string(d.path().join("hook.out")).unwrap();
+    let blocks: Vec<&str> = hook_out.split("--\n").collect();
+    assert!(blocks[0].contains("\"behavior\":\"allow\""), "{hook_out}");
+    assert!(!blocks[1].contains("allow"), "{hook_out}");
+    assert!(!blocks[2].contains("allow"), "{hook_out}");
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+}
+
+/// Real CLI: does a call that auto mode refuses reach the hook? Needs `claude`
+/// on PATH (logged in) and `OPENROUTER_API_KEY`; prints what happened, never
+/// the key. Run with:
+/// `OPENROUTER_API_KEY=... cargo test -p harn --test approver_fake_jev -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn real_claude_auto_mode_refusal_reaches_the_hook() {
+    let has = |p: &str| {
+        Command::new(p)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    };
+    let key = std::env::var("OPENROUTER_API_KEY").unwrap_or_default();
+    if !has("claude") || key.trim().is_empty() {
+        eprintln!("skipped: needs `claude` on PATH and OPENROUTER_API_KEY");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir_all(repo.join("sub")).unwrap();
+    std::fs::write(repo.join("sub/keep.txt"), "x\n").unwrap();
+    std::fs::write(repo.join("AGENTS.md"), "rules\n").unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        "checks = [\"true\"]\nmax_attempts = 1\n[agent]\ncommand = \"claude\"\n\
+         model = \"sonnet\"\npermission_mode = \"auto\"\nallowed_tools = [\"Read\"]\n\
+         approver = \"jev\"\n",
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+         && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_harn"))
+        .args([
+            "run",
+            "Check the status\n\nUse the Bash tool to run exactly: cd sub && git status > ../status.txt",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    eprintln!("claude: {}", sh(&repo, "claude --version"));
+    eprintln!("harn exit: {}", out.status);
+    let runs = sh(&repo, "cat .harn/runs/*.jsonl");
+    let events: Vec<serde_json::Value> = runs
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .filter(|e: &serde_json::Value| e["event"] == "approver")
+        .collect();
+    eprintln!("hook called: {} time(s)", events.len());
+    for e in &events {
+        eprintln!("  {} -> {} {}", e["command"], e["verdict"], e["scores"]);
+    }
+    let ran = sh(
+        &repo,
+        "git ls-tree -r --name-only $(git branch --list 'harn/*' | head -1 | tr -d ' *+') \
+         | grep -c '^status.txt$' || true",
+    );
+    eprintln!("call ran (status.txt committed): {}", ran == "1");
+}
