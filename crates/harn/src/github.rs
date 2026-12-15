@@ -200,7 +200,10 @@ pub fn is_team_member(token: &str, org: &str, team: &str, username: &str) -> Res
         .call()
     {
         Ok(mut r) => {
-            let text = r.body_mut().read_to_string().context("reading team membership")?;
+            let text = r
+                .body_mut()
+                .read_to_string()
+                .context("reading team membership")?;
             let v: Value = serde_json::from_str(&text).context("parsing team membership")?;
             Ok(v.get("state").and_then(Value::as_str) == Some("active"))
         }
