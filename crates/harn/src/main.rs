@@ -62,6 +62,9 @@ enum Command {
         #[arg(long)]
         insecure_no_auth: bool,
     },
+    /// Swap the installed `current` version back to `previous` and restart
+    /// the service. Fails when there is no previous version.
+    Rollback,
     /// Install or remove `harn serve` as an OS-managed background service.
     Service {
         #[command(subcommand)]
@@ -169,7 +172,27 @@ fn main() -> Result<()> {
                 );
                 std::env::set_var("PATH", p);
             }
+            // An installed version carries its own web app next to the binary.
+            let web = web.or_else(|| {
+                let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+                let dist = exe.parent()?.join("web/dist");
+                dist.is_dir().then_some(dist)
+            });
             harn::serve::serve(&addr, harn::projects::home(), web, insecure_no_auth)
+        }
+        Command::Rollback => {
+            let home = harn::projects::home();
+            let harn::versions::Outcome::Swapped { version } = harn::versions::rollback(&home)?
+            else {
+                unreachable!("rollback only swaps or fails");
+            };
+            println!("Rolled back to {version}.");
+            if harn::service::restart(&harn::service::user_home()?)? {
+                println!("harn service restarted.");
+            } else {
+                println!("No harn service is installed: restart `harn serve` to use it.");
+            }
+            Ok(())
         }
         Command::Service { action } => {
             let user_home = harn::service::user_home()?;
@@ -245,6 +268,7 @@ mod tests {
                     Command::Eval { .. }
                     | Command::Index
                     | Command::Serve { .. }
+                    | Command::Rollback
                     | Command::Service { .. } => None,
                 })
                 .unwrap(),
@@ -305,6 +329,15 @@ mod tests {
         assert_eq!(max_attempts, Some(2));
         assert!(keep);
         assert_eq!(review, Some(true));
+    }
+
+    #[test]
+    fn rollback_takes_no_arguments() {
+        assert!(matches!(
+            parse(&["harn", "rollback"]).unwrap().command,
+            Command::Rollback
+        ));
+        assert!(parse(&["harn", "rollback", "x"]).is_err());
     }
 
     #[test]

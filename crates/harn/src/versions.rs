@@ -37,8 +37,16 @@ pub struct Artifact {
 /// current install was left untouched.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
-    Swapped { version: String },
-    Skipped { reason: String },
+    Swapped {
+        version: String,
+    },
+    /// `version` is already `current`: nothing was built or installed.
+    UpToDate {
+        version: String,
+    },
+    Skipped {
+        reason: String,
+    },
 }
 
 pub fn versions_dir(home: &Path) -> PathBuf {
@@ -58,6 +66,37 @@ pub fn current_version(home: &Path) -> Option<String> {
 /// The version `previous` points at, if any.
 pub fn previous_version(home: &Path) -> Option<String> {
     read_link_name(&versions_dir(home).join("previous"))
+}
+
+/// The binary `current` points at: what the OS service runs, whether or
+/// not anything is installed there yet.
+pub fn current_binary(home: &Path) -> PathBuf {
+    versions_dir(home).join("current").join("harn")
+}
+
+fn source_file(home: &Path) -> PathBuf {
+    versions_dir(home).join("source")
+}
+
+/// Remembers the checkout versions are built from, since the installed
+/// binary no longer sits inside it.
+pub fn record_source(home: &Path, repo: &Path) -> Result<()> {
+    std::fs::create_dir_all(versions_dir(home))?;
+    std::fs::write(source_file(home), repo.to_string_lossy().as_bytes())?;
+    Ok(())
+}
+
+/// The checkout recorded by [`record_source`], if it is still one.
+pub fn recorded_source(home: &Path) -> Option<update::Source> {
+    let text = std::fs::read_to_string(source_file(home)).ok()?;
+    update::Source::at(Path::new(text.trim()), true)
+}
+
+/// Installs `artifact` as `version` and makes it `current`, without gates:
+/// for the first install, when there is nothing to protect yet.
+pub fn install_current(home: &Path, version: &str, artifact: &Artifact) -> Result<()> {
+    install(home, version, artifact)?;
+    swap_current(home, version)
 }
 
 fn read_link_name(link: &Path) -> Option<String> {
@@ -83,6 +122,11 @@ pub fn build_and_swap(
     mut run_checks: impl FnMut() -> Result<Vec<CheckResult>>,
     mut run_eval: impl FnMut() -> Result<EvalSummary>,
 ) -> Result<Outcome> {
+    if current_version(home).as_deref() == Some(version) {
+        return Ok(Outcome::UpToDate {
+            version: version.to_string(),
+        });
+    }
     let built = match build() {
         Ok(a) => a,
         Err(e) => {
@@ -210,6 +254,9 @@ pub fn gate_and_swap_revision(
 ) -> Result<Outcome> {
     let root = git::repo_root(repo)?;
     let version = git::resolve_rev(&root, rev)?;
+    if current_version(home).as_deref() == Some(version.as_str()) {
+        return Ok(Outcome::UpToDate { version });
+    }
     let slug = format!("upgrade-{}", &version[..12.min(version.len())]);
     let wt = git::create_worktree(&root, &slug, &version)?;
     let outcome = build_and_swap(
@@ -305,6 +352,40 @@ mod tests {
         assert_eq!(
             outcome,
             Outcome::Swapped {
+                version: "v2".into()
+            }
+        );
+        assert_eq!(current_version(home), Some("v2".into()));
+        assert_eq!(previous_version(home), Some("v1".into()));
+    }
+
+    #[test]
+    fn the_installed_version_is_not_reinstalled() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let ok = |v: &str| {
+            build_and_swap(
+                home,
+                v,
+                || artifact(home),
+                || Ok(passing_checks()),
+                || Ok(passing_eval()),
+            )
+            .unwrap()
+        };
+        ok("v1");
+        ok("v2");
+        let again = build_and_swap(
+            home,
+            "v2",
+            || -> Result<Artifact> { panic!("must not build") },
+            || Ok(passing_checks()),
+            || Ok(passing_eval()),
+        )
+        .unwrap();
+        assert_eq!(
+            again,
+            Outcome::UpToDate {
                 version: "v2".into()
             }
         );
