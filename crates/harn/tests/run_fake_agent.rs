@@ -279,3 +279,98 @@ fn sandbox_reaches_the_agent_as_settings() {
         "{all}"
     );
 }
+
+/// A `docker` on PATH that records what it is asked and, for `exec`, runs
+/// the command on the host (in `-w`, with the `-e` variables).
+fn fake_docker(dir: &Path) -> std::path::PathBuf {
+    let bin = dir.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let docker = bin.join("docker");
+    std::fs::write(
+        &docker,
+        "#!/bin/sh\n\
+         if [ \"$1\" = exec ]; then\n\
+           shift\n\
+           while [ $# -gt 0 ]; do\n\
+             case \"$1\" in\n\
+               -w) cd \"$2\" || exit 1; shift 2 ;;\n\
+               -e) export \"$2\"; shift 2 ;;\n\
+               *) break ;;\n\
+             esac\n\
+           done\n\
+           shift\n\
+           echo \"exec $1 $3\" | head -n 1 >> \"$DOCKER_LOG\"\n\
+           exec \"$@\"\n\
+         fi\n\
+         echo \"$1\" >> \"$DOCKER_LOG\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+fn path_with(bin: &Path) -> String {
+    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap())
+}
+
+const FIXING_AGENT: &str = "#!/bin/sh\necho fixed > done.txt\n";
+
+#[test]
+fn env_runs_the_agent_and_checks_through_docker_in_order() {
+    let d = setup(&format!("{FIXING_AGENT}echo '{RESULT}'\n"));
+    let repo = d.path().join("repo");
+    let toml = std::fs::read_to_string(repo.join("harn.toml")).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!("fixes = []\n{toml}\n[env]\nimage = \"img:1\"\n"),
+    )
+    .unwrap();
+    sh(&repo, "git commit -qam env");
+    let bin = fake_docker(d.path());
+    let log = d.path().join("docker.log");
+    let out = Command::new(env!("CARGO_BIN_EXE_harn"))
+        .args(["run", "make done.txt say fixed"])
+        .current_dir(&repo)
+        .env("PATH", path_with(&bin))
+        .env("DOCKER_LOG", &log)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let at = |pred: &dyn Fn(&str) -> bool| lines.iter().position(|l| pred(l)).unwrap();
+    let start = at(&|l| l == "run");
+    let agent = at(&|l| l.starts_with("exec ") && l.contains("fake-agent"));
+    let check = at(&|l| l.starts_with("exec sh grep -q fixed"));
+    let last = lines.len() - 1;
+    assert!(start < agent && agent < check && check < last, "{lines:?}");
+    assert_eq!(lines[last], "rm", "{lines:?}");
+}
+
+#[test]
+fn without_env_docker_is_never_called() {
+    let d = setup(&format!("{FIXING_AGENT}echo '{RESULT}'\n"));
+    let repo = d.path().join("repo");
+    let bin = fake_docker(d.path());
+    let log = d.path().join("docker.log");
+    let out = Command::new(env!("CARGO_BIN_EXE_harn"))
+        .args(["run", "make done.txt say fixed"])
+        .current_dir(&repo)
+        .env("PATH", path_with(&bin))
+        .env("DOCKER_LOG", &log)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!log.exists());
+}

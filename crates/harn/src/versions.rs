@@ -263,7 +263,7 @@ pub fn gate_and_swap_revision(
         home,
         &version,
         || build_artifact(&wt.path, release, build_web),
-        || checks::run_all(&wt.path, &cfg.checks),
+        || checks::run_all(&wt.path, &cfg.checks, None),
         || {
             let cases: Vec<&eval::Case> = eval_cases.iter().collect();
             eval::run_suite(&wt.path, &cases, cfg, false)

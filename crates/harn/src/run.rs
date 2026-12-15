@@ -10,6 +10,7 @@ use serde_json::json;
 use crate::agent::{self, ToolCall, Usage};
 use crate::checks;
 use crate::config::Config;
+use crate::container::{self, Container};
 use crate::context;
 use crate::git;
 use crate::index;
@@ -231,7 +232,7 @@ pub fn run_observed(
     if !ctx.shared.is_empty() {
         eprintln!("harn: shared context {}", ctx.shared.join(", "));
     }
-    let review_cfg = if cfg.review.enabled {
+    let mut review_cfg = if cfg.review.enabled {
         Some(cfg.for_agent(&cfg.review.agent)?)
     } else {
         None
@@ -278,6 +279,29 @@ pub fn run_observed(
         review: None,
         usage_limit: None,
     };
+    // With `[env]`, the agent and the checks run in this card's container.
+    // It goes with the run, except across a usage-limit pause that resumes it.
+    let mut guard = ContainerGuard::default();
+    let mut agent_cfg = cfg.agent.clone();
+    if let Some(env) = &cfg.env {
+        let started = container::available()
+            .and_then(|()| container::start(env, &container::name_for(&wt.branch), &wt.path));
+        match started {
+            Ok(c) => {
+                agent_cfg.container = Some(c.clone());
+                if let Some(r) = review_cfg.as_mut() {
+                    r.agent.container = Some(c.clone());
+                }
+                guard.container = Some(c);
+            }
+            Err(e) => {
+                summary.error = Some(format!("container: {e:#}"));
+                log.event("run_end", &summary)?;
+                return Ok(summary);
+            }
+        }
+    }
+    let container = guard.container.clone();
     let role_name = cfg
         .role
         .as_ref()
@@ -322,7 +346,7 @@ pub fn run_observed(
         };
         // The feed goes to stderr and, line by line, to the run log, so a
         // dashboard can follow the run while it happens.
-        let res = agent::run(&wt.path, &cfg.agent, &req, &mut |line| {
+        let res = agent::run(&wt.path, &agent_cfg, &req, &mut |line| {
             eprintln!("{line}");
             let _ = log.event(
                 "feed",
@@ -353,9 +377,9 @@ pub fn run_observed(
             break;
         }
 
-        let fixes = checks::run_fixes(&wt.path, &cfg.fixes)?;
+        let fixes = checks::run_fixes(&wt.path, &cfg.fixes, container.as_ref())?;
         eprintln!("harn: attempt {attempt}: checking");
-        let results = checks::run_all(&wt.path, &cfg.checks)?;
+        let results = checks::run_all(&wt.path, &cfg.checks, container.as_ref())?;
         let passed = results.iter().all(|r| r.ok);
         let mut commit = None;
         if passed && git::has_changes(&wt.path)? {
@@ -449,8 +473,25 @@ pub fn run_observed(
         prompt = retry_prompt(&feedback);
     }
 
+    // A usage-limit pause resumes on this worktree: keep its container.
+    guard.keep = summary.usage_limit.is_some();
     log.event("run_end", &summary)?;
     Ok(summary)
+}
+
+/// Removes the container when the run function ends, however it ends.
+#[derive(Default)]
+struct ContainerGuard {
+    container: Option<Container>,
+    keep: bool,
+}
+
+impl Drop for ContainerGuard {
+    fn drop(&mut self) {
+        if let (Some(c), false) = (&self.container, self.keep) {
+            container::stop(c);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]

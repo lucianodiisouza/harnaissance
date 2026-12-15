@@ -38,6 +38,9 @@ pub struct Config {
     pub limits: Limits,
     /// The project's own deploy command, run after a push.
     pub deploy: Deploy,
+    /// When set, each card's agent and checks run in a container from this
+    /// image (`[env]`). Unset: they run on the host.
+    pub env: Option<EnvConfig>,
     /// The role this run plays, set by [`Config::for_agent`]; not read from the file.
     #[serde(skip)]
     pub role: Option<Role>,
@@ -45,6 +48,14 @@ pub struct Config {
     /// own list by [`Config::for_agent`]; not read from harn.toml.
     #[serde(skip)]
     pub local_allow: BTreeMap<String, Vec<String>>,
+}
+
+/// `[env]`: the container a card's agent and checks run in.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvConfig {
+    /// The docker image.
+    pub image: String,
 }
 
 /// Tool rules allowed from the board, kept out of the versioned harn.toml:
@@ -406,6 +417,10 @@ pub struct AgentConfig {
     pub approver: Approver,
     /// The approver approves only when every score is at least this (0 to 1).
     pub approver_threshold: f64,
+    /// The card's container, set by the run when `[env]` is configured; not
+    /// read from the file. The agent then runs through `docker exec`.
+    #[serde(skip)]
+    pub container: Option<crate::container::Container>,
 }
 
 /// Which approver judges tool calls that no allow rule covers.
@@ -445,6 +460,7 @@ impl Default for Config {
             board: BoardConfig::default(),
             limits: Limits::default(),
             deploy: Deploy::default(),
+            env: None,
             role: None,
             local_allow: BTreeMap::new(),
         }
@@ -471,6 +487,7 @@ impl Default for AgentConfig {
             sandbox: false,
             approver: Approver::Off,
             approver_threshold: 0.9,
+            container: None,
         }
     }
 }
