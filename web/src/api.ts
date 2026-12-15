@@ -131,6 +131,17 @@ export type Task = {
   } | null;
 };
 
+/** A structured question in a chat `questions` entry (`meta.questions`). */
+export type Question = {
+  id: string;
+  text: string;
+  why?: string;
+  options: string[];
+  suggested?: string;
+  multi: boolean;
+  free_text: boolean;
+};
+
 export type AgentProfile = {
   name: string;
   description: string;

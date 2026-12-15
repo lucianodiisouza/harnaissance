@@ -50,9 +50,11 @@ type Diff = { stat: string; patch: string };
 export type ChatEntry = {
   ts: number;
   author: string;
-  kind: "message" | "spec" | "summary" | "review" | "status" | "error";
+  kind: "message" | "spec" | "summary" | "review" | "status" | "error" | "questions";
   text: string;
   meta?: {
+    /** Raw `questions` of a questions entry; read with `parseQuestions`. */
+    questions?: unknown;
     run?: string | null;
     verdict?: string;
     comments?: string[];
