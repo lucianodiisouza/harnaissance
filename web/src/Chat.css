@@ -44,3 +44,14 @@
   .start-back { position: absolute; margin: var(--sp-10) 0 0 var(--sp-12); }
   .chat-start { position: relative; }
 }
+
+.questions { display: flex; flex-direction: column; gap: var(--sp-16); margin: var(--sp-12) var(--sp-20); padding: var(--sp-16); border: 1px solid var(--border); border-radius: var(--radius-card); background: var(--surface-2); }
+.questions.readonly { opacity: 0.65; }
+.question { display: flex; flex-direction: column; gap: var(--sp-6); }
+.question-text { margin: 0; font-weight: var(--weight-medium); }
+.question-why { margin: 0; }
+.question-free { padding: var(--sp-8) var(--sp-12); border: 1px solid var(--border); border-radius: var(--radius-input); background: var(--surface); color: var(--text); font: var(--text-base) var(--sans); }
+.question-actions { display: flex; flex-wrap: wrap; gap: var(--sp-8); }
+.question-actions .btn { padding: var(--sp-8) var(--sp-12); border: 1px solid var(--border-strong); border-radius: var(--radius-button); background: var(--surface); color: var(--text); cursor: pointer; }
+.question-actions .btn:disabled { opacity: 0.5; cursor: default; }
+.question-error { margin: 0; color: var(--danger, #d33); font-size: var(--text-sm); }
