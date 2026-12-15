@@ -2,6 +2,7 @@
 //! checks a key. Keys live in `Registry` (see `projects.rs`); this module
 //! only knows the providers and how to reach them.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -77,6 +78,19 @@ pub fn redact(text: &str, key: &str) -> String {
         return text.to_string();
     }
     text.replace(key, "[redacted]")
+}
+
+/// The env vars to give an agent: only the chosen provider's, only when
+/// both a provider and its key exist.
+pub fn env_for(provider: Option<&str>, key: Option<&str>) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    if let (Some(p), Some(key)) = (provider.and_then(get), key) {
+        let key = key.trim();
+        if !key.is_empty() {
+            env.insert(p.env_var.to_string(), key.to_string());
+        }
+    }
+    env
 }
 
 fn base_url(p: &Provider) -> String {
@@ -170,6 +184,17 @@ mod tests {
         assert_eq!(validate("openai", " k \n").unwrap(), "k");
         assert!(test("nope", "k").is_err());
         assert!(test("openai", "").is_err());
+    }
+
+    #[test]
+    fn env_for_injects_only_the_chosen_provider() {
+        let env = env_for(Some("openai"), Some("sk-1"));
+        assert_eq!(env.len(), 1);
+        assert_eq!(env.get("OPENAI_API_KEY").map(String::as_str), Some("sk-1"));
+        assert!(env_for(None, Some("sk-1")).is_empty());
+        assert!(env_for(Some("openai"), None).is_empty());
+        assert!(env_for(Some("openai"), Some(" ")).is_empty());
+        assert!(env_for(Some("nope"), Some("sk-1")).is_empty());
     }
 
     #[test]

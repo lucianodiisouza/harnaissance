@@ -878,6 +878,17 @@ impl App {
         u.log = lines.map(str::to_string).collect();
     }
 
+    /// One provider's status, without its key.
+    fn provider_json(&self, id: &str) -> Reply {
+        let s = self
+            .reg
+            .provider_status()
+            .into_iter()
+            .find(|s| s.id == id)
+            .ok_or_else(not_found)?;
+        Ok(json!(s))
+    }
+
     fn server_info(&self) -> Reply {
         let src = self.source();
         let checkout = src.as_ref().and_then(|s| update::version(&s.repo).ok());
@@ -2273,6 +2284,52 @@ impl App {
                     .save_settings(&s)
                     .map_err(|e| bad(format!("{e:#}")))?;
                 Ok(json!(s))
+            }
+            (Get, ["api", "providers"]) => Ok(json!(self.reg.provider_status())),
+            (Put, ["api", "providers", id]) => {
+                #[derive(Deserialize)]
+                struct B {
+                    key: String,
+                }
+                if crate::providers::get(id).is_none() {
+                    return Err(not_found());
+                }
+                let b: B = parse(body)?;
+                // The error never carries the key (validate only names the id).
+                self.reg
+                    .set_provider_key(id, &b.key)
+                    .map_err(|e| bad(format!("{e:#}")))?;
+                self.provider_json(id)
+            }
+            (Delete, ["api", "providers", id]) => {
+                if crate::providers::get(id).is_none() {
+                    return Err(not_found());
+                }
+                self.reg.clear_provider_key(id)?;
+                self.provider_json(id)
+            }
+            (Post, ["api", "providers", id, "test"]) => {
+                #[derive(Deserialize, Default)]
+                struct B {
+                    #[serde(default)]
+                    key: Option<String>,
+                }
+                if crate::providers::get(id).is_none() {
+                    return Err(not_found());
+                }
+                let b: B = if matches!(body.trim(), "" | "null") {
+                    B::default()
+                } else {
+                    parse(body)?
+                };
+                let given = b.key.filter(|k| !k.trim().is_empty());
+                let Some(key) = given.or_else(|| self.reg.provider_key(id)) else {
+                    return Err(bad("no key stored for this provider"));
+                };
+                Ok(match crate::providers::test(id, &key) {
+                    Ok(()) => json!({ "ok": true }),
+                    Err(e) => json!({ "ok": false, "error": crate::providers::redact(&e, &key) }),
+                })
             }
             (Get, ["api", "inbox"]) => self.inbox(),
             (Post, ["api", "inbox", id, "merge"]) => self.merge_pr(id),

@@ -108,6 +108,8 @@ pub struct Profile {
     /// Extra environment variables for this profile's `claude` call;
     /// merged onto `[agent.env]`, overriding same-named keys.
     pub env: Option<BTreeMap<String, String>>,
+    /// Overrides `[agent] provider`.
+    pub provider: Option<String>,
     /// Glob-like patterns (`*` within a segment, `**` for any number of
     /// segments, e.g. `web/**`) matched against a card's mentioned files to
     /// auto-pick this profile. Empty means never matched by file.
@@ -417,10 +419,45 @@ pub struct AgentConfig {
     pub approver: Approver,
     /// The approver approves only when every score is at least this (0 to 1).
     pub approver_threshold: f64,
+    /// A provider id (see `providers.rs`). When set and its key is stored in
+    /// Settings, the agent process gets that provider's env vars, and no
+    /// other provider's. Unset: no stored key is passed.
+    pub provider: Option<String>,
+    /// The env vars of `provider`, filled by the run from the stored key;
+    /// not read from the file, and never printed.
+    #[serde(skip)]
+    pub provider_env: SecretEnv,
     /// The card's container, set by the run when `[env]` is configured; not
     /// read from the file. The agent then runs through `docker exec`.
     #[serde(skip)]
     pub container: Option<crate::container::Container>,
+}
+
+/// Environment variables holding a secret: `Debug` never shows the values.
+#[derive(Clone, Default, PartialEq)]
+pub struct SecretEnv(pub BTreeMap<String, String>);
+
+impl std::fmt::Debug for SecretEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&String> = self.0.keys().collect();
+        write!(f, "SecretEnv({names:?})")
+    }
+}
+
+impl AgentConfig {
+    /// Sets `provider_env` from the stored key of `self.provider`; with no
+    /// provider, or no key, it stays empty.
+    pub fn load_provider_key(&mut self, reg: Option<&crate::projects::Registry>) {
+        let key = self
+            .provider
+            .as_deref()
+            .zip(reg)
+            .and_then(|(id, r)| r.provider_key(id));
+        self.provider_env = SecretEnv(crate::providers::env_for(
+            self.provider.as_deref(),
+            key.as_deref(),
+        ));
+    }
 }
 
 /// Which approver judges tool calls that no allow rule covers.
@@ -487,6 +524,8 @@ impl Default for AgentConfig {
             sandbox: false,
             approver: Approver::Off,
             approver_threshold: 0.9,
+            provider: None,
+            provider_env: SecretEnv::default(),
             container: None,
         }
     }
@@ -586,6 +625,13 @@ impl Config {
         }
         if let Some(env) = p.env {
             c.agent.env.extend(env);
+        }
+        if let Some(id) = p.provider {
+            anyhow::ensure!(
+                crate::providers::get(&id).is_some(),
+                "unknown provider {id} in profile {name}"
+            );
+            c.agent.provider = Some(id);
         }
         c.role = Some(Role {
             name: name.into(),

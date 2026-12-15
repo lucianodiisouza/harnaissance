@@ -13,6 +13,8 @@ use serde_json::{json, Value};
 pub struct RunLog {
     pub path: PathBuf,
     file: File,
+    /// Secret values (provider keys) replaced by `[redacted]` in every line.
+    secrets: Vec<String>,
 }
 
 pub fn now_ms() -> u128 {
@@ -44,7 +46,17 @@ impl RunLog {
         Ok(Self {
             path: path.to_path_buf(),
             file,
+            secrets: Vec::new(),
         })
+    }
+
+    /// Never write these values: each occurrence becomes `[redacted]`.
+    pub fn hide<'a>(&mut self, secrets: impl IntoIterator<Item = &'a String>) {
+        for s in secrets {
+            if !s.is_empty() && !self.secrets.contains(s) {
+                self.secrets.push(s.clone());
+            }
+        }
     }
 
     fn open(dir: &Path, file_name: &str) -> Result<Self> {
@@ -55,7 +67,11 @@ impl RunLog {
             .append(true)
             .open(&path)
             .with_context(|| path.display().to_string())?;
-        Ok(Self { path, file })
+        Ok(Self {
+            path,
+            file,
+            secrets: Vec::new(),
+        })
     }
 
     /// Appends `{"event": <name>, "ts_ms": <now>, ...fields}`.
@@ -64,7 +80,14 @@ impl RunLog {
         if let Value::Object(extra) = serde_json::to_value(fields)? {
             obj.as_object_mut().unwrap().extend(extra);
         }
-        writeln!(self.file, "{obj}")?;
+        let mut line = obj.to_string();
+        for s in &self.secrets {
+            line = line.replace(s.as_str(), "[redacted]");
+            // The JSON-escaped form, for a value with quotes or backslashes.
+            let escaped = serde_json::to_string(s)?;
+            line = line.replace(&escaped[1..escaped.len() - 1], "[redacted]");
+        }
+        writeln!(self.file, "{line}")?;
         self.file.flush()?;
         Ok(())
     }
@@ -92,5 +115,17 @@ mod tests {
         assert_eq!(lines[0]["task"], "x");
         assert_eq!(lines[1]["status"], "passed");
         assert!(lines[1]["ts_ms"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn hidden_secrets_never_reach_the_file() {
+        let d = tempfile::tempdir().unwrap();
+        let mut log = RunLog::create(d.path(), "t").unwrap();
+        log.hide(&["sk-secret".to_string()]);
+        log.event("feed", &json!({ "line": "key is sk-secret ok" }))
+            .unwrap();
+        let text = std::fs::read_to_string(&log.path).unwrap();
+        assert!(!text.contains("sk-secret"), "{text}");
+        assert!(text.contains("key is [redacted] ok"));
     }
 }
