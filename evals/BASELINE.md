@@ -80,3 +80,23 @@ Read: on this run, the reviewer did not catch the planted gap, because there was
 ## Memory on/off pair (`memory-test-naming`)
 
 A case with a `memory = [...]` list is run twice by `harn eval`: once as `name` with those lessons written to the project's `.harn/memory.md` (with `memory::add`) before the run, and once as `name (no memory)` with an empty memory. The previous memory file is put back afterwards. `memory-test-naming` has a trap: its task never states the `t_` test-naming convention that its last check enforces, only the seeded lesson does. Read the pair as: the `name` row passing while `name (no memory)` fails means the recorded lesson avoided a mistake that otherwise repeats. A failing `(no memory)` row does not make the suite exit non-zero. No numbers are recorded here yet: the real-agent pair has not been run.
+
+## 2026-12-15 · re-run on current main (blocked, no numbers)
+
+harn `615808b`. Intended settings: `harn eval --review false` on the six cases `max-attempts-flag`, `base-option`, `run-dry-run`, `eval-list`, `max-cost-flag`, `quiet-flag`, with the repo's `harn.toml` unchanged (`model = "sonnet"`, `max_attempts = 3`, `permission_mode = "auto"`, `sandbox = true`, approver as configured there), to compare with the 2026-12-01 "fmt as an automatic fix" run (66 turns, 3,257,158 tokens, $1.6578).
+
+The run did not happen. All three base commits exist (`05061bf`, `668cc20`, `b505799` all resolve with `git cat-file -t`) and `cargo build` succeeded. The first case then failed at setup, before any agent call:
+
+```
+git worktree add -q -b harn/add-a-max-attempts-n-flag-to-harn-run-that-overr .harn/worktrees/add-a-max-attempts-n-flag-to-harn-run-that-overr 05061bf...
+fatal: could not create directory of '.../harnaissance/.git/worktrees/add-a-max-attempts-n-flag-to-harn-run-that-overr': Operation not permitted
+```
+
+Cause: the environment this was attempted in (a sandboxed agent session) makes the repository's `.git/worktrees` read-only, so `harn eval` cannot create the per-case worktrees. This is an environment limit, not a problem with the cases or with harn. No case ran, so there are no turns, tokens, cost or comparison to report, and the `--review true` run was not attempted either. `evals/suite.toml` is unchanged.
+
+To produce the numbers, run from a normal terminal (not a sandboxed session) at the repo root:
+
+```
+cargo build
+cargo run -q -- eval --review false --case max-attempts-flag --case base-option --case run-dry-run --case eval-list --case max-cost-flag --case quiet-flag
+```
