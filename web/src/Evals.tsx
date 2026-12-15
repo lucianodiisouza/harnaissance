@@ -1,7 +1,7 @@
 import { usePoll, totalTokens, type EvalRun } from "./api";
-import { ago, duration, pct, tokens, usd } from "./format";
+import { ago, duration, tokens, usd } from "./format";
 import { Status } from "./Status";
-import { Card, Empty, Hint } from "./ui";
+import { Card, Empty, Pill } from "./ui";
 import "./Evals.css";
 
 const totals = (e: EvalRun) => ({
@@ -9,6 +9,7 @@ const totals = (e: EvalRun) => ({
   tokens: e.cases.reduce((s, c) => s + totalTokens(c.usage), 0),
   cost: e.cases.reduce((s, c) => s + c.cost_usd, 0),
   ms: e.cases.reduce((s, c) => s + c.duration_ms, 0),
+  turns: e.cases.reduce((s, c) => s + (c.turns ?? 0), 0),
 });
 
 export function Evals({ project }: { project: string }) {
@@ -22,45 +23,63 @@ export function Evals({ project }: { project: string }) {
       </Empty>
     );
 
-  const oldest = data[data.length - 1];
-  const base = totals(oldest);
-  const chrono = [...data].reverse();
-  const maxCost = Math.max(...chrono.map((e) => totals(e).cost));
+  const suites = new Map<string, EvalRun[]>();
+  for (const e of data) suites.set(e.suite, [...(suites.get(e.suite) ?? []), e]);
 
   return (
     <>
-      <Card>
-        <h2>
-          Cost per eval run <span className="muted">first run is the baseline</span>
-        </h2>
-        <div className="bars">
-          {chrono.map((e, i) => {
-            const t = totals(e);
-            return (
-              <Hint key={e.id} text={`${usd(t.cost)} · ${tokens(t.tokens)} tokens`}>
-              <div className="bar-col">
-                <span className="val">{usd(t.cost)}</span>
-                <i style={{ height: `${(t.cost / maxCost) * 100}%` }} className={i === 0 ? "base" : ""} />
-                <span className="lbl">#{i + 1}</span>
-              </div>
-              </Hint>
-            );
-          })}
-        </div>
-      </Card>
+      {[...suites].map(([suite, runs]) => (
+        <Card key={suite}>
+          <h2>
+            {suite || "Eval runs"} <span className="muted">per harn version</span>
+          </h2>
+          <table>
+            <thead>
+              <tr>
+                <th>Version</th>
+                <th>Run</th>
+                <th className="num">Pass rate</th>
+                <th className="num">Turns</th>
+                <th className="num">Tokens</th>
+                <th className="num">Cost</th>
+                <th className="num">Time</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {runs.map((e) => {
+                const t = totals(e);
+                return (
+                  <tr key={e.id}>
+                    <td>
+                      <code>{e.harnVersion || "unknown"}</code>
+                    </td>
+                    <td>{ago(e.startedAt)}</td>
+                    <td className="num">{e.cases.length ? `${Math.round((t.passed / e.cases.length) * 100)}%` : "–"} ({t.passed}/{e.cases.length})</td>
+                    <td className="num">{t.turns}</td>
+                    <td className="num">{tokens(t.tokens)}</td>
+                    <td className="num">{usd(t.cost)}</td>
+                    <td className="num">{duration(t.ms)}</td>
+                    <td>{e.regressions.length > 0 && <Pill tone="bad">{e.regressions.length} regression{e.regressions.length > 1 ? "s" : ""}</Pill>}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </Card>
+      ))}
 
-      {data.map((e, idx) => {
+      {data.map((e) => {
         const t = totals(e);
-        const n = data.length - idx;
+        const bad = new Map(e.regressions.map((r) => [r.name, r.reasons]));
         return (
           <Card key={e.id}>
             <h2>
-              Eval #{n}
+              {e.suite || "Eval"} {e.harnVersion && <code>{e.harnVersion}</code>}
               <span className="muted">{ago(e.startedAt)}</span>
               <span className="spacer" />
               <span className="sum">
-                {t.passed}/{e.cases.length} passed · {tokens(t.tokens)} <em>{pct(t.tokens, base.tokens)}</em> ·{" "}
-                {usd(t.cost)} <em>{pct(t.cost, base.cost)}</em> · {duration(t.ms)}
+                {t.passed}/{e.cases.length} passed · {tokens(t.tokens)} · {usd(t.cost)} · {duration(t.ms)}
               </span>
             </h2>
             <table>
@@ -69,6 +88,7 @@ export function Evals({ project }: { project: string }) {
                   <th>Case</th>
                   <th>Status</th>
                   <th className="num">Attempts</th>
+                  <th className="num">Turns</th>
                   <th className="num">Tokens</th>
                   <th className="num">Cost</th>
                   <th className="num">Time</th>
@@ -77,15 +97,26 @@ export function Evals({ project }: { project: string }) {
               <tbody>
                 {e.cases.map((c) => {
                   const run = c.log.split("/").pop()!;
+                  const reasons = bad.get(c.name);
                   return (
-                    <tr key={c.name} onClick={() => (window.location.hash = `#/p/${p}/runs/${encodeURIComponent(run)}`)}>
+                    <tr
+                      key={c.name}
+                      className={reasons ? "regressed" : undefined}
+                      onClick={() => (window.location.hash = `#/p/${p}/runs/${encodeURIComponent(run)}`)}
+                    >
                       <td>
-                        <code>{c.name}</code>
+                        <code>{c.name}</code>{" "}
+                        {reasons && (
+                          <Pill tone="bad" title={reasons.join(", ")}>
+                            Regression
+                          </Pill>
+                        )}
                       </td>
                       <td>
                         <Status status={c.status} />
                       </td>
                       <td className="num">{c.attempts}</td>
+                      <td className="num">{c.turns ?? "–"}</td>
                       <td className="num">{tokens(totalTokens(c.usage))}</td>
                       <td className="num">{usd(c.cost_usd)}</td>
                       <td className="num">{duration(c.duration_ms)}</td>
