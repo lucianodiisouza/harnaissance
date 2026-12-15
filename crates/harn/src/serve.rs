@@ -667,6 +667,10 @@ impl App {
                     "Built and checked. Restarting once the running agents finish",
                 );
             }
+            Ok(crate::versions::Outcome::UpToDate { .. }) => {
+                self.update.lock().unwrap().behind = Some(0);
+                self.set_update("idle", "Already up to date.");
+            }
             Ok(crate::versions::Outcome::Skipped { reason }) => {
                 self.fail_update(&anyhow!("{reason}"))
             }
@@ -4120,6 +4124,12 @@ mod tests {
                 Some("v1".into())
             );
         }
+        app.finish_update(Ok(Outcome::UpToDate {
+            version: "v1".into(),
+        }));
+        let info = app.server_info().unwrap();
+        assert_eq!(info["update"]["step"], "idle");
+        assert_eq!(info["update"]["message"], "Already up to date.");
         app.finish_update(Ok(Outcome::Swapped {
             version: "v2".into(),
         }));

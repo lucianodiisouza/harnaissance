@@ -37,8 +37,16 @@ pub struct Artifact {
 /// current install was left untouched.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
-    Swapped { version: String },
-    Skipped { reason: String },
+    Swapped {
+        version: String,
+    },
+    /// `version` is already `current`: nothing was built or installed.
+    UpToDate {
+        version: String,
+    },
+    Skipped {
+        reason: String,
+    },
 }
 
 pub fn versions_dir(home: &Path) -> PathBuf {
@@ -114,6 +122,11 @@ pub fn build_and_swap(
     mut run_checks: impl FnMut() -> Result<Vec<CheckResult>>,
     mut run_eval: impl FnMut() -> Result<EvalSummary>,
 ) -> Result<Outcome> {
+    if current_version(home).as_deref() == Some(version) {
+        return Ok(Outcome::UpToDate {
+            version: version.to_string(),
+        });
+    }
     let built = match build() {
         Ok(a) => a,
         Err(e) => {
@@ -241,6 +254,9 @@ pub fn gate_and_swap_revision(
 ) -> Result<Outcome> {
     let root = git::repo_root(repo)?;
     let version = git::resolve_rev(&root, rev)?;
+    if current_version(home).as_deref() == Some(version.as_str()) {
+        return Ok(Outcome::UpToDate { version });
+    }
     let slug = format!("upgrade-{}", &version[..12.min(version.len())]);
     let wt = git::create_worktree(&root, &slug, &version)?;
     let outcome = build_and_swap(
@@ -336,6 +352,40 @@ mod tests {
         assert_eq!(
             outcome,
             Outcome::Swapped {
+                version: "v2".into()
+            }
+        );
+        assert_eq!(current_version(home), Some("v2".into()));
+        assert_eq!(previous_version(home), Some("v1".into()));
+    }
+
+    #[test]
+    fn the_installed_version_is_not_reinstalled() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let ok = |v: &str| {
+            build_and_swap(
+                home,
+                v,
+                || artifact(home),
+                || Ok(passing_checks()),
+                || Ok(passing_eval()),
+            )
+            .unwrap()
+        };
+        ok("v1");
+        ok("v2");
+        let again = build_and_swap(
+            home,
+            "v2",
+            || -> Result<Artifact> { panic!("must not build") },
+            || Ok(passing_checks()),
+            || Ok(passing_eval()),
+        )
+        .unwrap();
+        assert_eq!(
+            again,
+            Outcome::UpToDate {
                 version: "v2".into()
             }
         );
