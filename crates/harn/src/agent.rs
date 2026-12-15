@@ -466,10 +466,14 @@ fn agent_command(cfg: &AgentConfig, req: &Request) -> (String, Vec<String>) {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            (
-                "docker".into(),
-                crate::container::exec_args(c, &envs, &cfg.command, &args),
-            )
+            let mut a = crate::container::exec_args(c, &envs, &cfg.command, &args);
+            // Provider keys go by name (`-e NAME`): the value comes from
+            // docker's own environment (see `run_events`), not the argv.
+            let at = 3 + 2 * envs.len();
+            for (i, k) in cfg.provider_env.0.keys().enumerate() {
+                a.splice(at + 2 * i..at + 2 * i, ["-e".to_string(), k.clone()]);
+            }
+            ("docker".into(), a)
         }
     }
 }
@@ -965,6 +969,9 @@ fn run_events(
         }
         cmd.envs(&cfg.env);
     }
+    // The chosen provider's key, for this call only; `docker exec -e NAME`
+    // reads it from here too.
+    cmd.envs(&cfg.provider_env.0);
     if let (true, Some(run)) = (approver_on(cfg, req), &req.approver) {
         // The API key is not set here: the hook reads it from the
         // environment harn already has, or the key file.

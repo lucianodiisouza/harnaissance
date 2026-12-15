@@ -234,11 +234,15 @@ pub fn run_observed(
     } else {
         None
     };
-    let verify_cfg = if cfg.verify.enabled() {
+    let mut verify_cfg = if cfg.verify.enabled() {
         Some(cfg.for_agent(&cfg.verify.agent)?)
     } else {
         None
     };
+    // Each agent call gets the key of its own provider, if it names one.
+    for c in review_cfg.iter_mut().chain(verify_cfg.iter_mut()) {
+        c.agent.load_provider_key(reg);
+    }
     log.event(
         "run_start",
         &json!({
@@ -255,7 +259,7 @@ pub fn run_observed(
             "max_attempts": cfg.max_attempts,
             "role": cfg.role.as_ref().map(|r| &r.name),
             "review": review_cfg.as_ref().map(|r| json!({ "agent": cfg.review.agent, "model": r.agent.model, "max_rounds": cfg.review.max_rounds })),
-            "agent": { "command": cfg.agent.command, "model": cfg.agent.model },
+            "agent": { "command": cfg.agent.command, "model": cfg.agent.model, "provider": cfg.agent.provider },
         }),
     )?;
 
@@ -280,6 +284,14 @@ pub fn run_observed(
     // It goes with the run, except across a usage-limit pause that resumes it.
     let mut guard = ContainerGuard::default();
     let mut agent_cfg = cfg.agent.clone();
+    agent_cfg.load_provider_key(reg);
+    for c in [Some(&agent_cfg), review_cfg.as_ref().map(|c| &c.agent)]
+        .into_iter()
+        .chain([verify_cfg.as_ref().map(|c| &c.agent)])
+        .flatten()
+    {
+        log.hide(c.provider_env.0.values());
+    }
     if let Some(env) = &cfg.env {
         let started = container::available()
             .and_then(|()| container::start(env, &container::name_for(&wt.branch), &wt.path));
