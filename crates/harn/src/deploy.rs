@@ -6,6 +6,7 @@
 //! under `<repo>/.harn/deploys/`: one `<start-ms>.log` per deploy and
 //! `state.json` with the hold and the last outcome.
 
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::process::CommandExt;
@@ -86,9 +87,16 @@ fn note(log: &mut File, msg: &str) {
 
 /// Runs `cmd` through `sh -c` in `root`, output appended to `log`. The whole
 /// process group is killed once `deadline` passes.
-fn shell(root: &Path, cmd: &str, log: &File, deadline: Instant) -> Result<(), String> {
+fn shell(
+    root: &Path,
+    cmd: &str,
+    env: &BTreeMap<String, String>,
+    log: &File,
+    deadline: Instant,
+) -> Result<(), String> {
     let mut child = Command::new("sh")
         .args(["-c", cmd])
+        .envs(env)
         .current_dir(root)
         .process_group(0)
         .stdin(Stdio::null())
@@ -121,11 +129,18 @@ fn shell(root: &Path, cmd: &str, log: &File, deadline: Instant) -> Result<(), St
 }
 
 /// Polls `url` with `curl -fsS` until it answers 2xx or `deadline` passes.
-fn health(url: &str, log: &mut File, interval: Duration, deadline: Instant) -> Result<(), String> {
+fn health(
+    url: &str,
+    env: &BTreeMap<String, String>,
+    log: &mut File,
+    interval: Duration,
+    deadline: Instant,
+) -> Result<(), String> {
     loop {
         let err = log.try_clone().map_err(|e| e.to_string())?;
         let ok = Command::new("curl")
             .args(["-fsS", "-m", "5", "-o", "/dev/null", url])
+            .envs(env)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(err)
@@ -145,13 +160,17 @@ fn health(url: &str, log: &mut File, interval: Duration, deadline: Instant) -> R
 }
 
 /// Runs the deploy to the end and returns how it went; the caller saves the
-/// state. A failure runs `rollback` when set.
+/// state. A failure runs `rollback` when set. `env` is the stage's secrets
+/// (or why they could not be had, which fails the deploy); the command, the
+/// rollback and the health check get them as env vars, and every value is
+/// replaced by `***` in the log and the reason.
 pub fn execute(
     root: &Path,
     d: &Deploy,
     timeout: Duration,
     interval: Duration,
     card: Option<&str>,
+    env: Result<BTreeMap<String, String>, String>,
 ) -> Last {
     let started = now_ms();
     let name = format!("{started}.log");
@@ -185,12 +204,26 @@ pub fn execute(
         last.reason = Some("no deploy command".into());
         return last;
     };
+    let env = match env {
+        Ok(e) => e,
+        Err(reason) => {
+            note(&mut log, &format!("deploy failed: {reason}"));
+            last.reason = Some(reason);
+            last.ended = now_ms();
+            return last;
+        }
+    };
+    let values: Vec<String> = env.values().cloned().collect();
+    let log_path = dir(root).join(&name);
+    let scrub = || crate::secrets::redact_file(&log_path, &values);
     let deadline = Instant::now() + timeout;
     note(&mut log, &format!("deploy started: {cmd}"));
-    let mut result = shell(root, cmd, &log, deadline);
+    let mut result = shell(root, cmd, &env, &log, deadline);
+    scrub();
     if result.is_ok() {
         if let Some(url) = d.health_url.as_deref() {
-            result = health(url, &mut log, interval, deadline);
+            result = health(url, &env, &mut log, interval, deadline);
+            scrub();
         }
     }
     match result {
@@ -202,7 +235,9 @@ pub fn execute(
             note(&mut log, &format!("deploy failed: {reason}"));
             if let Some(rb) = d.rollback.as_deref() {
                 note(&mut log, &format!("rolling back: {rb}"));
-                match shell(root, rb, &log, Instant::now() + timeout) {
+                let rolled = shell(root, rb, &env, &log, Instant::now() + timeout);
+                scrub();
+                match rolled {
                     Ok(()) => {
                         last.rolled_back = true;
                         note(&mut log, "rollback succeeded");
@@ -210,11 +245,12 @@ pub fn execute(
                     Err(e) => note(&mut log, &format!("rollback failed: {e}")),
                 }
             }
-            last.reason = Some(reason);
+            last.reason = Some(crate::secrets::redact(&reason, &values));
         }
     }
     last.ended = now_ms();
     note(&mut log, &format!("ended ok={}", last.ok));
+    scrub();
     last
 }
 
@@ -232,7 +268,14 @@ mod tests {
     }
 
     fn run(root: &Path, d: &Deploy, secs: u64) -> Last {
-        execute(root, d, Duration::from_secs(secs), TICK, Some("c1"))
+        execute(
+            root,
+            d,
+            Duration::from_secs(secs),
+            TICK,
+            Some("c1"),
+            Ok(BTreeMap::new()),
+        )
     }
 
     #[test]
@@ -263,7 +306,14 @@ mod tests {
         let mut dep = d("sleep 30");
         dep.rollback = Some("touch back.txt".into());
         let start = Instant::now();
-        let mut last = execute(t.path(), &dep, Duration::from_millis(300), TICK, None);
+        let mut last = execute(
+            t.path(),
+            &dep,
+            Duration::from_millis(300),
+            TICK,
+            None,
+            Ok(BTreeMap::new()),
+        );
         assert!(start.elapsed() < Duration::from_secs(10));
         assert!(!last.ok && last.rolled_back);
         assert_eq!(last.reason.take().as_deref(), Some("timed out"));
@@ -293,9 +343,51 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let mut dep = d("true");
         dep.health_url = Some(format!("file://{}/missing", t.path().display()));
-        let last = execute(t.path(), &dep, Duration::from_millis(400), TICK, None);
+        let last = execute(
+            t.path(),
+            &dep,
+            Duration::from_millis(400),
+            TICK,
+            None,
+            Ok(BTreeMap::new()),
+        );
         assert!(!last.ok);
         assert!(last.reason.unwrap().contains("health check"));
+    }
+
+    #[test]
+    fn secrets_reach_the_command_and_never_the_log() {
+        let t = tempfile::tempdir().unwrap();
+        let env = BTreeMap::from([("DEPLOY_KEY".to_string(), "hunter2-value".to_string())]);
+        let dep = d("echo using $DEPLOY_KEY; echo \"$DEPLOY_KEY\" > seen.txt; exit 4");
+        let last = execute(t.path(), &dep, Duration::from_secs(10), TICK, None, Ok(env));
+        assert_eq!(
+            std::fs::read_to_string(t.path().join("seen.txt"))
+                .unwrap()
+                .trim(),
+            "hunter2-value"
+        );
+        let log = read_log(t.path(), &last.log);
+        assert!(
+            log.contains("using ***") && !log.contains("hunter2"),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn missing_secrets_fail_the_deploy_without_running_it() {
+        let t = tempfile::tempdir().unwrap();
+        let dep = d("touch ran");
+        let last = execute(
+            t.path(),
+            &dep,
+            Duration::from_secs(10),
+            TICK,
+            None,
+            Err("environment \"staging\" has no stored secrets".into()),
+        );
+        assert!(!last.ok && !t.path().join("ran").exists());
+        assert!(last.reason.unwrap().contains("staging"));
     }
 
     #[test]
