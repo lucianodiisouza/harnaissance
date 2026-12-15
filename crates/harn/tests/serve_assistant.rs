@@ -358,7 +358,6 @@ fn without_checks_a_product_request_starts_with_a_setup_card() {
     }
 }
 
-
 #[test]
 fn an_ask_round_stores_questions_and_the_answers_lead_to_cards() {
     let d = tempfile::tempdir().unwrap();
