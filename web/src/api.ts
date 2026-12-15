@@ -243,6 +243,8 @@ export type ServerInfo = {
   paused: boolean;
   /** Started with `--insecure-no-auth`: bound beyond loopback, no auth. */
   insecureNoAuth: boolean;
+  /** This browser reaches harn from the machine it runs on. */
+  local: boolean;
   /** Only cards sent back from Review (or retried) run; nothing is planned. */
   reviewOnly: boolean;
   update: {

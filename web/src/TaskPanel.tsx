@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useReveal } from "./reveal";
-import { api, useAgents, usePoll, type RunDetail, type Task } from "./api";
+import { api, useAgents, usePoll, type RunDetail, type ServerInfo, type Task } from "./api";
 import { AgentPicker, EpicPicker, PriorityChoice } from "./Dialogs";
 import { cardHref, cardRef, descendants, epicOf, landNote, progress } from "./cards";
 import { ago, clock, tokens, usd } from "./format";
@@ -124,6 +124,7 @@ function Body({
   const [error, setError] = useState<string | null>(null);
   const agents = useAgents(t.project);
   const chat = usePoll<ChatEntry[]>(`/api/tasks/${t.id}/chat`, 1500);
+  const server = usePoll<ServerInfo>("/api/server", 30000);
   const col = COLUMNS.find((c) => c.id === t.column)!;
   const hasBranch = !!t.branch && t.column !== "done";
   const shown: Tab = tab === "changes" && !hasBranch ? "conversation" : tab;
@@ -228,6 +229,26 @@ function Body({
               Resume
             </Button>
           )}
+          {(t.column === "review" || t.column === "failed" || (t.column === "ready" && t.paused)) &&
+            t.worktree && (
+              <>
+                {server.data?.local && (
+                  <>
+                    <Button disabled={busy} onClick={() => act("POST", "/open", { target: "editor" })}>
+                      Open in editor
+                    </Button>
+                    <Button disabled={busy} onClick={() => act("POST", "/open", { target: "terminal" })}>
+                      Open terminal here
+                    </Button>
+                  </>
+                )}
+                <Hint text="Commits what you changed by hand and queues the card, so the agent continues from it.">
+                  <Button disabled={busy} onClick={() => act("POST", "/handback", undefined, true)}>
+                    Hand back
+                  </Button>
+                </Hint>
+              </>
+            )}
           <span className="spacer" />
           {t.column === "running" && !t.paused && (
             <Button disabled={busy} onClick={() => act("POST", "/pause", undefined, true)}>

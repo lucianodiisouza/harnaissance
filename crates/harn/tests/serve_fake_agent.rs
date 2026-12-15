@@ -2351,3 +2351,89 @@ fn landing_or_discarding_a_card_removes_its_container_and_compose_project() {
     );
     assert!(!discarded.contains("volume rm"), "{discarded}");
 }
+
+#[test]
+fn taking_over_a_stopped_card_and_handing_it_back_continues_from_the_hand_edit() {
+    let (d, app, card) = steer_repo(false);
+    let editor = d.path().join("fake-editor");
+    std::fs::write(
+        &editor,
+        format!("#!/bin/sh\necho \"$1\" > '{}/opened'\n", d.path().display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let toml = d.path().join("repo/harn.toml");
+    let mut text = std::fs::read_to_string(&toml).unwrap();
+    text.insert_str(0, &format!("editor = \"{}\"\n", editor.display()));
+    std::fs::write(&toml, text).unwrap();
+
+    app.tick().unwrap();
+    wait_for_file(&d.path().join("started"));
+    let open = |a: harn::serve::Auth| {
+        app.handle_authed(
+            &Method::Post,
+            &format!("{card}/open"),
+            r#"{"target":"editor"}"#,
+            a,
+        )
+        .0
+    };
+    // Running: refused until the card is stopped.
+    assert_eq!(open(harn::serve::Auth::default()), 409);
+    let (code, v) = app.handle(&Method::Post, &format!("{card}/handback"), "{}");
+    assert_eq!(code, 409, "{v}");
+    call(&app, Method::Post, &format!("{card}/stop"), json!({}));
+    let t = wait_until(&app, &card, |t| t["column"] != "running");
+    assert_eq!(t["column"], "failed", "{t}");
+    let worktree = std::path::PathBuf::from(t["worktree"].as_str().unwrap());
+
+    // Not from this machine: refused even with no login in the way.
+    let remote = harn::serve::Auth {
+        peer: Some("10.0.0.5".parse().unwrap()),
+        ..Default::default()
+    };
+    assert_eq!(open(remote), 403);
+    assert_eq!(open(harn::serve::Auth::default()), 200);
+    wait_for_file(&d.path().join("opened"));
+    let opened = std::fs::read_to_string(d.path().join("opened")).unwrap();
+    assert_eq!(opened.trim(), worktree.display().to_string());
+
+    let info = call(&app, Method::Get, "/api/server", json!(null));
+    assert_eq!(info["local"], true, "{info}");
+
+    // The next run finishes at once and records its prompt.
+    let result = r#"{"type":"result","is_error":false,"result":"ok","session_id":"sess-2","num_turns":1,"total_cost_usd":0.01,"usage":{"input_tokens":1,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}"#;
+    let agent = d.path().join("fake-agent");
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\necho \"$@\" >> '{}/args.log'\necho '{result}'\n",
+            d.path().display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(worktree.join("by-hand.txt"), "mine\n").unwrap();
+    let t = call(&app, Method::Post, &format!("{card}/handback"), json!({}));
+    assert_eq!(t["column"], "ready", "{t}");
+    let last = sh(&worktree, "git log -1 --format=%s");
+    assert_eq!(last, "harn: changes by hand");
+    assert_eq!(sh(&worktree, "git status --porcelain"), "");
+    let chat = call(&app, Method::Get, &format!("{card}/chat"), json!(null));
+    assert!(chat.to_string().contains("changes by hand"), "{chat}");
+
+    assert_eq!(app.tick().unwrap(), 1);
+    let t = wait_until(&app, &card, |t| t["column"] != "running");
+    assert_eq!(t["column"], "review", "{t}");
+    let args = std::fs::read_to_string(d.path().join("args.log")).unwrap();
+    assert!(
+        args.lines()
+            .last()
+            .unwrap()
+            .contains("changed files by hand"),
+        "{args}"
+    );
+    // Handing back a card in Review with nothing to commit adds no commit.
+    let before = sh(&worktree, "git rev-parse HEAD");
+    call(&app, Method::Post, &format!("{card}/handback"), json!({}));
+    assert_eq!(sh(&worktree, "git rev-parse HEAD"), before);
+}

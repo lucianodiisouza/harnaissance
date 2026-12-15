@@ -52,6 +52,12 @@ pub struct Config {
     pub env: Option<EnvConfig>,
     /// Where the project brief lives, relative to the repository.
     pub brief: String,
+    /// The editor "Open in editor" starts (a program and optional
+    /// arguments); unset: `$VISUAL`, then `$EDITOR`.
+    pub editor: Option<String>,
+    /// The terminal "Open terminal here" starts, in the worktree; unset:
+    /// Terminal on macOS, `x-terminal-emulator` elsewhere.
+    pub terminal: Option<String>,
     /// An issue tracker to import cards from. Absent means disabled.
     pub tracker: Option<Tracker>,
     /// The role this run plays, set by [`Config::for_agent`]; not read from the file.
@@ -723,6 +729,8 @@ impl Default for Config {
             deploy: Deploy::default(),
             env: None,
             brief: "docs/brief.md".into(),
+            editor: None,
+            terminal: None,
             tracker: None,
             role: None,
             local_allow: BTreeMap::new(),

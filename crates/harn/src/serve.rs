@@ -1154,6 +1154,14 @@ impl App {
             (None, Some(_)) if task.session.is_some() => "Continue where you left off.".to_string(),
             _ => task.prompt(),
         };
+        let prompt = match &existing {
+            Some(wt) if task.by_hand => format!(
+                "{prompt}\n\nA person changed files by hand on this branch since your last run \
+                 (see `git log {}..HEAD`). Read their commits and build on them.",
+                wt.base
+            ),
+            _ => prompt,
+        };
         let cfg = Config::load(&p.path).and_then(|cfg| match &task.agent {
             Some(a) => cfg.for_agent(a),
             None => Ok(cfg),
@@ -1244,6 +1252,7 @@ impl App {
                         t.base = Some(s.base.clone());
                         t.runs.extend(log);
                         t.feedback = None;
+                        t.by_hand = false;
                     });
                 })
             });
@@ -2439,7 +2448,10 @@ impl App {
                     "maxParallel": settings.max_parallel,
                 }))
             }
-            (Get, ["api", "server"]) => self.server_info(),
+            (Get, ["api", "server"]) => self.server_info().map(|mut v| {
+                v["local"] = json!(crate::takeover::is_local(auth.peer, &auth.headers));
+                v
+            }),
             (Get, ["api", "errors"]) => self.errors(),
             (Post, ["api", "errors"]) => {
                 #[derive(Deserialize)]
@@ -2627,6 +2639,8 @@ impl App {
             (Post, ["api", "tasks", id, "stop"]) => self.stop_task(id),
             (Post, ["api", "tasks", id, "pause"]) => self.pause_task(id),
             (Post, ["api", "tasks", id, "resume"]) => self.resume_task(id),
+            (Post, ["api", "tasks", id, "open"]) => self.open_task(id, body, auth),
+            (Post, ["api", "tasks", id, "handback"]) => self.handback_task(id),
             (Get, ["api", "tasks", id, "denials"]) => self.denials(id),
             (Post, ["api", "tasks", id, "allow"]) => self.allow(id, body),
             (Post, ["api", "tasks", id, "plan"]) => self.start_plan(id),
@@ -4671,6 +4685,90 @@ impl App {
         board.post(
             id,
             &ChatEntry::new("harn", "status", "Resumed. First in line for its priority."),
+        )?;
+        Ok(json!(t))
+    }
+
+    /// Opens the card's worktree in an editor or a terminal on this machine.
+    fn open_task(&self, id: &str, body: &str, auth: &Auth) -> Reply {
+        #[derive(Deserialize)]
+        struct B {
+            target: crate::takeover::Target,
+        }
+        if !crate::takeover::is_local(auth.peer, &auth.headers) {
+            return Err(Fail(
+                403,
+                "only a request from this machine can open it".into(),
+            ));
+        }
+        let target = parse::<B>(body)?.target;
+        let (p, _, t) = self.task(id)?;
+        if t.column == Column::Running {
+            return Err(conflict("stop or pause the card first"));
+        }
+        let path = match &t.worktree {
+            Some(w) if w.exists() => w.clone(),
+            _ => return Err(conflict("this card has no worktree")),
+        };
+        let cfg = Config::load(&p.path).unwrap_or_default();
+        let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        let spec = crate::takeover::spec(
+            target,
+            &path,
+            cfg.editor.as_deref(),
+            cfg.terminal.as_deref(),
+            env("VISUAL").as_deref(),
+            env("EDITOR").as_deref(),
+            std::env::consts::OS,
+        )
+        .map_err(|e| conflict(format!("{e:#}")))?;
+        crate::takeover::launch(&spec).map_err(|e| conflict(format!("{e:#}")))?;
+        Ok(json!({ "ok": true }))
+    }
+
+    /// Takes the person's edits into the card's branch and queues the card
+    /// first in its priority, so the next run builds on them.
+    fn handback_task(&self, id: &str) -> Reply {
+        let _g = self.lock.lock().unwrap();
+        let (_, board, mut t) = self.task(id)?;
+        let stopped = matches!(t.column, Column::Review | Column::Failed)
+            || (t.column == Column::Ready && t.paused);
+        if !stopped {
+            return Err(conflict(
+                "only a stopped, failed, review or paused card can be handed back",
+            ));
+        }
+        let path = match &t.worktree {
+            Some(w) if w.exists() => w.clone(),
+            _ => return Err(conflict("this card has no worktree")),
+        };
+        let committed = if git::has_changes(&path)? {
+            git::commit_all(&path, "harn: changes by hand")?;
+            true
+        } else {
+            false
+        };
+        t.paused = false;
+        t.by_hand = true;
+        t.error = None;
+        if let Some(notes) = t.pending.take() {
+            t.feedback = Some(join_notes(t.feedback.take(), &notes));
+        }
+        t.column = Column::Ready;
+        t.order = board.front_order(t.priority, &t.id)?;
+        board.save(&mut t)?;
+        board.post(
+            id,
+            &ChatEntry::new(
+                "harn",
+                "status",
+                if committed {
+                    "Took your changes by hand (committed as \"harn: changes by hand\"). \
+                     Back in Ready, first in line; the agent continues from them."
+                } else {
+                    "Handed back with no uncommitted changes. Back in Ready, first in line."
+                },
+            ),
         )?;
         Ok(json!(t))
     }

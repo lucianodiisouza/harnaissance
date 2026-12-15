@@ -169,6 +169,10 @@ pub struct Task {
     /// until they resume it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
+    /// A person changed the worktree by hand and handed the card back; the
+    /// next run says so and clears it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_hand: bool,
 }
 
 impl Task {
@@ -212,6 +216,7 @@ impl Task {
             model_reason: None,
             session: None,
             paused: false,
+            by_hand: false,
         }
     }
 
