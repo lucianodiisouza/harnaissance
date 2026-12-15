@@ -3369,30 +3369,6 @@ impl App {
         Ok(())
     }
 
-    /// Pushes the card's branch and opens a pull request for it, instead of
-    /// merging locally.
-    fn open_pr(&self, id: &str) -> Reply {
-        let _g = self.lock.lock().unwrap();
-        let (p, board, mut t) = self.task(id)?;
-        if t.column != Column::Review {
-            return Err(conflict("only tasks in review can get a pull request"));
-        }
-        if t.pr_url.is_some() {
-            return Err(conflict("this task already has a pull request"));
-        }
-        let branch = t.branch.clone().ok_or_else(|| conflict("no branch"))?;
-        git::push(&p.path, &branch).map_err(|e| conflict(format!("{e:#}")))?;
-        let url = gh::create_pr(&p.path, &branch, &t.title, &t.body)
-            .map_err(|e| conflict(format!("{e:#}")))?;
-        t.pr_url = Some(url.clone());
-        board.save(&mut t)?;
-        board.post(
-            id,
-            &ChatEntry::new("harn", "status", format!("Opened a pull request: {url}")),
-        )?;
-        Ok(json!({ "task": t, "url": url }))
-    }
-
     fn start_plan(&self, id: &str) -> Reply {
         let (p, t) = {
             let _g = self.lock.lock().unwrap();
@@ -5157,6 +5133,7 @@ mod tests {
             id: "p".into(),
             name: "p".into(),
             path: d.path().to_path_buf(),
+            group_id: None,
         };
         let board = Board::open(&p.path);
         let mut t = Task::new(&p.id, "ship it", "", Column::Review, 1.0);
