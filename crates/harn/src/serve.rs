@@ -542,23 +542,34 @@ impl App {
             .unwrap_or_else(|| crate::finish::active(&agent::rate_limits(), limits, now))
     }
 
-    /// Finish mode's status for the UI: active when any project's own
-    /// `[limits]` says so (or the override forces it), `None` otherwise.
-    pub fn finish_status(&self) -> Result<Option<Hold>> {
+    /// Finish mode's status for the UI: the hold plus every project whose own
+    /// `[limits]` (or the override) says it is active; `None` when no project is.
+    pub fn finish_status(&self) -> Result<Option<Value>> {
         let now = crate::runlog::now_ms() as u64;
+        self.finish_status_with(|limits| self.finish_active(limits, now))
+    }
+
+    fn finish_status_with(
+        &self,
+        active: impl Fn(&config::Limits) -> bool,
+    ) -> Result<Option<Value>> {
+        let mut projects = Vec::new();
         for p in self.reg.list()? {
             let limits = Config::load(&p.path).map(|c| c.limits).unwrap_or_default();
-            if self.finish_active(&limits, now) {
-                return Ok(Some(Hold {
-                    kind: "finish_mode",
-                    reason: "Near the Claude usage limit: cards already underway keep going, \
-                             fresh cards wait."
-                        .into(),
-                    until: None,
-                }));
+            if active(&limits) {
+                projects.push(json!({ "id": p.id, "name": p.name }));
             }
         }
-        Ok(None)
+        if projects.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(json!({
+            "kind": "finish_mode",
+            "reason": "Near the Claude usage limit: cards already underway keep going, \
+                       fresh cards wait.",
+            "until": null,
+            "projects": projects,
+        })))
     }
 
     /// Starts Ready tasks while there are free slots. Returns how many started.
@@ -6030,6 +6041,31 @@ mod tests {
             },
         );
         assert_eq!(code, 200);
+    }
+
+    #[test]
+    fn finish_status_lists_only_the_projects_that_enable_it() {
+        let (_home, app) = test_app();
+        let a = crate::git::tests::temp_repo();
+        let b = crate::git::tests::temp_repo();
+        let pa = app.reg.add(a.path(), Some("alpha")).unwrap();
+        let pb = app.reg.add(b.path(), Some("beta")).unwrap();
+        std::fs::write(
+            pb.path.join(config::FILE_NAME),
+            "[limits]\nfinish_mode = false\n",
+        )
+        .unwrap();
+        let v = app.finish_status_with(|l| l.finish_mode).unwrap().unwrap();
+        assert_eq!(v["kind"], "finish_mode");
+        let ids: Vec<&str> = v["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap())
+            .collect();
+        assert!(ids.contains(&pa.id.as_str()), "{ids:?}");
+        assert!(!ids.contains(&pb.id.as_str()), "{ids:?}");
+        assert!(app.finish_status_with(|_| false).unwrap().is_none());
     }
 
     #[test]

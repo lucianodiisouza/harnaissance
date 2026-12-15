@@ -782,6 +782,29 @@ fn autopilot_gives_up_after_too_many_rebase_requeues() {
 fn near_the_limit_finishes_in_flight_work_and_holds_fresh_cards_back() {
     let e = setup("[autopilot]\nqueue = true\nplan = true");
 
+    // A second registered project: the override forces finish mode on for both.
+    let other = e.root.join("other");
+    std::fs::create_dir(&other).unwrap();
+    git(
+        &other,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+         && git config commit.gpgsign false && echo x > f && git add -A && git commit -qm init",
+    );
+    let added = call(
+        &e.app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": other, "name": "other" }),
+    );
+    let second_id = added["id"].as_str().unwrap().to_string();
+    let first_id = call(&e.app, Method::Get, "/api/projects", json!(null))
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap().to_string())
+        .find(|id| *id != second_id)
+        .unwrap();
+
     // A card already in flight: it has a branch, and a change request
     // waiting for the next run (tier 1).
     std::fs::write(e.root.join("broken"), "").unwrap();
@@ -834,6 +857,16 @@ fn near_the_limit_finishes_in_flight_work_and_holds_fresh_cards_back() {
 
     let s = call(&e.app, Method::Get, "/api/status", json!(null));
     assert_eq!(s["finishMode"]["kind"], "finish_mode", "{s}");
+    let mut listed: Vec<&str> = s["finishMode"]["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    listed.sort();
+    let mut both = vec![first_id.as_str(), second_id.as_str()];
+    both.sort();
+    assert_eq!(listed, both, "{s}");
 
     // The limit eases: back to automatic (no window is currently near it).
     e.app.set_finish_override(None);

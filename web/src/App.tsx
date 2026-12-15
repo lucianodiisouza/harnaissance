@@ -100,7 +100,7 @@ export function App() {
 
       <main className="main">
         <InsecureBanner />
-        <LimitBanner reviewCount={list.reduce((s, p) => s + p.counts.review, 0)} />
+        <LimitBanner project={route.project} reviewCount={list.reduce((s, p) => s + p.counts.review, 0)} />
         <ReviewOnlyBanner />
         <ErrorBoundary key={route.view + route.project}>
         {projects.error && !projects.data ? (
@@ -315,10 +315,12 @@ const WINDOWS: Record<string, string> = {
  * blue while finish mode holds new cards back so running work can wrap up.
  * Only what the CLI reports; harn does not estimate usage.
  */
-function LimitBanner({ reviewCount }: { reviewCount: number }) {
+function LimitBanner({ reviewCount, project }: { reviewCount: number; project: string }) {
   const { data } = usePoll<ServerStatus>("/api/status", 10000);
   const hold = data?.hold?.kind === "usage_limit" ? data.hold : null;
-  const finishMode = data?.finishMode ?? null;
+  const affected = data?.finishMode?.projects ?? [];
+  const finishMode = data?.finishMode && (project === "all" || affected.some((p) => p.id === project)) ? data.finishMode : null;
+  const finishNames = project === "all" ? affected.map((p) => p.name).join(", ") : "";
   const limit = data?.limit ?? null;
   const reached = !!hold || limit?.status === "rejected";
   const near = !reached && limit?.status === "allowed_warning";
@@ -333,7 +335,7 @@ function LimitBanner({ reviewCount }: { reviewCount: number }) {
     const resets = limit?.resetsAt ?? finishMode.until ?? null;
     return (
       <div className="limit-banner finishing" role="status">
-        <b>Finish mode</b>
+        <b>Finish mode{finishNames ? `: ${finishNames}` : ""}</b>
         <span className="limit-why">
           {used && window ? `Near the ${window} (${used}${resets ? `, resets ${atDay(resets)}` : ""}): ` : ""}
           finishing work in progress, no new cards.

@@ -264,7 +264,7 @@ export type RateLimit = {
 export type ServerStatus = {
   hold: Hold | null;
   /** Set while finish mode holds fresh cards back (automatic near the usage limit, or forced on). */
-  finishMode?: Hold | null;
+  finishMode?: (Hold & { projects: { id: string; name: string }[] }) | null;
   /** Only while near or at the limit, and before the window resets. */
   limit?: RateLimit | null;
   spent24h: number;
