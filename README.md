@@ -72,6 +72,8 @@ With `sandbox = true` the agent's shell runs in Claude Code's sandbox, passed wi
 
 When `harn` itself runs inside a Claude Code session (`CLAUDECODE` is set), it removes `CLAUDECODE` and every `CLAUDE_*` variable from the agent's environment, so `claude` starts the way it does in your terminal instead of inheriting the parent session's ids, messaging socket or bare mode. `ANTHROPIC_*` is left alone. List any `CLAUDE_*` you need to keep in `keep_env`.
 
+**No checks, no automatic merge.** A project whose `harn.toml` has no `checks` never merges or opens a pull request on its own: a passed card stays in Review with a note saying so (a person can still merge it). When such a card reaches Review, harn looks at the project again; if it now finds a stack, it stores the proposed `checks` and `fixes` in `.harn/proposed-checks.json` and the Config tab shows them with an Accept button, which writes them into `harn.toml` and keeps its other keys. With autopilot on, the proposal is applied at once and a note on the card lists the checks.
+
 ## Run log
 
 Each run writes `.harn/runs/<unix-ms>-<slug>.jsonl` with `run_start`, one `attempt` per try (agent usage and cost, each check's result and compressed errors, commit) and `run_end` (the summary). `.harn/` is added to `.git/info/exclude`, so it never shows up in `git status`.

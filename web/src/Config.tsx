@@ -6,12 +6,14 @@ import "./Config.css";
 export function ConfigPage({ project, onRemoved }: { project: string; onRemoved: () => void }) {
   const url = `/api/projects/${encodeURIComponent(project)}/config`;
   const [text, setText] = useState<string | null>(null);
+  const [proposed, setProposed] = useState<{ checks: string[]; fixes: string[] } | null>(null);
   const [saved, setSaved] = useState("");
   const [status, setStatus] = useState<{ ok: boolean; msg: string } | null>(null);
   const agents = useAgents(project);
   const [version, setVersion] = useState(0);
   useEffect(() => {
-    api<{ text: string }>("GET", url).then((r) => {
+    api<{ text: string; proposedChecks?: { checks: string[]; fixes: string[] } | null }>("GET", url).then((r) => {
+      setProposed(r.proposedChecks ?? null);
       setText(r.text);
       setSaved(r.text);
     });
@@ -30,8 +32,32 @@ export function ConfigPage({ project, onRemoved }: { project: string; onRemoved:
     }
   };
 
+  const accept = async () => {
+    try {
+      await api("POST", `${url}/accept`);
+      setStatus({ ok: true, msg: "Checks added to harn.toml." });
+      setVersion((v) => v + 1);
+    } catch (e) {
+      setStatus({ ok: false, msg: (e as Error).message });
+    }
+  };
+
   return (
     <div className="config">
+      {proposed && (
+        <Card>
+          <h2>
+            Proposed checks <span className="muted">this project has none, so autopilot will not merge</span>
+          </h2>
+          <CodeBlock>{[...proposed.checks, ...proposed.fixes.map((f) => `${f}   # fix`)].join("\n")}</CodeBlock>
+          <Actions start>
+            <Button variant="primary" disabled={dirty} onClick={accept}>
+              Accept
+            </Button>
+            {dirty && <span className="muted small">Save or revert the harn.toml edits below first.</span>}
+          </Actions>
+        </Card>
+      )}
       <KnobsForm key={version} project={project} tomlDirty={dirty} onSaved={() => setVersion((v) => v + 1)} />
       <Card>
         <h2>
