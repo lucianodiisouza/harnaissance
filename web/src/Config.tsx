@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { api, useAgents, usePoll, type ApproverStatus } from "./api";
+import { api, useAgents, usePoll, type ApproverStatus, type SecretInfo, type SecretsList } from "./api";
+import { ago } from "./format";
 import { useDeploy } from "./Deploy";
 import { Actions, Button, Card, Choice, CodeBlock, ConfirmButton, Field, FieldError, Hint, Input, MoneyInput, Pill, Textarea } from "./ui";
 import "./Config.css";
@@ -56,6 +57,134 @@ approver = "jev"`}</CodeBlock>
         </div>
       )}
     </Card>
+  );
+}
+
+/** Environments and their secrets: names and ages only, values are write-only. */
+function EnvironmentsCard({ project }: { project: string }) {
+  const base = `/api/projects/${encodeURIComponent(project)}/secrets`;
+  const { data, reload } = usePoll<SecretsList>(base, 15000);
+  const [extra, setExtra] = useState<string[]>([]);
+  const [newEnv, setNewEnv] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  if (!data) return null;
+  const names = [...data.environments.map((e) => e.name), ...extra.filter((n) => !data.environments.some((e) => e.name === n))];
+  const run = async (fn: () => Promise<unknown>) => {
+    try {
+      await fn();
+      setError(null);
+      reload();
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+  return (
+    <Card>
+      <h2>
+        Environments <span className="muted">secrets for deploy and verify</span>
+      </h2>
+      <p className="muted small">
+        Secrets are stored outside the repo, in harn's home, and only deploy and verify receive them. A stored value is never
+        shown again: enter a new one to replace it.
+      </p>
+      {names.length === 0 && <p className="muted small">No environments yet.</p>}
+      {names.map((name) => (
+        <EnvironmentBlock
+          key={name}
+          base={base}
+          name={name}
+          secrets={data.environments.find((e) => e.name === name)?.secrets ?? []}
+          run={run}
+          onDropped={() => setExtra((x) => x.filter((n) => n !== name))}
+        />
+      ))}
+      <Actions start>
+        <Input
+          value={newEnv}
+          placeholder="new environment, e.g. staging"
+          onChange={(e) => setNewEnv(e.target.value)}
+        />
+        <Button
+          disabled={!newEnv.trim()}
+          onClick={() => {
+            const n = newEnv.trim();
+            if (!names.includes(n)) setExtra([...extra, n]);
+            setNewEnv("");
+          }}
+        >
+          Add environment
+        </Button>
+      </Actions>
+      {error && <FieldError>{error}</FieldError>}
+    </Card>
+  );
+}
+
+function EnvironmentBlock({
+  base,
+  name,
+  secrets,
+  run,
+  onDropped,
+}: {
+  base: string;
+  name: string;
+  secrets: SecretInfo[];
+  run: (fn: () => Promise<unknown>) => Promise<void>;
+  onDropped: () => void;
+}) {
+  const [secret, setSecret] = useState("");
+  const [value, setValue] = useState("");
+  const url = `${base}/${encodeURIComponent(name)}`;
+  const save = (n: string) =>
+    run(async () => {
+      await api("PUT", `${url}/${encodeURIComponent(n)}`, { value });
+      setSecret("");
+      setValue("");
+    });
+  return (
+    <div className="agent-list">
+      <p>
+        <code>{name}</code>
+      </p>
+      {secrets.map((s) => (
+        <div key={s.name} className="agent-item">
+          <code>{s.name}</code>
+          <span className="muted small">set {ago(s.setAt)}</span>
+          <Button variant="ghost" disabled={!value} onClick={() => save(s.name)}>
+            Replace with the value below
+          </Button>
+          <ConfirmButton
+            label="Remove"
+            question={`Remove ${s.name}?`}
+            onConfirm={() => run(() => api("DELETE", `${url}/${encodeURIComponent(s.name)}`))}
+          />
+        </div>
+      ))}
+      <Actions start>
+        <Input value={secret} placeholder="NAME" onChange={(e) => setSecret(e.target.value.toUpperCase())} />
+        <Input
+          type="password"
+          autoComplete="new-password"
+          value={value}
+          placeholder="value"
+          onChange={(e) => setValue(e.target.value)}
+        />
+        <Button variant="primary" disabled={!secret || !value} onClick={() => save(secret)}>
+          Set secret
+        </Button>
+        <ConfirmButton
+          label="Remove environment"
+          question={`Remove ${name} and its secrets?`}
+          onConfirm={() =>
+            run(async () => {
+              if (secrets.length > 0) await api("DELETE", url);
+              onDropped();
+            })
+          }
+        />
+      </Actions>
+    </div>
   );
 }
 
@@ -176,6 +305,7 @@ enabled = true                    # the reviewer reads the diff after the checks
 max_rounds = 1`}</CodeBlock>
       </Card>
       <ApproverCard project={project} />
+      <EnvironmentsCard project={project} />
       <Card>
         <h2>
           Deploy <span className="muted">[deploy] in harn.toml</span>
