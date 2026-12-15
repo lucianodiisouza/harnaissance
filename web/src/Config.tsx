@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, useAgents } from "./api";
+import { useDeploy } from "./Deploy";
 import { Actions, Button, Card, Choice, CodeBlock, ConfirmButton, Field, FieldError, Input, MoneyInput, Textarea } from "./ui";
 import "./Config.css";
 
@@ -10,6 +11,7 @@ export function ConfigPage({ project, onRemoved }: { project: string; onRemoved:
   const [saved, setSaved] = useState("");
   const [status, setStatus] = useState<{ ok: boolean; msg: string } | null>(null);
   const agents = useAgents(project);
+  const { deploy } = useDeploy(project, 15000);
   const [version, setVersion] = useState(0);
   useEffect(() => {
     api<{ text: string; proposedChecks?: { checks: string[]; fixes: string[] } | null }>("GET", url).then((r) => {
@@ -117,6 +119,31 @@ model = "sonnet"
 [review]
 enabled = true                    # the reviewer reads the diff after the checks
 max_rounds = 1`}</CodeBlock>
+      </Card>
+      <Card>
+        <h2>
+          Deploy <span className="muted">[deploy] in harn.toml</span>
+        </h2>
+        <p className="muted small">
+          {deploy?.configured ? (
+            <>
+              A deploy command is set and runs <b>{deploy.when === "auto" ? "automatically after each push" : "from the Deploy button on the Overview"}</b>
+              {deploy.held && ", and is held after a failure (Retry or Clear on the Overview)"}. Edit the section in harn.toml above.
+            </>
+          ) : (
+            <>
+              No <code>[deploy]</code> command, so merged code is not deployed by harn. Add one to deploy after a push:
+            </>
+          )}
+        </p>
+        {!deploy?.configured && (
+          <CodeBlock>{`[deploy]
+command = "fly deploy"            # run in the repo root
+when = "manual"                   # "auto": after each push; "manual": the Deploy button
+timeout_minutes = 10
+health_url = "https://app.example.com/health"   # optional, polled until 2xx
+rollback = "fly releases rollback"              # optional, run if the deploy fails`}</CodeBlock>
+        )}
       </Card>
       <Card>
         <h2>Remove project</h2>

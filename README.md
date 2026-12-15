@@ -201,6 +201,25 @@ Limits that keep it safe to leave running:
 
 The board shows an Autopilot chip on projects that have it, and whatever is holding the worker back.
 
+## Deploys
+
+A project can tell harn how to put merged code live. Without a `[deploy]` section nothing changes: harn never deploys.
+
+```toml
+[deploy]
+command = "fly deploy"                 # shell command, run in the repository root (or "ssh host ./deploy.sh")
+when = "manual"                        # "manual" (default): the Deploy button; "auto": after each successful push
+timeout_minutes = 10                   # the command and the health check get this long in total (default 10, at least 1)
+health_url = "https://app.example.com/health"   # optional: polled with `curl -fsS` until it answers 2xx
+rollback = "fly releases rollback"     # optional: shell command run when the deploy fails
+```
+
+- **`command`**: without it nothing deploys. Output goes to a log under `.harn/deploys/`.
+- **`when = "auto"`**: a deploy starts after a merged card is pushed (right after the merge when `push = "off"`; with `push = "manual"` it waits for the Push button). **`"manual"`**: the project Overview shows a Deploy button.
+- **`health_url`** needs `curl` on the PATH. **`rollback`** runs only when the deploy fails.
+- **One at a time, held after a failure.** A failed deploy holds the project: no deploy (auto or manual) starts until you press Retry or Clear on the Overview, which shows "Deploy failed" with the reason and the log. A push notification is sent.
+- **In the web app.** The Overview shows the latest deploy (running, succeeded or failed, when, its log); a Done card that triggered it shows the status and the log. Config explains the section.
+
 ## Running `harn serve` as a service
 
 ```sh

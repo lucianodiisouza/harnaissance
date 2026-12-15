@@ -392,3 +392,26 @@ export type ProjectOverview = {
 export async function addGroup(root: string, name: string | null, repos: string[]): Promise<{ id: string; name: string; projects: Project[] }> {
   return api("POST", "/api/groups", { root, name, repos });
 }
+
+/** How the last deploy ended (`GET /api/projects/:id/deploy`). */
+export type DeployLast = {
+  started: number;
+  ended: number;
+  ok: boolean;
+  reason: string | null;
+  rolledBack: boolean;
+  sha: string | null;
+  card: string | null;
+  log: string;
+};
+
+export type DeployState = {
+  configured: boolean;
+  when: "auto" | "manual";
+  running: boolean;
+  /** Set by a failed deploy; nothing deploys until Retry or Clear. */
+  held: boolean;
+  last: DeployLast | null;
+  /** The tail of the latest log (the overview's copy omits it). */
+  log?: string | null;
+};
