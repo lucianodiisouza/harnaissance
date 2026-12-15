@@ -86,6 +86,16 @@ pub struct App {
     /// Cloudflare Access's JWKS for `AuthMode::Proxy`, cached by team
     /// domain for [`CF_JWKS_TTL`] so every request does not refetch it.
     cf_jwks: Mutex<Option<CfJwks>>,
+    /// OIDC logins sent to the provider and not yet back, by `state`.
+    oidc_pending: Mutex<HashMap<String, OidcPending>>,
+}
+
+/// What `oidc_login` remembers until the provider redirects back.
+struct OidcPending {
+    verifier: String,
+    nonce: String,
+    /// Epoch ms, for `PENDING_LOGIN_TTL_MS`.
+    at: u64,
 }
 
 /// A cached Cloudflare Access JWKS, keyed by the team domain it came from.
@@ -285,6 +295,7 @@ impl App {
             login_attempts: Mutex::new(HashMap::new()),
             pending_logins: Mutex::new(HashMap::new()),
             cf_jwks: Mutex::new(None),
+            oidc_pending: Mutex::new(HashMap::new()),
         });
         let _ = app.this.set(Arc::downgrade(&app));
         app
@@ -1605,6 +1616,7 @@ impl App {
     ) -> (u16, Value, Vec<(String, String)>) {
         let mut headers = Vec::new();
         match self.route(method, url, body, &auth, &mut headers) {
+            Ok(v) if headers.iter().any(|(k, _)| k == "Location") => (302, v, headers),
             Ok(v) => (200, v, headers),
             Err(Fail(code, msg)) => {
                 if code >= 500 && code != 502 {
@@ -1637,12 +1649,16 @@ impl App {
         let settings = self.reg.settings()?;
         let open_route = matches!(
             seg.as_slice(),
-            ["api", "auth", "setup"] | ["api", "auth", "login"] | ["api", "auth", "login", "totp"]
+            ["api", "auth", "setup"]
+                | ["api", "auth", "login"]
+                | ["api", "auth", "login", "totp"]
+                | ["api", "auth", "oidc", "login"]
+                | ["api", "auth", "oidc", "callback"]
         ) || (matches!(
             seg.as_slice(),
             ["api", "auth", "totp", "enroll"] | ["api", "auth", "totp", "confirm"]
         ) && pending_id_in(body).is_some());
-        if settings.auth.mode == AuthMode::Password && !open_route {
+        if matches!(settings.auth.mode, AuthMode::Password | AuthMode::Oidc) && !open_route {
             // A valid bearer token is a full stand-in for a session: no
             // cookie, and (being non-cookie auth) no CSRF check either.
             let bearer_ok = auth.bearer.is_some_and(|t| {
@@ -1674,6 +1690,10 @@ impl App {
             (Post, ["api", "auth", "login"]) => self.auth_login(body, &settings, extra),
             (Post, ["api", "auth", "login", "totp"]) => {
                 self.auth_login_totp(body, &settings, extra)
+            }
+            (Get, ["api", "auth", "oidc", "login"]) => self.oidc_login(&settings, extra),
+            (Get, ["api", "auth", "oidc", "callback"]) => {
+                self.oidc_callback(query, &settings, extra)
             }
             (Post, ["api", "auth", "logout"]) => self.auth_logout(auth, extra),
             (Post, ["api", "auth", "totp", "enroll"]) => self.totp_enroll(body),
@@ -2119,6 +2139,80 @@ impl App {
             ),
         ));
         json!({ "ok": true, "csrf": csrf, "username": username })
+    }
+
+    /// Starts an OIDC login: remembers a fresh state, nonce and PKCE
+    /// verifier, and redirects (302) to the provider.
+    fn oidc_login(&self, settings: &Settings, extra: &mut Vec<(String, String)>) -> Reply {
+        if settings.auth.mode != AuthMode::Oidc {
+            return Err(not_found());
+        }
+        let cfg = &settings.auth.oidc;
+        let d = crate::oidc::discover(&cfg.issuer)
+            .map_err(|e| Fail(502, format!("OIDC discovery failed: {e:#}")))?;
+        let (state, nonce, verifier) = (
+            crate::auth::random_token(),
+            crate::auth::random_token(),
+            crate::auth::random_token(),
+        );
+        let now = crate::runlog::now_ms() as u64;
+        let url = crate::oidc::authorization_url(
+            &d,
+            cfg,
+            &state,
+            &nonce,
+            &crate::oidc::pkce_challenge(&verifier),
+        );
+        {
+            let mut pending = self.oidc_pending.lock().unwrap();
+            pending.retain(|_, p| now.saturating_sub(p.at) < PENDING_LOGIN_TTL_MS);
+            pending.insert(
+                state,
+                OidcPending {
+                    verifier,
+                    nonce,
+                    at: now,
+                },
+            );
+        }
+        extra.push(("Location".into(), url));
+        Ok(json!({ "ok": true }))
+    }
+
+    /// The provider's redirect back: exchanges the code, validates the ID
+    /// token, checks the allowlist, and issues a session.
+    fn oidc_callback(
+        &self,
+        query: &str,
+        settings: &Settings,
+        extra: &mut Vec<(String, String)>,
+    ) -> Reply {
+        if settings.auth.mode != AuthMode::Oidc {
+            return Err(not_found());
+        }
+        let cfg = &settings.auth.oidc;
+        if let Some(err) = query_param(query, "error") {
+            return Err(Fail(401, format!("the provider refused the login: {err}")));
+        }
+        let now = crate::runlog::now_ms() as u64;
+        let pending = query_param(query, "state")
+            .and_then(|s| self.oidc_pending.lock().unwrap().remove(&s))
+            .filter(|p| now.saturating_sub(p.at) < PENDING_LOGIN_TTL_MS)
+            .ok_or_else(|| Fail(401, "unknown or expired login state".into()))?;
+        let code = query_param(query, "code").ok_or_else(|| bad("missing code"))?;
+        let fail = |e: anyhow::Error| Fail(401, format!("OIDC login failed: {e:#}"));
+        let secret = crate::oidc::client_secret(cfg).map_err(|e| Fail(500, format!("{e:#}")))?;
+        let d = crate::oidc::discover(&cfg.issuer).map_err(fail)?;
+        let jwt =
+            crate::oidc::exchange_code(&d, cfg, &secret, &code, &pending.verifier).map_err(fail)?;
+        let jwks = crate::oidc::fetch_jwks(&d).map_err(fail)?;
+        let who =
+            crate::oidc::verify_id_token(&jwt, &jwks, &cfg.issuer, &cfg.client_id, &pending.nonce)
+                .map_err(fail)?;
+        if !crate::oidc::is_allowed(&who.email, cfg) {
+            return Err(Fail(403, format!("{} is not allowed to log in", who.email)));
+        }
+        Ok(self.issue_session(who.email, settings, now, extra))
     }
 
     fn auth_login(
@@ -4000,8 +4094,10 @@ pub fn serve(
             "harn serve: ** INSECURE: no authentication, listening on {bound} (not loopback) **"
         );
     }
-    if app.reg.settings()?.auth.mode == AuthMode::Password
-        && crate::auth::load_admin(app.reg.home())?.is_none()
+    if matches!(
+        app.reg.settings()?.auth.mode,
+        AuthMode::Password | AuthMode::Oidc
+    ) && crate::auth::load_admin(app.reg.home())?.is_none()
     {
         let token = crate::auth::create_setup_token(app.reg.home())?;
         eprintln!(
@@ -4410,6 +4506,131 @@ mod tests {
             },
             ..crate::projects::Settings::default()
         }
+    }
+
+    /// An app in `Oidc` mode against a fake provider, plus the provider.
+    fn oidc_app(emails: &[&str]) -> (tempfile::TempDir, Arc<App>, crate::oidc::support::Fake) {
+        let (home, app) = test_app();
+        let fake = crate::oidc::support::fake();
+        let secret = home.path().join("secret");
+        std::fs::write(&secret, "s3cret\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        app.reg
+            .save_settings(&crate::projects::Settings {
+                auth: crate::projects::AuthSettings {
+                    mode: AuthMode::Oidc,
+                    oidc: crate::projects::OidcSettings {
+                        issuer: fake.base.clone(),
+                        client_id: "cid".into(),
+                        client_secret_file: Some(secret.display().to_string()),
+                        redirect_url: "http://harn.test/api/auth/oidc/callback".into(),
+                        allowed_emails: emails.iter().map(|s| s.to_string()).collect(),
+                        ..Default::default()
+                    },
+                    ..crate::projects::AuthSettings::default()
+                },
+                ..crate::projects::Settings::default()
+            })
+            .unwrap();
+        (home, app, fake)
+    }
+
+    /// Runs login then callback; the fake signs `claims` (with the real
+    /// nonce filled in unless `claims` already has one).
+    fn oidc_round(
+        app: &App,
+        fake: &crate::oidc::support::Fake,
+        mut claims: Value,
+    ) -> (u16, Value, Vec<(String, String)>) {
+        let (code, _, headers) =
+            app.handle_authed(&Method::Get, "/api/auth/oidc/login", "", Auth::default());
+        assert_eq!(code, 302);
+        let loc = &headers.iter().find(|(k, _)| k == "Location").unwrap().1;
+        let query = loc.split_once('?').unwrap().1;
+        let nonce = query_param(query, "nonce").unwrap();
+        let state = query_param(query, "state").unwrap();
+        assert_eq!(query_param(query, "code_challenge_method").unwrap(), "S256");
+        if claims.get("nonce").is_none() {
+            claims["nonce"] = json!(nonce);
+        }
+        *fake.claims.lock().unwrap() = claims;
+        let (code, v, h) = app.handle_authed(
+            &Method::Get,
+            &format!("/api/auth/oidc/callback?code=abc&state={state}"),
+            "",
+            Auth::default(),
+        );
+        assert_eq!(
+            crate::oidc::pkce_challenge(&fake.verifier.lock().unwrap()),
+            query_param(query, "code_challenge").unwrap()
+        );
+        (code, v, h)
+    }
+
+    fn id_claims(fake: &crate::oidc::support::Fake, email: &str) -> Value {
+        json!({ "iss": fake.base, "aud": "cid", "exp": 9_999_999_999u64, "email": email })
+    }
+
+    #[test]
+    fn oidc_login_with_an_allowed_email_issues_a_session() {
+        let (_home, app, fake) = oidc_app(&["alice@example.com"]);
+        let (code, v, headers) = oidc_round(&app, &fake, id_claims(&fake, "alice@example.com"));
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["username"], "alice@example.com");
+        assert!(headers.iter().any(|(k, _)| k == "Set-Cookie"));
+        assert_eq!(app.sessions.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn oidc_login_outside_the_allowlist_is_a_403_without_a_session() {
+        let (_home, app, fake) = oidc_app(&["alice@example.com"]);
+        let (code, v, headers) = oidc_round(&app, &fake, id_claims(&fake, "mallory@evil.com"));
+        assert_eq!(code, 403);
+        assert!(v["error"].as_str().unwrap().contains("mallory@evil.com"));
+        assert!(!headers.iter().any(|(k, _)| k == "Set-Cookie"));
+        assert!(app.sessions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn oidc_rejects_the_wrong_issuer_or_audience() {
+        let (_home, app, fake) = oidc_app(&["alice@example.com"]);
+        let mut bad_iss = id_claims(&fake, "alice@example.com");
+        bad_iss["iss"] = json!("http://evil.example");
+        assert_eq!(oidc_round(&app, &fake, bad_iss).0, 401);
+        let mut bad_aud = id_claims(&fake, "alice@example.com");
+        bad_aud["aud"] = json!("someone-else");
+        assert_eq!(oidc_round(&app, &fake, bad_aud).0, 401);
+        assert!(app.sessions.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn oidc_callback_needs_a_state_from_a_login_and_uses_it_once() {
+        let (_home, app, _fake) = oidc_app(&["alice@example.com"]);
+        let (code, _, _) = app.handle_authed(
+            &Method::Get,
+            "/api/auth/oidc/callback?code=abc&state=forged",
+            "",
+            Auth::default(),
+        );
+        assert_eq!(code, 401);
+    }
+
+    #[test]
+    fn oidc_mode_still_gates_the_api_and_keeps_password_login_open() {
+        let (_home, app, _fake) = oidc_app(&[]);
+        let (code, _, _) = app.handle_authed(&Method::Get, "/api/projects", "", Auth::default());
+        assert_eq!(code, 401);
+        let (code, _, _) = app.handle_authed(
+            &Method::Post,
+            "/api/auth/login",
+            r#"{"username":"x","password":"y"}"#,
+            Auth::default(),
+        );
+        assert_eq!(code, 401, "reaches the password check, not the gate");
     }
 
     #[test]

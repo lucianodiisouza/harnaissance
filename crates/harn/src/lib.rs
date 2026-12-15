@@ -19,6 +19,7 @@ pub mod inbox;
 pub mod index;
 pub mod inspect;
 pub mod land;
+pub mod oidc;
 pub mod planner;
 pub mod power;
 pub mod projects;

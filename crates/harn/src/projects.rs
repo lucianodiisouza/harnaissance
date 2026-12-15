@@ -91,6 +91,32 @@ pub enum AuthMode {
     /// Access) in front of `harn serve`: an identity header is accepted
     /// only from a trusted proxy IP, per [`ProxySettings`].
     Proxy,
+    /// Login through an OpenID Connect identity provider (Google,
+    /// Authentik, Keycloak, ...), per [`OidcSettings`]. The password login
+    /// stays available alongside it as the break-glass admin path.
+    Oidc,
+}
+
+/// Config for `AuthMode::Oidc`. The client secret is never stored here:
+/// it is read from the environment variable or the 0600 file named below.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OidcSettings {
+    /// The provider's issuer URL; `/.well-known/openid-configuration` is
+    /// fetched from it.
+    pub issuer: String,
+    pub client_id: String,
+    /// Name of an environment variable holding the client secret.
+    pub client_secret_env: Option<String>,
+    /// Path of a file (mode 0600) holding the client secret.
+    pub client_secret_file: Option<String>,
+    /// Where the provider sends the browser back: this server's public
+    /// `/api/auth/oidc/callback` URL.
+    pub redirect_url: String,
+    /// Exact email addresses allowed to log in.
+    pub allowed_emails: Vec<String>,
+    /// Email domains (`example.com`) whose every address may log in.
+    pub allowed_domains: Vec<String>,
 }
 
 /// Config for `AuthMode::Proxy`: which header carries the authenticated
@@ -137,6 +163,8 @@ pub struct AuthSettings {
     pub session_hours: u64,
     /// Config for `AuthMode::Proxy`.
     pub proxy: ProxySettings,
+    /// Config for `AuthMode::Oidc`.
+    pub oidc: OidcSettings,
 }
 
 impl Default for AuthSettings {
@@ -146,6 +174,7 @@ impl Default for AuthSettings {
             require_totp: false,
             session_hours: 24 * 7,
             proxy: ProxySettings::default(),
+            oidc: OidcSettings::default(),
         }
     }
 }
@@ -574,7 +603,7 @@ impl Registry {
             }
             Backend::Postgres(client) => {
                 let row = client.lock().unwrap().query_opt(
-                    "SELECT max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings \
+                    "SELECT max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings, oidc_settings \
                      FROM settings WHERE id = 1",
                     &[],
                 )?;
@@ -586,11 +615,13 @@ impl Registry {
                             mode: match r.get::<_, String>(2).as_str() {
                                 "password" => AuthMode::Password,
                                 "proxy" => AuthMode::Proxy,
+                                "oidc" => AuthMode::Oidc,
                                 _ => AuthMode::Off,
                             },
                             require_totp: r.get(3),
                             session_hours: r.get::<_, i64>(4) as u64,
                             proxy: serde_json::from_str(&r.get::<_, String>(5)).unwrap_or_default(),
+                            oidc: serde_json::from_str(&r.get::<_, String>(6)).unwrap_or_default(),
                         },
                     },
                     None => Settings::default(),
@@ -618,13 +649,15 @@ impl Registry {
                     AuthMode::Off => "off",
                     AuthMode::Password => "password",
                     AuthMode::Proxy => "proxy",
+                    AuthMode::Oidc => "oidc",
                 };
                 let proxy = serde_json::to_string(&s.auth.proxy)?;
+                let oidc = serde_json::to_string(&s.auth.oidc)?;
                 client.lock().unwrap().execute(
-                    "INSERT INTO settings (id, max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings) \
-                     VALUES (1, $1, $2, $3, $4, $5, $6) \
+                    "INSERT INTO settings (id, max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings, oidc_settings) \
+                     VALUES (1, $1, $2, $3, $4, $5, $6, $7) \
                      ON CONFLICT (id) DO UPDATE SET max_parallel = $1, daily_budget_usd = $2, \
-                     auth_mode = $3, require_totp = $4, session_hours = $5, proxy_settings = $6",
+                     auth_mode = $3, require_totp = $4, session_hours = $5, proxy_settings = $6, oidc_settings = $7",
                     &[
                         &(s.max_parallel as i32),
                         &s.daily_budget_usd,
@@ -632,6 +665,7 @@ impl Registry {
                         &s.auth.require_totp,
                         &(s.auth.session_hours as i64),
                         &proxy,
+                        &oidc,
                     ],
                 )?;
                 Ok(())
