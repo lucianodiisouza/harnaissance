@@ -47,6 +47,8 @@ pub struct Config {
     pub env: Option<EnvConfig>,
     /// Where the project brief lives, relative to the repository.
     pub brief: String,
+    /// An issue tracker to import cards from. Absent means disabled.
+    pub tracker: Option<Tracker>,
     /// The role this run plays, set by [`Config::for_agent`]; not read from the file.
     #[serde(skip)]
     pub role: Option<Role>,
@@ -331,6 +333,28 @@ impl Default for Deploy {
     }
 }
 
+/// `[tracker]`: import issues from an existing tracker into Backlog and
+/// report back when a card lands. Linear is the only kind so far.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tracker {
+    pub kind: String,
+    /// The team key, such as `ENG`.
+    pub team: String,
+    /// Only issues in this project (by name).
+    #[serde(default)]
+    pub project: Option<String>,
+    /// Only issues with this label.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// Move the issue to the done state when its card lands.
+    #[serde(default)]
+    pub done: bool,
+    /// The name of the done state; the team's first completed state if unset.
+    #[serde(default)]
+    pub done_state: Option<String>,
+}
+
 /// A card prefix: empty, or up to 10 letters and digits starting with a letter.
 pub fn valid_prefix(p: &str) -> bool {
     p.is_empty()
@@ -587,6 +611,7 @@ impl Default for Config {
             deploy: Deploy::default(),
             env: None,
             brief: "docs/brief.md".into(),
+            tracker: None,
             role: None,
             local_allow: BTreeMap::new(),
         }
@@ -647,6 +672,14 @@ impl Config {
             config.deploy.timeout_minutes >= 1,
             "deploy.timeout_minutes must be at least 1"
         );
+        if let Some(t) = &config.tracker {
+            anyhow::ensure!(
+                t.kind == "linear",
+                "tracker.kind \"{}\" is not supported; only \"linear\" is",
+                t.kind
+            );
+            anyhow::ensure!(!t.team.trim().is_empty(), "tracker.team cannot be empty");
+        }
         anyhow::ensure!(
             config.max_cost_usd >= 0.0,
             "max_cost_usd cannot be negative"

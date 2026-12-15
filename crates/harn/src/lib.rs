@@ -46,6 +46,7 @@ pub mod service;
 pub mod sidebar;
 pub mod slug;
 pub mod start;
+pub mod tracker;
 pub mod update;
 pub mod verify;
 pub mod versions;
