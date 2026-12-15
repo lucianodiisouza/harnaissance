@@ -293,8 +293,15 @@ pub fn run_observed(
         log.hide(c.provider_env.0.values());
     }
     if let Some(env) = &cfg.env {
-        let started = container::available()
-            .and_then(|()| container::start(env, &container::name_for(&wt.branch), &wt.path));
+        let started = container::available().and_then(|()| {
+            container::start(
+                env,
+                &container::project_key(&root),
+                &wt.branch,
+                &container::name_for(&wt.branch),
+                &wt.path,
+            )
+        });
         match started {
             Ok(c) => {
                 agent_cfg.container = Some(c.clone());

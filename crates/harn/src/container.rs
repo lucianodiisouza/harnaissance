@@ -10,11 +10,82 @@ use anyhow::{bail, Context, Result};
 use crate::config::EnvConfig;
 
 /// A running container for one card.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Container {
     pub name: String,
     /// Where commands run inside the container (the worktree path).
     pub workdir: PathBuf,
+    /// The card's compose project (its services), when `[env] services` is set.
+    pub compose: Option<Compose>,
+}
+
+/// A card's compose project: its own network and ports.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Compose {
+    pub project: String,
+    pub file: PathBuf,
+}
+
+/// Label on every card container, valued with the container's name, so the
+/// server can find leftovers after a restart.
+pub const CARD_LABEL: &str = "harn.card";
+/// Label holding the card's compose project, if it has one.
+pub const COMPOSE_LABEL: &str = "harn.compose";
+
+fn safe(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+/// The project key used in docker names: the repository folder's name.
+pub fn project_key(repo: &Path) -> String {
+    safe(
+        &repo
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    )
+}
+
+/// The compose project of a card: `harn-<project>-<slug>`.
+pub fn compose_project(project: &str, branch: &str) -> String {
+    let slug = branch.strip_prefix("harn/").unwrap_or(branch);
+    format!("harn-{}-{}", safe(project), safe(slug))
+}
+
+/// The cache volume for one cache dir of a project (shared by its cards).
+pub fn cache_volume(project: &str, dir: &str) -> String {
+    format!(
+        "harn-cache-{}-{}",
+        safe(project),
+        safe(dir.trim_matches('/'))
+    )
+}
+
+/// `docker compose -p <project> [-f <file>] <rest...>`, without `docker`.
+pub fn compose_args(project: &str, file: Option<&Path>, rest: &[&str]) -> Vec<String> {
+    let mut a: Vec<String> = vec!["compose".into(), "-p".into(), project.into()];
+    if let Some(f) = file {
+        a.extend(["-f".into(), f.display().to_string()]);
+    }
+    a.extend(rest.iter().map(|s| s.to_string()));
+    a
+}
+
+fn quiet(args: &[String]) {
+    let _ = Command::new("docker")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 /// Ok when the `docker` CLI can reach a daemon, else why not.
@@ -44,22 +115,79 @@ pub fn name_for(branch: &str) -> String {
 
 /// Starts the card's container (replacing a leftover one of the same name,
 /// as after a usage-limit pause) with `workdir` mounted at the same path.
-pub fn start(env: &EnvConfig, name: &str, workdir: &Path) -> Result<Container> {
-    let _ = Command::new("docker")
-        .args(["rm", "-f", name])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+/// With `[env] services`, the card's compose project comes up first and the
+/// container joins its network; `[env] cache` dirs get the project's shared
+/// cache volumes.
+pub fn start(
+    env: &EnvConfig,
+    project: &str,
+    branch: &str,
+    name: &str,
+    workdir: &Path,
+) -> Result<Container> {
+    quiet(&["rm".into(), "-f".into(), name.into()]);
+    let compose = match &env.services {
+        Some(f) => {
+            let c = Compose {
+                project: compose_project(project, branch),
+                file: workdir.join(f),
+            };
+            let up = compose_args(&c.project, Some(&c.file), &["up", "-d", "--wait"]);
+            let out = Command::new("docker")
+                .args(&up)
+                .stdin(Stdio::null())
+                .output()
+                .context("failed to start `docker`; is it installed and on PATH?")?;
+            if !out.status.success() {
+                quiet(&compose_args(&c.project, Some(&c.file), &["down", "-v"]));
+                bail!(
+                    "could not start services from `{f}`: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Some(c)
+        }
+        None => None,
+    };
     let wd = workdir.display().to_string();
+    let mut run: Vec<String> = vec![
+        "run".into(),
+        "-d".into(),
+        "--name".into(),
+        name.into(),
+        "--label".into(),
+        format!("{CARD_LABEL}={name}"),
+    ];
+    if let Some(c) = &compose {
+        run.extend([
+            "--label".into(),
+            format!("{COMPOSE_LABEL}={}", c.project),
+            "--network".into(),
+            format!("{}_default", c.project),
+        ]);
+    }
+    run.extend(["-v".into(), format!("{wd}:{wd}")]);
+    for dir in &env.cache {
+        let vol = cache_volume(project, dir);
+        quiet(&["volume".into(), "create".into(), vol.clone()]);
+        run.extend(["-v".into(), format!("{vol}:{dir}")]);
+    }
+    run.extend([
+        "-w".into(),
+        wd,
+        env.image.clone(),
+        "sleep".into(),
+        "infinity".into(),
+    ]);
     let out = Command::new("docker")
-        .args(["run", "-d", "--name", name, "-v"])
-        .arg(format!("{wd}:{wd}"))
-        .args(["-w", &wd, &env.image, "sleep", "infinity"])
+        .args(&run)
         .stdin(Stdio::null())
         .output()
         .context("failed to start `docker`; is it installed and on PATH?")?;
     if !out.status.success() {
+        if let Some(c) = &compose {
+            quiet(&compose_args(&c.project, Some(&c.file), &["down", "-v"]));
+        }
         bail!(
             "could not start container from `{}`: {}",
             env.image,
@@ -69,6 +197,7 @@ pub fn start(env: &EnvConfig, name: &str, workdir: &Path) -> Result<Container> {
     Ok(Container {
         name: name.to_string(),
         workdir: workdir.to_path_buf(),
+        compose,
     })
 }
 
@@ -90,14 +219,91 @@ pub fn exec_args(
     a
 }
 
-/// Removes the container, running or not. Errors are ignored: it may be gone.
+/// Removes the container, running or not, and its compose project with its
+/// volumes. Errors are ignored: they may be gone. The shared cache volumes
+/// stay.
 pub fn stop(c: &Container) {
-    let _ = Command::new("docker")
-        .args(["rm", "-f", &c.name])
+    quiet(&["rm".into(), "-f".into(), c.name.clone()]);
+    if let Some(cp) = &c.compose {
+        quiet(&compose_args(&cp.project, Some(&cp.file), &["down", "-v"]));
+    }
+}
+
+/// Removes a card's container and compose project by name, as when the card
+/// lands or is discarded (no [`Container`] at hand).
+pub fn remove_card(project: &str, branch: &str) {
+    quiet(&["rm".into(), "-f".into(), name_for(branch)]);
+    quiet(&compose_args(
+        &compose_project(project, branch),
+        None,
+        &["down", "-v"],
+    ));
+}
+
+/// `(container name, compose project)` of every container labelled as a
+/// card's. Empty when docker is unavailable.
+pub fn labelled() -> Vec<(String, String)> {
+    let fmt = format!("{{{{.Label \"{CARD_LABEL}\"}}}}\t{{{{.Label \"{COMPOSE_LABEL}\"}}}}");
+    let Ok(out) = Command::new("docker")
+        .args(["ps", "-a", "--filter"])
+        .arg(format!("label={CARD_LABEL}"))
+        .args(["--format", &fmt])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_labelled(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_labelled(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let (name, compose) = l.split_once('\t').unwrap_or((l, ""));
+            let name = name.trim();
+            (!name.is_empty()).then(|| (name.to_string(), compose.trim().to_string()))
+        })
+        .collect()
+}
+
+/// Removes a labelled container found by [`labelled`] and its compose project.
+pub fn remove_labelled(name: &str, compose: &str) {
+    quiet(&["rm".into(), "-f".into(), name.into()]);
+    if !compose.is_empty() {
+        quiet(&compose_args(compose, None, &["down", "-v"]));
+    }
+}
+
+/// Parses `docker ps -a -s --format '{{.Names}}\t{{.Size}}'` into the bytes
+/// each container writes (the part before `(virtual ...)`).
+pub fn parse_ps_sizes(text: &str) -> Vec<(String, u64)> {
+    text.lines()
+        .filter_map(|l| {
+            let (name, size) = l.split_once('\t')?;
+            let first = size.split('(').next()?.trim();
+            Some((name.trim().to_string(), parse_size(first)?))
+        })
+        .collect()
+}
+
+/// `"1.5MB"` -> bytes (docker uses decimal units).
+pub fn parse_size(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let at = s.find(|c: char| c.is_ascii_alphabetic())?;
+    let n: f64 = s[..at].trim().parse().ok()?;
+    let mult: f64 = match s[at..].to_ascii_lowercase().as_str() {
+        "b" => 1.0,
+        "kb" => 1e3,
+        "mb" => 1e6,
+        "gb" => 1e9,
+        "tb" => 1e12,
+        _ => return None,
+    };
+    Some((n * mult) as u64)
 }
 
 #[cfg(test)]
@@ -109,6 +315,7 @@ mod tests {
         let c = Container {
             name: "harn-x".into(),
             workdir: "/w/x".into(),
+            compose: None,
         };
         let a = exec_args(
             &c,
@@ -125,5 +332,57 @@ mod tests {
     #[test]
     fn names_are_docker_safe() {
         assert_eq!(name_for("harn/my task"), "harn-harn-my-task");
+    }
+
+    #[test]
+    fn compose_args_name_the_project_and_file() {
+        assert_eq!(
+            compose_args(
+                "harn-app-fix",
+                Some(Path::new("/w/c.yml")),
+                &["up", "-d", "--wait"]
+            ),
+            [
+                "compose",
+                "-p",
+                "harn-app-fix",
+                "-f",
+                "/w/c.yml",
+                "up",
+                "-d",
+                "--wait"
+            ]
+        );
+        assert_eq!(
+            compose_args("p", None, &["down", "-v"]),
+            ["compose", "-p", "p", "down", "-v"]
+        );
+        assert_eq!(
+            compose_project("My App", "harn/Fix It"),
+            "harn-my-app-fix-it"
+        );
+        assert_eq!(
+            cache_volume("app", "/root/.cache"),
+            "harn-cache-app-root--cache"
+        );
+    }
+
+    #[test]
+    fn sizes_parse_from_docker_ps() {
+        assert_eq!(parse_size("1.5MB"), Some(1_500_000));
+        assert_eq!(parse_size("0B"), Some(0));
+        assert_eq!(parse_size("junk"), None);
+        let t = "harn-a\t2kB (virtual 120MB)\nharn-b\t0B (virtual 1GB)\nbad line\n";
+        assert_eq!(
+            parse_ps_sizes(t),
+            [("harn-a".to_string(), 2000), ("harn-b".to_string(), 0)]
+        );
+        assert_eq!(
+            parse_labelled("harn-a\tharn-p-a\nharn-b\t\n"),
+            [
+                ("harn-a".to_string(), "harn-p-a".to_string()),
+                ("harn-b".to_string(), String::new())
+            ]
+        );
     }
 }
