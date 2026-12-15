@@ -53,6 +53,18 @@ export type EvalCase = {
   log: string;
   turns?: number;
   cards?: number;
+  route?: string;
+};
+
+export type RouteStat = {
+  route: string;
+  kind: string;
+  runs: number;
+  first_attempt_pass_rate: number;
+  avg_attempts: number;
+  avg_review_rounds: number;
+  avg_cost_usd: number;
+  avg_duration_ms: number;
 };
 
 export type EvalRegression = { name: string; reasons: string[] };

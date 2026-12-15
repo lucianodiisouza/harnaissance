@@ -1,4 +1,4 @@
-import { usePoll, totalTokens, type EvalRun } from "./api";
+import { usePoll, totalTokens, type EvalRun, type RouteStat } from "./api";
 import { ago, duration, tokens, usd } from "./format";
 import { Status } from "./Status";
 import { Card, Empty, Pill } from "./ui";
@@ -12,15 +12,69 @@ const totals = (e: EvalRun) => ({
   turns: e.cases.reduce((s, c) => s + (c.turns ?? 0), 0),
 });
 
+function Routes({ project }: { project: string }) {
+  const { data, error } = usePoll<RouteStat[]>(`/api/projects/${project}/routes`, 4000);
+  return (
+    <Card>
+      <h2>Routes</h2>
+      {!data ? (
+        <p className="muted">{error ?? "Loading…"}</p>
+      ) : data.length === 0 ? (
+        <p className="muted">No runs with a recorded route yet.</p>
+      ) : (
+        <table>
+          <thead>
+            <tr>
+              <th>Kind</th>
+              <th>Route</th>
+              <th className="num">Runs</th>
+              <th className="num">First-attempt pass</th>
+              <th className="num">Attempts</th>
+              <th className="num">Review rounds</th>
+              <th className="num">Cost</th>
+              <th className="num">Time</th>
+            </tr>
+          </thead>
+          <tbody>
+            {data.map((r) => (
+              <tr key={`${r.kind}/${r.route}`}>
+                <td>{r.kind}</td>
+                <td>
+                  <code>{r.route}</code>
+                </td>
+                <td className="num">{r.runs}</td>
+                <td className="num">{Math.round(r.first_attempt_pass_rate * 100)}%</td>
+                <td className="num">{r.avg_attempts.toFixed(1)}</td>
+                <td className="num">{r.avg_review_rounds.toFixed(1)}</td>
+                <td className="num">{usd(r.avg_cost_usd)}</td>
+                <td className="num">{duration(r.avg_duration_ms)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </Card>
+  );
+}
+
 export function Evals({ project }: { project: string }) {
   const p = encodeURIComponent(project);
   const { data, error } = usePoll<EvalRun[]>(`/api/projects/${p}/evals`, 4000);
-  if (!data) return <p className="muted">{error ?? "Loading…"}</p>;
+  if (!data)
+    return (
+      <>
+        <Routes project={p} />
+        <p className="muted">{error ?? "Loading…"}</p>
+      </>
+    );
   if (data.length === 0)
     return (
-      <Empty card>
-        No evals for this project. Run <code>harn eval</code> in it to measure attempts, tokens and cost over a fixed suite.
-      </Empty>
+      <>
+        <Routes project={p} />
+        <Empty card>
+          No evals for this project. Run <code>harn eval</code> in it to measure attempts, tokens and cost over a fixed suite.
+        </Empty>
+      </>
     );
 
   const suites = new Map<string, EvalRun[]>();
@@ -28,6 +82,7 @@ export function Evals({ project }: { project: string }) {
 
   return (
     <>
+      <Routes project={p} />
       {[...suites].map(([suite, runs]) => (
         <Card key={suite}>
           <h2>
@@ -106,6 +161,7 @@ export function Evals({ project }: { project: string }) {
                     >
                       <td>
                         <code>{c.name}</code>{" "}
+                        {c.route && <span className="muted">{c.route}</span>}{" "}
                         {reasons && (
                           <Pill tone="bad" title={reasons.join(", ")}>
                             Regression
