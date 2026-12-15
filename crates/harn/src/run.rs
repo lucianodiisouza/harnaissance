@@ -398,7 +398,8 @@ pub fn run_observed(
             cfg.max_attempts, cfg.agent.command
         );
         let approver_log = std::env::temp_dir().join(format!(
-            "harn-approver-{}-{attempt}.jsonl",
+            "harn-approver-{}-{}-{attempt}.jsonl",
+            std::process::id(),
             log.path
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
