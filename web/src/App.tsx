@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useCallback, type ReactNode } from "react";
-import { api, usePoll, type Group, type Project, type ServerInfo, type ServerStatus } from "./api";
+import { api, hasCsrf, loadCsrf, usePoll, type Group, type Project, type ServerInfo, type ServerStatus } from "./api";
 import { Board } from "./Board";
 import { Run } from "./Run";
 import { Evals } from "./Evals";
@@ -75,6 +75,10 @@ export function App() {
     }
     lastReview.current = Object.fromEntries(projects.data.map((p) => [p.id, p.counts.review]));
   }, [projects.data]);
+  const loaded = !!projects.data;
+  useEffect(() => {
+    if (loaded && !hasCsrf()) loadCsrf().catch(() => {});
+  }, [loaded]);
   if (projects.error?.includes("401") && !projects.data) return <Login onDone={projects.reload} />;
   const list = projects.data ?? [];
   const current = list.find((p) => p.id === route.project);

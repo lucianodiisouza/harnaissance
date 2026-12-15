@@ -16,12 +16,14 @@ export function Login({ onDone }: { onDone: () => void }) {
   const [pending, setPending] = useState<string | null>(null);
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  // A failed redirect sign-in comes back as /?loginError=…
+  const [error, setError] = useState<string | null>(() => new URLSearchParams(window.location.search).get("loginError"));
 
   useEffect(() => {
+    // The password form works without this; a failure just hides the other buttons.
     api<AuthProviders>("GET", "/api/auth/providers")
       .then(setProviders)
-      .catch((e) => setError((e as Error).message));
+      .catch(() => {});
   }, []);
 
   const run = async (f: () => Promise<void>) => {
@@ -96,7 +98,7 @@ export function Login({ onDone }: { onDone: () => void }) {
         )}
         {error && <FieldError>{error}</FieldError>}
         <Actions>
-          <Button type="submit" variant="primary" disabled={busy || !providers}>
+          <Button type="submit" variant="primary" disabled={busy}>
             Sign in
           </Button>
         </Actions>

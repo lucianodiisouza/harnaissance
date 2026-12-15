@@ -231,6 +231,14 @@ export function setCsrf(token: string) {
   sessionStorage.setItem("harn.csrf", token);
 }
 
+export const hasCsrf = () => csrf !== "";
+
+/** After a redirect sign-in (SSO, GitHub) the token is not in hand: ask the server for this session's. */
+export async function loadCsrf() {
+  const r = await fetch("/api/auth/session");
+  if (r.ok) setCsrf(((await r.json()) as { csrf: string }).csrf);
+}
+
 /** Calls the harn serve API; throws the server's error message on failure. */
 export async function api<T = unknown>(method: string, url: string, body?: unknown): Promise<T> {
   const headers: Record<string, string> = {};

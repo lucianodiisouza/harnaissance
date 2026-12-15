@@ -1742,6 +1742,7 @@ impl App {
 
         match (method, seg.as_slice()) {
             (Get, ["api", "auth", "providers"]) => self.auth_providers(&settings),
+            (Get, ["api", "auth", "session"]) => self.auth_session(auth),
             (Post, ["api", "auth", "setup"]) => self.auth_setup(body),
             (Post, ["api", "auth", "login"]) => self.auth_login(body, &settings, extra),
             (Post, ["api", "auth", "login", "totp"]) => {
@@ -2147,6 +2148,17 @@ impl App {
             "github": github,
             "oidc": oidc,
         }))
+    }
+
+    /// The CSRF token of the caller's own session (behind the login gate), so
+    /// the app can read it after a redirect-based sign-in (SSO, GitHub).
+    fn auth_session(&self, auth: &Auth) -> Reply {
+        let session = auth
+            .cookie
+            .and_then(|c| cookie_value(c, "harn_session"))
+            .and_then(|id| self.valid_session(&id))
+            .ok_or_else(not_found)?;
+        Ok(json!({ "csrf": session.csrf }))
     }
 
     fn auth_setup(&self, body: &str) -> Reply {
@@ -4030,12 +4042,14 @@ fn respond(app: &App, bound: &SocketAddr, web: Option<&Path>, mut req: Request) 
         // app), so the reply must be a redirect back into the app, not a
         // JSON body: a 302 to "/" carrying the session cookie on success,
         // or to "/" with an error message to show on failure.
-        if url.starts_with("/api/auth/github/callback") {
-            let location = if code == 200 {
+        if url.starts_with("/api/auth/github/callback")
+            || url.starts_with("/api/auth/oidc/callback")
+        {
+            let location = if code == 200 || code == 302 {
                 "/".to_string()
             } else {
                 let msg = value["error"].as_str().unwrap_or("sign-in failed");
-                format!("/?githubError={}", github::urlencode(msg))
+                format!("/?loginError={}", github::urlencode(msg))
             };
             let mut res = Response::empty(302)
                 .with_header(header("Location", &location))
