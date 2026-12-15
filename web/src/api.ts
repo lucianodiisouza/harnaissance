@@ -151,6 +151,8 @@ export type Task = {
   /** The model the card ran on and why it was chosen. */
   model?: string | null;
   modelReason?: string | null;
+  /** Autopilot is holding the land or pull request step for a person. */
+  hold?: { rule: string; step: "land" | "pr"; since: number; state: "waiting" | "rejected" } | null;
   /** Automatic land attempts (rebase requeues and retries) since the last passing run. */
   landAttempts?: number;
   /** Epoch ms when autopilot retries landing again; absent when not waiting. */

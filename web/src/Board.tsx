@@ -585,6 +585,7 @@ function Card({
         </Pill>
       )}
       {running && <LiveLine t={t} />}
+      {t.column === "review" && t.hold?.state === "waiting" && <p className="small">Waiting for approval</p>}
       {t.column === "failed" && t.error && <p className="card-err">{t.error}</p>}
       {(t.attempts > 0 || t.branch || t.prUrl) && (
         <footer>

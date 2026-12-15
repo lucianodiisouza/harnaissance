@@ -381,6 +381,7 @@ function Conversation({ t, entries, onSent }: { t: Task; entries: ChatEntry[] | 
         ))}
         {t.planning && <PlannerWorking id={t.id} />}
         {t.column === "running" && <LiveWorking t={t} />}
+        {t.hold && t.column === "review" && <ApprovalHold t={t} onChange={onSent} />}
         {t.runs.length > 0 && <Blocked t={t} />}
       </Thread>
       {composer ? (
@@ -564,6 +565,47 @@ function approverLine(a: NonNullable<Denial["approver"]>): string {
   if (a.verdict === "error") return "Jev unavailable";
   const scores = Object.entries(a.scores ?? {}).map(([q, v]) => `${q} ${v.toFixed(2)}`);
   return scores.length ? `Jev: ${scores.join(" · ")}` : "Jev refused it";
+}
+
+function ApprovalHold({ t, onChange }: { t: Task; onChange: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const hold = t.hold;
+  if (!hold) return null;
+  const act = async (what: "approve" | "reject") => {
+    setBusy(true);
+    setErr(null);
+    try {
+      await api("POST", `/api/tasks/${t.id}/${what}`);
+      onChange();
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <section className="blocked" role="alert">
+      <div className="blocked-head">
+        <b>{hold.state === "waiting" ? "Waiting for approval" : "Approval rejected"}</b>
+        <span>
+          {hold.rule}. Autopilot {hold.state === "waiting" ? "will not" : "does not"}{" "}
+          {hold.step === "pr" ? "open a pull request for" : "merge"} this card on its own.
+        </span>
+      </div>
+      {hold.state === "waiting" && (
+        <Actions start>
+          <Button variant="primary" disabled={busy} onClick={() => act("approve")}>
+            Approve
+          </Button>
+          <Button disabled={busy} onClick={() => act("reject")}>
+            Reject
+          </Button>
+        </Actions>
+      )}
+      {err && <FieldError>{err}</FieldError>}
+    </section>
+  );
 }
 
 /**
