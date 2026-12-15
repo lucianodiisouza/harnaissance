@@ -33,23 +33,26 @@ ALTER TABLE projects ADD COLUMN IF NOT EXISTS group_id TEXT REFERENCES groups (i
 
 -- A single row (id = 1): server-wide settings, same shape as settings.json.
 CREATE TABLE IF NOT EXISTS settings (
-    id               SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-    max_parallel     INTEGER NOT NULL DEFAULT 2,
-    daily_budget_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
-    auth_mode        TEXT NOT NULL DEFAULT 'off',
-    require_totp     BOOLEAN NOT NULL DEFAULT FALSE,
-    session_hours    BIGINT NOT NULL DEFAULT 168,
+    id                   SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    max_parallel         INTEGER NOT NULL DEFAULT 2,
+    daily_budget_usd     DOUBLE PRECISION NOT NULL DEFAULT 0,
+    auth_mode            TEXT NOT NULL DEFAULT 'off',
+    require_totp         BOOLEAN NOT NULL DEFAULT FALSE,
+    session_hours        BIGINT NOT NULL DEFAULT 168,
     -- `ProxySettings` (header, trusted_proxies, Cloudflare team domain and
     -- audience), serialized as JSON; only meaningful when auth_mode='proxy'.
-    proxy_settings   TEXT NOT NULL DEFAULT '{}',
+    proxy_settings       TEXT NOT NULL DEFAULT '{}',
     -- `OidcSettings` (issuer, client id, secret env/file, allowlists), as
     -- JSON; only meaningful when auth_mode='oidc'.
-    oidc_settings    TEXT NOT NULL DEFAULT '{}'
+    oidc_settings        TEXT NOT NULL DEFAULT '{}',
+    github_allowed_users TEXT[] NOT NULL DEFAULT '{}',
+    github_allowed_org   TEXT NOT NULL DEFAULT '',
+    github_allowed_team  TEXT NOT NULL DEFAULT '',
+    github_base_url      TEXT NOT NULL DEFAULT ''
 );
 
 -- `CREATE TABLE IF NOT EXISTS` above is a no-op on a `settings` table that
--- already exists (every VPS-mode deployment from before this column was
--- added), so the column needs its own migration too.
+-- already exists, so columns added later need their own migration.
 ALTER TABLE settings ADD COLUMN IF NOT EXISTS proxy_settings TEXT NOT NULL DEFAULT '{}';
 ALTER TABLE settings ADD COLUMN IF NOT EXISTS oidc_settings TEXT NOT NULL DEFAULT '{}';
 ALTER TABLE settings ADD COLUMN IF NOT EXISTS notifications_enabled BOOLEAN NOT NULL DEFAULT TRUE;
@@ -57,6 +60,10 @@ ALTER TABLE settings ADD COLUMN IF NOT EXISTS notifications_enabled BOOLEAN NOT 
 -- The daily digest push: whether it is on, and the local hour (0-23) it goes out.
 ALTER TABLE settings ADD COLUMN IF NOT EXISTS digest_enabled BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE settings ADD COLUMN IF NOT EXISTS digest_hour SMALLINT NOT NULL DEFAULT 8;
+ALTER TABLE settings ADD COLUMN IF NOT EXISTS github_allowed_users TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE settings ADD COLUMN IF NOT EXISTS github_allowed_org TEXT NOT NULL DEFAULT '';
+ALTER TABLE settings ADD COLUMN IF NOT EXISTS github_allowed_team TEXT NOT NULL DEFAULT '';
+ALTER TABLE settings ADD COLUMN IF NOT EXISTS github_base_url TEXT NOT NULL DEFAULT '';
 
 CREATE TABLE IF NOT EXISTS spend (
     id      BIGSERIAL PRIMARY KEY,

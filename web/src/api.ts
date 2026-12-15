@@ -190,6 +190,8 @@ export type ServerInfo = {
   };
   /** The manual override of finish mode: forced on/off, or left to the usual detection. */
   finishOverride: "auto" | "on" | "off";
+  /** Whether `[auth.github]` is set up: the login page can show the button. */
+  githubLoginEnabled: boolean;
 };
 /** What the Claude CLI last said about the plan's usage limit (its rate_limit_event). */
 export type RateLimit = {
