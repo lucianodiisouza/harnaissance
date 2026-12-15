@@ -8,3 +8,4 @@
 .bar-col .lbl { font: var(--text-2xs) var(--mono); color: var(--muted); }
 .sum { font: var(--weight-regular) var(--text-sm) var(--mono); color: var(--muted); }
 .sum em { font-style: normal; color: var(--text); }
+tr.regressed td { background: color-mix(in srgb, var(--bad, #d33) 14%, transparent); }

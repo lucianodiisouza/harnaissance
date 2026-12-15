@@ -51,9 +51,22 @@ export type EvalCase = {
   cost_usd: number;
   duration_ms: number;
   log: string;
+  turns?: number;
+  cards?: number;
 };
 
-export type EvalRun = { id: string; startedAt: number; cases: EvalCase[] };
+export type EvalRegression = { name: string; reasons: string[] };
+
+export type EvalRun = {
+  id: string;
+  startedAt: number;
+  suite: string;
+  harnVersion: string;
+  cases: EvalCase[];
+  /** Id of the earlier run of the same suite on another harn version. */
+  previous: string | null;
+  regressions: EvalRegression[];
+};
 
 export type InboxCheck = { name: string; status: "pass" | "fail" | "error" | "pending" };
 

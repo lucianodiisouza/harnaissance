@@ -1882,3 +1882,45 @@ fn planner_splits_a_group_card_into_per_repo_cards_in_dependency_order() {
     assert!(repos[0].join("done.txt").is_file());
     assert!(repos[1].join("done.txt").is_file());
 }
+
+/// Two seeded eval runs of one suite under different harn versions: the
+/// newer one's API entry names the case that went from passed to failed.
+#[test]
+fn evals_flag_a_regression_against_the_previous_version() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git commit -q --allow-empty -m init",
+    );
+    let evals = repo.join(".harn/evals");
+    std::fs::create_dir_all(&evals).unwrap();
+    let case = |status: &str, ver: &str| {
+        format!(
+            "{{\"event\":\"case\",\"name\":\"c1\",\"status\":\"{status}\",\"suite\":\"bench\",\"harn_version\":\"{ver}\",\"cost_usd\":0.1,\"duration_ms\":1000}}\n"
+        )
+    };
+    std::fs::write(evals.join("100.jsonl"), case("passed", "0.1.0")).unwrap();
+    std::fs::write(evals.join("200.jsonl"), case("failed", "0.2.0")).unwrap();
+
+    let app = App::new(d.path().join("home"));
+    let p = call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    let id = p["id"].as_str().unwrap();
+    let runs = call(
+        &app,
+        Method::Get,
+        &format!("/api/projects/{id}/evals"),
+        json!({}),
+    );
+    assert_eq!(runs[0]["id"], "200.jsonl");
+    assert_eq!(runs[0]["harnVersion"], "0.2.0");
+    assert_eq!(runs[0]["regressions"][0]["name"], "c1");
+    assert!(runs[1]["regressions"].as_array().unwrap().is_empty());
+}

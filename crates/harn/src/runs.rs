@@ -138,10 +138,76 @@ pub fn detail(root: &Path, name: &str) -> Result<Option<Value>> {
     ))
 }
 
-/// Every eval run, newest first: `{id, startedAt, cases}`.
+/// Growth in cost or time that counts as a regression: more than 25% and at
+/// least this much in absolute terms.
+const GROWTH: f64 = 0.25;
+const MIN_COST_USD: f64 = 0.05;
+const MIN_MS: f64 = 30_000.0;
+
+fn str_of(run: &Value, key: &str) -> String {
+    run[key].as_str().unwrap_or("").to_string()
+}
+
+fn grew(now: f64, before: f64, min_diff: f64) -> bool {
+    now - before >= min_diff && now > before * (1.0 + GROWTH)
+}
+
+/// Compares a run with an earlier one: per-case deltas and `regressions`
+/// (a case that passed before and now does not, or whose cost or time grew
+/// by more than 25% and at least $0.05 / 30 s). No previous run: no deltas.
+pub fn compare(latest: &Value, previous: Option<&Value>) -> Value {
+    let Some(prev) = previous else {
+        return json!({ "previous": null, "deltas": [], "regressions": [] });
+    };
+    let empty = Vec::new();
+    let before = prev["cases"].as_array().unwrap_or(&empty);
+    let mut deltas = Vec::new();
+    let mut regressions = Vec::new();
+    for c in latest["cases"].as_array().unwrap_or(&empty) {
+        let Some(b) = before.iter().find(|b| b["name"] == c["name"]) else {
+            continue;
+        };
+        let (cost, cost0) = (
+            c["cost_usd"].as_f64().unwrap_or(0.0),
+            b["cost_usd"].as_f64().unwrap_or(0.0),
+        );
+        let (ms, ms0) = (
+            c["duration_ms"].as_f64().unwrap_or(0.0),
+            b["duration_ms"].as_f64().unwrap_or(0.0),
+        );
+        let (status, status0) = (str_of(c, "status"), str_of(b, "status"));
+        let mut reasons = Vec::new();
+        if status0 == "passed" && status != "passed" {
+            reasons.push(format!("{status0} → {status}"));
+        }
+        if grew(cost, cost0, MIN_COST_USD) {
+            reasons.push("cost".to_string());
+        }
+        if grew(ms, ms0, MIN_MS) {
+            reasons.push("time".to_string());
+        }
+        deltas.push(json!({
+            "name": c["name"], "status": status, "previousStatus": status0,
+            "costUsd": cost - cost0, "durationMs": ms - ms0,
+        }));
+        if !reasons.is_empty() {
+            regressions.push(json!({ "name": c["name"], "reasons": reasons }));
+        }
+    }
+    json!({
+        "previous": prev["id"],
+        "deltas": deltas,
+        "regressions": regressions,
+    })
+}
+
+/// Every eval run, newest first: `{id, startedAt, suite, harnVersion, cases,
+/// previous, deltas, regressions}`. `suite` and `harnVersion` come from the
+/// case events (empty on old logs); the previous run is the newest earlier
+/// run of the same suite with a different version.
 pub fn evals(root: &Path) -> Result<Vec<Value>> {
     let dir = evals_dir(root);
-    let mut out = Vec::new();
+    let mut out: Vec<Value> = Vec::new();
     for name in list_jsonl(&dir) {
         let cases: Vec<Value> = read_jsonl(&dir.join(&name))?
             .into_iter()
@@ -152,7 +218,26 @@ pub fn evals(root: &Path) -> Result<Vec<Value>> {
             .next()
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
-        out.push(json!({ "id": name, "startedAt": started, "cases": cases }));
+        let first = |key: &str| {
+            cases
+                .iter()
+                .find_map(|c| c[key].as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        out.push(json!({
+            "id": name, "startedAt": started, "suite": first("suite"),
+            "harnVersion": first("harn_version"), "cases": cases,
+        }));
+    }
+    for i in 0..out.len() {
+        let prev = out[i + 1..]
+            .iter()
+            .find(|p| p["suite"] == out[i]["suite"] && p["harnVersion"] != out[i]["harnVersion"]);
+        let cmp = compare(&out[i], prev);
+        out[i]["previous"] = cmp["previous"].clone();
+        out[i]["deltas"] = cmp["deltas"].clone();
+        out[i]["regressions"] = cmp["regressions"].clone();
     }
     Ok(out)
 }
@@ -160,6 +245,90 @@ pub fn evals(root: &Path) -> Result<Vec<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run(id: &str, cases: &[(&str, &str, f64, f64)]) -> Value {
+        let cases: Vec<Value> = cases
+            .iter()
+            .map(|(n, st, cost, ms)| json!({"name": n, "status": st, "cost_usd": cost, "duration_ms": ms}))
+            .collect();
+        json!({"id": id, "cases": cases})
+    }
+
+    fn names(v: &Value) -> Vec<String> {
+        v["regressions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn compare_flags_pass_to_fail() {
+        let old = run(
+            "a",
+            &[("x", "passed", 0.1, 1000.0), ("y", "failed", 0.1, 1000.0)],
+        );
+        let new = run(
+            "b",
+            &[("x", "failed", 0.1, 1000.0), ("y", "failed", 0.1, 1000.0)],
+        );
+        assert_eq!(names(&compare(&new, Some(&old))), vec!["x"]);
+        let new = run("b", &[("x", "timeout", 0.1, 1000.0)]);
+        assert_eq!(names(&compare(&new, Some(&old))), vec!["x"]);
+    }
+
+    #[test]
+    fn compare_cost_growth_needs_both_thresholds() {
+        let old = run("a", &[("x", "passed", 1.0, 1000.0)]);
+        let over = run("b", &[("x", "passed", 1.3, 1000.0)]);
+        assert_eq!(names(&compare(&over, Some(&old))), vec!["x"]);
+        let under = run("b", &[("x", "passed", 1.2, 1000.0)]);
+        assert!(names(&compare(&under, Some(&old))).is_empty());
+        // 100% growth but under $0.05 absolute.
+        let tiny_old = run("a", &[("x", "passed", 0.01, 1000.0)]);
+        let tiny = run("b", &[("x", "passed", 0.02, 1000.0)]);
+        assert!(names(&compare(&tiny, Some(&tiny_old))).is_empty());
+        // Time: over 25% and 30 s.
+        let slow_old = run("a", &[("x", "passed", 0.0, 100_000.0)]);
+        let slow = run("b", &[("x", "passed", 0.0, 140_000.0)]);
+        assert_eq!(names(&compare(&slow, Some(&slow_old))), vec!["x"]);
+    }
+
+    #[test]
+    fn compare_without_a_previous_run_has_no_regressions() {
+        let new = run("b", &[("x", "failed", 9.0, 9e6)]);
+        let c = compare(&new, None);
+        assert!(names(&c).is_empty());
+        assert!(c["deltas"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn evals_pairs_runs_by_suite_and_version_and_tolerates_old_lines() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = evals_dir(d.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |extra: &str, status: &str| {
+            format!(
+                "{{\"event\":\"case\",\"name\":\"x\",\"status\":\"{status}\",\"cost_usd\":0.1,\"duration_ms\":10{extra}}}\n"
+            )
+        };
+        let v = |ver: &str| format!(",\"suite\":\"bench\",\"harn_version\":\"{ver}\"");
+        std::fs::write(dir.join("1.jsonl"), line("", "passed")).unwrap();
+        std::fs::write(dir.join("2.jsonl"), line(&v("0.1"), "passed")).unwrap();
+        std::fs::write(dir.join("3.jsonl"), line(&v("0.1"), "passed")).unwrap();
+        std::fs::write(dir.join("4.jsonl"), line(&v("0.2"), "failed")).unwrap();
+        let runs = evals(d.path()).unwrap();
+        assert_eq!(runs[0]["id"], "4.jsonl");
+        assert_eq!(runs[0]["harnVersion"], "0.2");
+        assert_eq!(runs[0]["previous"], "3.jsonl");
+        assert_eq!(names(&runs[0]), vec!["x"]);
+        assert!(runs[1]["regressions"].as_array().unwrap().is_empty());
+        let old = runs.iter().find(|r| r["id"] == "1.jsonl").unwrap();
+        assert_eq!(old["suite"], "");
+        assert_eq!(old["harnVersion"], "");
+        assert!(old["previous"].is_null());
+    }
 
     #[test]
     fn summarizes_a_finished_run() {
