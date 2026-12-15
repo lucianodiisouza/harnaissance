@@ -37,6 +37,8 @@ pub struct Config {
     pub catalog: CatalogConfig,
     /// Related code put in the context pack.
     pub retrieval: RetrievalConfig,
+    /// Model tiers, picked per role and per card (see `models.rs`).
+    pub models: ModelsConfig,
     /// Near the Claude plan's usage limit, hold new work and finish what is
     /// already running.
     pub limits: Limits,
@@ -253,6 +255,16 @@ impl Default for RetrievalConfig {
             max_files: 8,
         }
     }
+}
+
+/// `[models]`: model names by tier. A tier left unset falls back to the next
+/// one up (light, standard, heavy), then to `[agent] model`.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelsConfig {
+    pub light: Option<String>,
+    pub standard: Option<String>,
+    pub heavy: Option<String>,
 }
 
 /// How the board shows this project's cards.
@@ -583,6 +595,7 @@ impl Default for Config {
             board: BoardConfig::default(),
             catalog: CatalogConfig::default(),
             retrieval: RetrievalConfig::default(),
+            models: ModelsConfig::default(),
             limits: Limits::default(),
             deploy: Deploy::default(),
             env: None,
@@ -1419,6 +1432,17 @@ mod tests {
     fn deploy_rejects_bad_when_unknown_keys_and_zero_timeout() {
         assert!(Config::parse("[deploy]\nwhen = \"sometimes\"").is_err());
         assert!(Config::parse("[deploy]\nbogus = 1").is_err());
+        assert!(Config::parse("[models]\nbogus = \"x\"").is_err());
+        assert_eq!(Config::parse("").unwrap().models, ModelsConfig::default());
+        let m = Config::parse("[models]\nlight = \"haiku\"\nheavy = \"opus\"")
+            .unwrap()
+            .models;
+        assert_eq!(m.light.as_deref(), Some("haiku"));
+        assert_eq!(m.standard, None);
+        assert_eq!(m.heavy.as_deref(), Some("opus"));
+        let all =
+            Config::parse("[models]\nlight = \"a\"\nstandard = \"b\"\nheavy = \"c\"").unwrap();
+        assert_eq!(all.models.standard.as_deref(), Some("b"));
         assert!(Config::parse("[deploy]\ntimeout_minutes = 0").is_err());
     }
 

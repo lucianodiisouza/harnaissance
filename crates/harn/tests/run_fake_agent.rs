@@ -459,3 +459,51 @@ fn retrieval_puts_the_file_the_task_is_about_in_the_context_and_the_log() {
     let prompt = std::fs::read_to_string(&log).unwrap();
     assert!(prompt.contains("<file path=\"src/ledger.rs\">"), "{prompt}");
 }
+
+#[test]
+fn a_retry_after_failed_checks_runs_on_the_heavy_model_and_logs_why() {
+    let d = setup(&format!(
+        "#!/bin/sh\nprintf '%s\\n---\\n' \"$*\" >> \"$FAKE_LOG\"\n\
+         case \"$*\" in *--resume*) echo fixed > done.txt ;; *) echo broken > done.txt ;; esac\n\
+         echo '{RESULT}'\n"
+    ));
+    let repo = d.path().join("repo");
+    let toml = std::fs::read_to_string(repo.join("harn.toml")).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!("{toml}\n[models]\nlight = \"tier-light\"\nstandard = \"tier-standard\"\nheavy = \"tier-heavy\"\n"),
+    )
+    .unwrap();
+    sh(&repo, "git commit -qam models");
+    let log = d.path().join("agent.log");
+    let out = Command::new(env!("CARGO_BIN_EXE_harn"))
+        .args(["run", "make done.txt say fixed"])
+        .current_dir(&repo)
+        .env("FAKE_LOG", &log)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let calls = std::fs::read_to_string(&log).unwrap();
+    let calls: Vec<&str> = calls.split("---\n").filter(|c| !c.is_empty()).collect();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].contains("--model tier-standard"), "{}", calls[0]);
+    assert!(calls[1].contains("--model tier-heavy"), "{}", calls[1]);
+
+    let runs = sh(&repo, "cat .harn/runs/*.jsonl");
+    let events: Vec<serde_json::Value> = runs
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .filter(|e: &serde_json::Value| e["event"] == "attempt")
+        .collect();
+    assert_eq!(events[0]["model"]["model_tier"], "standard");
+    assert_eq!(events[1]["model"]["model"], "tier-heavy");
+    assert_eq!(events[1]["model"]["model_tier"], "heavy");
+    assert_eq!(
+        events[1]["model"]["model_reason"],
+        "heavy: attempt 2 failed checks"
+    );
+}

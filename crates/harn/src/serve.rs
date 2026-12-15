@@ -1182,6 +1182,7 @@ impl App {
                     None,
                     existing.as_ref(),
                     Some(&self.reg),
+                    Some(task),
                     &mut |s| {
                     let log = s.log.file_name().map(|n| n.to_string_lossy().into_owned());
                     let _ = self.update(p, &task.id, |t| {
@@ -1217,10 +1218,13 @@ impl App {
                 );
                 let (cost, usage, attempts) = (s.cost_usd, s.usage.total(), s.attempts);
                 let feedback = task.feedback.clone();
+                let (model, model_reason) = (s.model.clone(), s.model_reason.clone());
                 let _ = self.update(p, &task.id, |t| {
                     t.tokens += usage;
                     t.cost_usd += cost;
                     t.attempts += attempts;
+                    t.model = model.clone();
+                    t.model_reason = model_reason.clone();
                     // The card keeps its branch and worktree so the next run
                     // resumes the interrupted work instead of starting over.
                     t.feedback = feedback;
@@ -1280,6 +1284,8 @@ impl App {
                     t.attempts += s.attempts;
                     t.tokens += s.usage.total();
                     t.cost_usd += s.cost_usd;
+                    t.model = s.model.clone();
+                    t.model_reason = s.model_reason.clone();
                     t.review = s.review.as_ref().map(|r| json!(r));
                     if s.status == Status::Passed {
                         t.column = Column::Review;
@@ -1493,7 +1499,11 @@ impl App {
                 .iter()
                 .map(|(n, pr)| (n.clone(), pr.description.clone()))
                 .collect();
-            let pcfg = cfg.for_agent("planner")?;
+            let mut pcfg = cfg.for_agent("planner")?;
+            let choice = crate::models::choose(&pcfg, crate::models::Role::Planner, task, 1);
+            if let Some(m) = choice.model {
+                pcfg.agent.model = Some(m);
+            }
             planner::plan(
                 &p.path,
                 &request,

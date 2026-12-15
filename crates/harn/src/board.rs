@@ -157,6 +157,11 @@ pub struct Task {
     /// Two cards whose `touches` overlap never run at the same time.
     #[serde(default)]
     pub touches: Vec<String>,
+    /// The model the last run used, and why it was chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_reason: Option<String>,
 }
 
 impl Task {
@@ -196,6 +201,8 @@ impl Task {
             landed_sha: None,
             landed_at: None,
             touches: Vec::new(),
+            model: None,
+            model_reason: None,
         }
     }
 
