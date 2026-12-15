@@ -456,8 +456,11 @@ pub fn review_system_prompt(rcfg: &Config, task: &str, base: &str, ctx: &str) ->
          {role}\n\n\
          The task given to the implementer:\n<task>\n{task}\n</task>\n\n\
          These checks already passed:\n{checks}\n\
-         See the change with `git diff {base}..HEAD` and read whatever code you need. \
-         Do not edit files.\n\
+         See the change with `git diff {base}...HEAD` (three dots: against the merge base) \
+         and read whatever code you need. Do not edit files.\n\
+         Judge the card's own diff against its base and the task's acceptance criteria. \
+         Being behind main, or an uncommitted merge in the worktree, is not a reason to \
+         request changes: landing merges with the current main and re-runs the checks.\n\
          End your answer with one line: {VERDICT_MARKER} followed by JSON, \
          {{\"verdict\": \"approve\"}} or {{\"verdict\": \"changes\", \"comments\": [\"...\"]}}. \
          Each comment says what is wrong and where (file and symbol), in one or two sentences.\n\n\
@@ -581,6 +584,15 @@ pub fn render(s: &Summary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reviewer_diffs_from_the_merge_base_and_ignores_staleness() {
+        let cfg = Config::parse("").unwrap();
+        let p = review_system_prompt(&cfg, "do it", "abc123", "");
+        assert!(p.contains("git diff abc123...HEAD"));
+        assert!(p.contains("Being behind main"));
+        assert!(p.contains("uncommitted merge"));
+    }
 
     #[test]
     fn the_approver_gets_the_title_and_a_slice_of_the_spec() {

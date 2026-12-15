@@ -222,7 +222,9 @@ pub fn commit_all(dir: &Path, message: &str) -> Result<String> {
 
 /// `git diff --stat` and the full patch of `branch` against `base`.
 pub fn diff(root: &Path, base: &str, branch: &str) -> Result<(String, String)> {
-    let range = format!("{base}..{branch}");
+    // Three dots: against the merge base, so main moving on never reads as the
+    // branch deleting main's newer work.
+    let range = format!("{base}...{branch}");
     let stat = git(root, &["diff", "--stat", &range])?;
     let patch = git(root, &["diff", &range])?;
     Ok((stat, patch))
@@ -289,6 +291,25 @@ pub(crate) mod tests {
         assert_eq!(new_head, head(&wt.path).unwrap(), "fast-forward");
         assert!(root.join("new.txt").exists());
         remove_worktree(&root, &wt).unwrap();
+    }
+
+    #[test]
+    fn diff_ignores_work_main_gained_after_the_branch_was_cut() {
+        let repo = temp_repo();
+        let root = repo_root(repo.path()).unwrap();
+        let base = head(&root).unwrap();
+        let wt = create_worktree(&root, "edit", &base).unwrap();
+        std::fs::write(wt.path.join("mine.txt"), "mine\n").unwrap();
+        commit_all(&wt.path, "mine").unwrap();
+        std::fs::write(root.join("newer.txt"), "newer\n").unwrap();
+        commit_all(&root, "main moves on").unwrap();
+        let (stat, patch) = diff(&root, "main", &wt.branch).unwrap();
+        assert!(stat.contains("mine.txt"));
+        assert!(patch.contains("+mine"));
+        assert!(
+            !patch.contains("newer"),
+            "main's newer work is not in the diff"
+        );
     }
 
     #[test]
