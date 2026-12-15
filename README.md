@@ -372,7 +372,7 @@ With an `[env]` section, each card's agent and checks run inside a docker contai
 ```toml
 [env]
 image = "harn-env:latest"                 # required: the image the card's container starts from
-devcontainer = ".devcontainer/devcontainer.json"  # optional: see the note below
+# devcontainer = ".devcontainer/devcontainer.json"  # planned; harn.toml fails to parse with it today
 services = "docker-compose.harn.yml"      # optional: compose file with postgres, redis...
 cache = ["/root/.cargo/registry", "/root/.npm"]   # optional: absolute dirs kept between cards
 ```
@@ -380,7 +380,7 @@ cache = ["/root/.cargo/registry", "/root/.npm"]   # optional: absolute dirs kept
 | Key | Meaning |
 |---|---|
 | `image` | The docker image. It must hold the toolchain your `checks` use and the agent CLI (`claude`). harn does not build it: build or pull it yourself. |
-| `devcontainer` | Path of a `devcontainer.json`, for projects that already describe their environment that way. **Not read by harn yet**: the current build starts containers from `image` only, and rejects keys it does not know. Leave it out until the code supports it. |
+| `devcontainer` | Path of a `devcontainer.json`, for projects that already describe their environment that way. **Not supported yet, and rejected today**: harn.toml does not accept unknown keys, so setting `devcontainer` makes the file fail to parse. Leave it out until the code supports it. |
 | `services` | A compose file, relative to the repository (resolved inside the card's worktree). Brought up for each card with `docker compose up -d --wait`; the card's container joins its network, so it reaches `postgres` or `redis` by service name. |
 | `cache` | Absolute paths inside the container (cargo registry, npm cache, pip cache). Each is a named docker volume, `harn-cache-<project>-<dir>`, shared by all of the project's cards. |
 
@@ -441,7 +441,7 @@ harn never reads, stores or forwards your Claude credentials; that rule does not
 - Read-only keeps the agent from changing the config, but the CLI writes session state and refreshes tokens there, so a fully read-only mount can make it fail. Where it does, mount it read-write, or use a separate login for a dedicated machine.
 - Never put the login in the image: images get pushed and shared.
 
-> **Current limit.** harn's container start mounts the worktree and the cache volumes only; it does not add a mount for `~/.claude` yet, and the same goes for `devcontainer`. Until it does, the `claude` in the image has to be logged in by other means (for example `docker run -it -v ~/.claude:/root/.claude harn-env:latest claude auth login` writes a login into a volume you manage), so check that a card's agent starts before relying on `[env]` unattended.
+> **Current limit.** `[env]` cannot authenticate the agent yet. harn's container start mounts only the worktree and the cache volumes; it does not mount `~/.claude` (nor support `devcontainer`), and it has no setting for extra mounts. The `claude` inside a card's container therefore starts without a login, and cards that use `[env]` will not get a working agent until harn adds that mount. The mount described above is the intended design, not current behavior.
 
 ### Networks, ports and clean-up
 
