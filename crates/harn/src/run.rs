@@ -109,8 +109,14 @@ impl Summary {
 }
 
 /// The run log event for a chosen route.
-fn route_event(attempt: u32, role: RouteRole, c: &routing::Choice) -> serde_json::Value {
+fn route_event(
+    attempt: u32,
+    role: RouteRole,
+    c: &routing::Choice,
+    card: &Task,
+) -> serde_json::Value {
     json!({
+        "kind": routing::card_kind(card),
         "attempt": attempt,
         "role": role.as_str(),
         "route": c.route,
@@ -518,7 +524,10 @@ pub fn run_observed(
                 log.hide(agent_cfg.provider_env.0.values());
                 summary.note_route(RouteRole::Implementer, c);
                 impl_route = Some(c.route.clone());
-                log.event("route", &route_event(attempt, RouteRole::Implementer, c))?;
+                log.event(
+                    "route",
+                    &route_event(attempt, RouteRole::Implementer, c, card),
+                )?;
                 (None, c.reason.clone())
             }
             None => {
@@ -748,7 +757,7 @@ pub fn run_observed(
                     routing::apply(&mut rcfg.agent, c, reg);
                     log.hide(rcfg.agent.provider_env.0.values());
                     summary.note_route(RouteRole::Reviewer, c);
-                    log.event("route", &route_event(attempt, RouteRole::Reviewer, c))?;
+                    log.event("route", &route_event(attempt, RouteRole::Reviewer, c, card))?;
                 }
                 None => {
                     let rc = models::choose(&rcfg, models::Role::Reviewer, card, attempt);

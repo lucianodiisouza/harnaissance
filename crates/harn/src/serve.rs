@@ -2785,6 +2785,9 @@ impl App {
                 let p = self.project(id)?;
                 runs::detail(&p.path, log)?.ok_or_else(not_found)
             }
+            (Get, ["api", "projects", id, "routes"]) => {
+                Ok(json!(runs::route_stats(&self.project(id)?.path)?))
+            }
             (Get, ["api", "projects", id, "evals"]) => {
                 Ok(json!(runs::evals(&self.project(id)?.path)?))
             }
