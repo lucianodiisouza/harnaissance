@@ -289,3 +289,71 @@ fn product_requests_become_an_epic_and_scoped_ones_one_card() {
         "no lone Ready card: {all:?}"
     );
 }
+
+#[test]
+fn without_checks_a_product_request_starts_with_a_setup_card() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let actions = serde_json::to_string(&json!([
+        { "do": "create", "title": "Set up checks", "body": "Write checks in harn.toml" },
+        { "do": "create", "title": "Build the page", "dependsOn": ["Set up checks"] },
+        { "do": "create", "title": "Add a form", "dependsOn": ["Set up checks"] }
+    ]))
+    .unwrap();
+    std::fs::write(
+        d.path().join("reply.json"),
+        reply_line(&format!("Setup first.\nACTIONS: {actions}")),
+    )
+    .unwrap();
+    let agent = d.path().join("fake-agent");
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\necho \"$*\" > {dir}/args\ncat {dir}/reply.json\n",
+            dir = d.path().display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!("checks = []\n[agent]\ncommand = \"{}\"\n", agent.display()),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+         && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "Demo" }),
+    );
+    let s = call(
+        &app,
+        Method::Post,
+        "/api/projects/demo/sessions",
+        json!({ "text": "make a landing page" }),
+    );
+    settle(
+        &app,
+        &format!("/api/projects/demo/sessions/{}", s["id"].as_str().unwrap()),
+    );
+    let args = std::fs::read_to_string(d.path().join("args")).unwrap();
+    assert!(args.contains("checks setup card"), "{args}");
+    let all = call(&app, Method::Get, "/api/tasks?project=demo", json!(null))
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(all.len(), 3, "{all:?}");
+    let by = |title: &str| all.iter().find(|t| t["title"] == title).unwrap().clone();
+    let setup = by("Set up checks");
+    assert_eq!(setup["dependsOn"], json!([]));
+    for t in ["Build the page", "Add a form"] {
+        assert_eq!(by(t)["dependsOn"], json!([setup["id"]]));
+    }
+}

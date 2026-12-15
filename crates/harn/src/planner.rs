@@ -151,6 +151,14 @@ pub fn system_prompt(
              needs the code of an earlier subtask, even one in another repo.\n"
         )
     };
+    let setup = if cfg.checks.is_empty() {
+        "- This project has no checks yet. Subtask 0 must be the checks setup card (or the \
+         main task, when the plan is a single card): it picks the stack's build, lint and \
+         test commands and writes them as `checks` (and `fixes` if the stack has a \
+         formatter) in harn.toml. Every other subtask lists it in \"depends_on\".\n"
+    } else {
+        ""
+    };
     format!(
         "You are running under harn (Harnaissance), an orchestrator for coding agents.\n\
          {role}\n\n\
@@ -175,6 +183,7 @@ pub fn system_prompt(
          of the repo-relative files or folders it will change. Prefer naming files over \
          whole directories. Two cards on the board with overlapping \"touches\" never run \
          at the same time, so keep it accurate and keep it short.\n\
+         {setup}\
          End your answer with one line: {PLAN_MARKER} followed by JSON \
          {{\"title\": \"...\", \"body\": \"...\", \"agent\": null, \"depends_on_cards\": [], \
          \"touches\": [], \"subtasks\": [{{\"title\": \"...\", \"body\": \"...\", \"agent\": null, \
@@ -182,6 +191,7 @@ pub fn system_prompt(
          {spec}\n\n\
          Repository context:\n{ctx}",
         spec = crate::board::SPEC_FORMAT,
+        setup = setup,
     )
 }
 
@@ -321,6 +331,15 @@ mod tests {
         assert!(p.contains("- `cargo test`"));
         assert!(p.contains("planner"));
         assert!(p.ends_with("CTX"));
+    }
+
+    #[test]
+    fn the_checks_setup_rule_appears_only_without_checks() {
+        let mut cfg = Config::default().for_agent("planner").unwrap();
+        assert!(!system_prompt(&cfg, &[], "CTX", &[], &[]).contains("checks setup card"));
+        cfg.checks.clear();
+        let p = system_prompt(&cfg, &[], "CTX", &[], &[]);
+        assert!(p.contains("Subtask 0 must be the checks setup card"), "{p}");
     }
 
     #[test]

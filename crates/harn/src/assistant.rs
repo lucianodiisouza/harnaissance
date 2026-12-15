@@ -367,6 +367,15 @@ pub fn system_prompt(project: &str, cfg: &Config, max_parallel: u32, snapshot: &
             .map(|(n, p)| format!("\n- `{n}`: {}", p.description))
             .collect()
     };
+    let setup = if cfg.checks.is_empty() {
+        "This project has no checks yet. The first card you write for new work must be a \
+         checks setup card: it picks the stack's build, lint and test commands and writes \
+         them as `checks` (and `fixes` if the stack has a formatter) in harn.toml. Every \
+         other card in that answer lists the setup card in `dependsOn`, so no agent builds \
+         on a project without checks.\n"
+    } else {
+        ""
+    };
     format!(
         "You are harn, the orchestrator of coding agents for the project \"{project}\". You talk \
          with the person who runs it, about its board: what is running, what is stuck, what it \
@@ -395,6 +404,7 @@ pub fn system_prompt(project: &str, cfg: &Config, max_parallel: u32, snapshot: &
          (`kind: epic`, in Backlog) and its child cards with `parent` set to the epic's title, \
          ordering them with `dependsOn`. Never put one big spec in Ready. An epic never runs \
          and is never in Ready.\n\
+         {setup}\
          Only act when the person asks for it or agrees. Put new cards in Ready only when they \
          ask for the work to start. A card's title is one imperative line under 70 characters. \
          Its body is a full spec, because an agent works from it alone. {spec}\n\
@@ -406,6 +416,7 @@ pub fn system_prompt(project: &str, cfg: &Config, max_parallel: u32, snapshot: &
          refer to cards by title.\n\n\
          The board now:{snapshot}",
         spec = crate::board::SPEC_FORMAT,
+        setup = setup,
     )
 }
 
@@ -421,6 +432,16 @@ mod tests {
         assert!(args.contains("--include-partial-messages"), "{args}");
         assert!(args.contains("--strict-mcp-config"), "{args}");
         assert_eq!(agent_config(&c).agent.extra_args, c.agent.extra_args);
+    }
+
+    #[test]
+    fn the_checks_setup_rule_appears_only_without_checks() {
+        let mut cfg = Config::default();
+        assert!(!system_prompt("p", &cfg, 1, "").contains("checks setup card"));
+        cfg.checks.clear();
+        let p = system_prompt("p", &cfg, 1, "");
+        assert!(p.contains("checks setup card"), "{p}");
+        assert!(p.contains("`dependsOn`"));
     }
 
     #[test]
