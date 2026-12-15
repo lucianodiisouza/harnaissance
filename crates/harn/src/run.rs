@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{json, Value};
 
 use crate::agent::{self, Cancel, ToolCall, Usage};
 use crate::board::{Column, Task};
@@ -596,6 +596,11 @@ pub fn run_observed(
                 _ => break res,
             }
         };
+        reap(
+            &wt.path,
+            &mut log,
+            json!({ "attempt": attempt, "role": role_name }),
+        );
         summary.session = session.clone();
         if stopped(cancel) {
             summary.status = Status::Stopped;
@@ -900,6 +905,21 @@ fn stopped(cancel: Option<&Cancel>) -> bool {
     cancel.is_some_and(Cancel::is_set)
 }
 
+/// Kills what the agent left running in the worktree (see
+/// [`agent::reap_strays`]) and logs a `reaped` event with the pids.
+fn reap(dir: &Path, log: &mut RunLog, mut event: Value) {
+    let pids = agent::reap_strays(dir);
+    if pids.is_empty() {
+        return;
+    }
+    eprintln!(
+        "harn: stopped {} process(es) the agent left running",
+        pids.len()
+    );
+    event["pids"] = json!(pids);
+    let _ = log.event("reaped", &event);
+}
+
 /// Runs the reviewer agent once on the worktree and logs a `review` event.
 #[allow(clippy::too_many_arguments)]
 fn review(
@@ -933,6 +953,7 @@ fn review(
         },
         cancel,
     )?;
+    reap(&wt.path, log, json!({ "round": round, "role": role }));
     let (verdict, comments) = if res.is_error {
         (
             Verdict::Unknown,

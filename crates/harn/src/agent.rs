@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -731,6 +731,90 @@ pub fn kill_tree(child: &mut Child, grouped: bool) {
     #[cfg(not(unix))]
     let _ = grouped;
     let _ = child.kill();
+}
+
+/// Kills the processes of this user still running inside the harn worktree
+/// `dir` once its agent call is over, such as `yes >/dev/null &` load an
+/// agent started and never stopped. Those left the agent's process group
+/// (each shell command gets its own), so [`kill_tree`] does not reach them.
+/// Only a path under `.harn/worktrees/` qualifies, so a run in the user's
+/// own checkout never touches their shells or editors. Returns the pids
+/// killed.
+pub fn reap_strays(dir: &Path) -> Vec<u32> {
+    if !in_harn_worktree(dir) {
+        return Vec::new();
+    }
+    let Ok(dir) = dir.canonicalize() else {
+        return Vec::new();
+    };
+    let mut keep = vec![std::process::id()];
+    #[cfg(unix)]
+    keep.push(std::os::unix::process::parent_id());
+    let pids = strays(&process_cwds(), &dir, &keep);
+    if !pids.is_empty() {
+        let _ = Command::new("kill")
+            .arg("-KILL")
+            .args(pids.iter().map(u32::to_string))
+            .stderr(Stdio::null())
+            .status();
+    }
+    pids
+}
+
+fn in_harn_worktree(dir: &Path) -> bool {
+    let parts: Vec<_> = dir.components().map(|c| c.as_os_str()).collect();
+    parts
+        .windows(3)
+        .any(|w| w[0] == crate::git::HARN_DIR && w[1] == "worktrees" && !w[2].is_empty())
+}
+
+/// The pids in `procs` whose working directory is `dir` or below it, less
+/// those in `keep`.
+fn strays(procs: &[(u32, PathBuf)], dir: &Path, keep: &[u32]) -> Vec<u32> {
+    procs
+        .iter()
+        .filter(|(pid, cwd)| !keep.contains(pid) && cwd.starts_with(dir))
+        .map(|(pid, _)| *pid)
+        .collect()
+}
+
+/// The working directory of every process this user can see.
+fn process_cwds() -> Vec<(u32, PathBuf)> {
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        let found: Vec<_> = entries
+            .flatten()
+            .filter_map(|e| {
+                let pid = e.file_name().to_str()?.parse().ok()?;
+                Some((pid, std::fs::read_link(e.path().join("cwd")).ok()?))
+            })
+            .collect();
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    let uid = Command::new("id").arg("-u").output();
+    let Ok(uid) = uid else { return Vec::new() };
+    let uid = String::from_utf8_lossy(&uid.stdout).trim().to_string();
+    let out = Command::new("lsof")
+        .args(["-a", "-d", "cwd", "-u", &uid, "-Fpn"])
+        .stderr(Stdio::null())
+        .output();
+    out.map(|o| parse_lsof_cwds(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
+}
+
+/// Reads `lsof -Fpn` output: a `p<pid>` line, then `n<path>` for its cwd.
+fn parse_lsof_cwds(out: &str) -> Vec<(u32, PathBuf)> {
+    let mut found = Vec::new();
+    let mut pid = None;
+    for line in out.lines() {
+        if let Some(p) = line.strip_prefix('p') {
+            pid = p.parse().ok();
+        } else if let (Some(n), Some(p)) = (line.strip_prefix('n'), pid) {
+            found.push((p, PathBuf::from(n)));
+        }
+    }
+    found
 }
 
 pub struct Request<'a> {
@@ -1483,6 +1567,65 @@ fn run_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_lsof_cwd_lines() {
+        let out = "p12\nfcwd\nn/a/b\np34\nfcwd\nn/c d\n";
+        assert_eq!(
+            parse_lsof_cwds(out),
+            vec![(12, PathBuf::from("/a/b")), (34, PathBuf::from("/c d"))]
+        );
+    }
+
+    #[test]
+    fn strays_are_inside_dir_and_not_kept() {
+        let procs = vec![
+            (1, PathBuf::from("/r/.harn/worktrees/x")),
+            (2, PathBuf::from("/r/.harn/worktrees/x/sub")),
+            (3, PathBuf::from("/r/.harn/worktrees/x-2")),
+            (4, PathBuf::from("/r")),
+            (5, PathBuf::from("/r/.harn/worktrees/x")),
+        ];
+        let dir = Path::new("/r/.harn/worktrees/x");
+        assert_eq!(strays(&procs, dir, &[5]), vec![1, 2]);
+    }
+
+    #[test]
+    fn only_harn_worktrees_are_reaped() {
+        assert!(in_harn_worktree(Path::new("/r/.harn/worktrees/x")));
+        assert!(!in_harn_worktree(Path::new("/r")));
+        assert!(!in_harn_worktree(Path::new("/r/.harn/worktrees")));
+        assert!(reap_strays(Path::new("/")).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_strays_kills_a_left_behind_background_process() {
+        let d = tempfile::tempdir().unwrap();
+        let wt = d.path().join(".harn/worktrees/card");
+        std::fs::create_dir_all(&wt).unwrap();
+        let out = Command::new("sh")
+            .args(["-c", "sleep 300 >/dev/null 2>&1 & echo $!"])
+            .current_dir(&wt)
+            .output()
+            .unwrap();
+        let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        let alive = || {
+            Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(alive());
+        assert!(reap_strays(&wt).contains(&pid));
+        let gone = (0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            !alive()
+        });
+        assert!(gone, "sleep {pid} still running");
+    }
 
     #[test]
     fn classifier_refusals_carry_their_reason_and_the_mode_is_kept() {
