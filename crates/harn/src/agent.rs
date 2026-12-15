@@ -444,7 +444,34 @@ fn hook_command() -> String {
 
 /// Whether this call has the approver hook.
 fn approver_on(cfg: &AgentConfig, req: &Request) -> bool {
-    cfg.approver == Approver::Jev && req.approver.is_some()
+    // The hook is this binary, which a container does not have.
+    cfg.approver == Approver::Jev && req.approver.is_some() && cfg.container.is_none()
+}
+
+/// Whether Claude Code's own sandbox is turned on: asked for, startable, and
+/// not redundant (a container is already the boundary).
+fn sandbox_on(cfg: &AgentConfig) -> bool {
+    cfg.sandbox && cfg.container.is_none() && sandbox_unavailable().is_none()
+}
+
+/// The program and arguments that start the agent: the CLI itself, or
+/// `docker exec ...` running it in the card's container with `cfg.env`.
+fn agent_command(cfg: &AgentConfig, req: &Request) -> (String, Vec<String>) {
+    let args = adapter_for(cfg.kind).args(cfg, req);
+    match &cfg.container {
+        None => (cfg.command.clone(), args),
+        Some(c) => {
+            let envs: Vec<(String, String)> = cfg
+                .env
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            (
+                "docker".into(),
+                crate::container::exec_args(c, &envs, &cfg.command, &args),
+            )
+        }
+    }
 }
 
 /// The argument list for `claude`, without the program name.
@@ -473,7 +500,7 @@ fn claude_args(cfg: &AgentConfig, req: &Request) -> Vec<String> {
     if !req.system.is_empty() {
         a.extend(["--append-system-prompt".into(), req.system.into()]);
     }
-    let sandboxed = cfg.sandbox && sandbox_unavailable().is_none();
+    let sandboxed = sandbox_on(cfg);
     let hooked = approver_on(cfg, req);
     if sandboxed || hooked {
         let mut settings = if sandboxed {
@@ -928,11 +955,16 @@ fn run_events(
 ) -> Result<AgentResult> {
     let start = Instant::now();
     let adapter = adapter_for(cfg.kind);
-    let mut cmd = Command::new(&cfg.command);
-    for var in inherited_session_vars(std::env::vars(), &cfg.keep_env) {
-        cmd.env_remove(var);
+    let (program, args) = agent_command(cfg, req);
+    let mut cmd = Command::new(&program);
+    // In a container, `docker exec` passes `cfg.env` itself and the parent's
+    // session variables never get in.
+    if cfg.container.is_none() {
+        for var in inherited_session_vars(std::env::vars(), &cfg.keep_env) {
+            cmd.env_remove(var);
+        }
+        cmd.envs(&cfg.env);
     }
-    cmd.envs(&cfg.env);
     if let (true, Some(run)) = (approver_on(cfg, req), &req.approver) {
         // The API key is not set here: the hook reads it from the
         // environment harn already has, or the key file.
@@ -945,18 +977,13 @@ fn run_events(
             .env("HARN_APPROVER_LOG", run.log);
     }
     let mut child = cmd
-        .args(adapter.args(cfg, req))
+        .args(args)
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .with_context(|| {
-            format!(
-                "failed to start `{}`; is it installed and on PATH?",
-                cfg.command
-            )
-        })?;
+        .with_context(|| format!("failed to start `{program}`; is it installed and on PATH?"))?;
     let mut collector = Collector::default();
     let stdout = child.stdout.take().context("agent stdout")?;
     // Lines come from a reader thread so a silent or runaway agent can be
@@ -1074,6 +1101,56 @@ mod tests {
         assert_eq!(d.tool_input["command"], "git push --force");
         assert_eq!(d.reason.as_deref(), Some("Undermining Oversight"));
         assert_eq!(classifier_reason("boom"), None);
+    }
+
+    fn plain_req() -> Request<'static> {
+        Request {
+            prompt: "p",
+            system: "",
+            resume: None,
+            approver: None,
+        }
+    }
+
+    #[test]
+    fn without_a_container_the_command_is_the_agent_itself() {
+        let cfg = AgentConfig::default();
+        let (program, args) = agent_command(&cfg, &plain_req());
+        assert_eq!(program, "claude");
+        assert_eq!(args, claude_args(&cfg, &plain_req()));
+    }
+
+    #[test]
+    fn with_a_container_the_agent_runs_through_docker_exec() {
+        let mut cfg = AgentConfig::default();
+        cfg.env.insert("FOO".into(), "bar".into());
+        cfg.container = Some(crate::container::Container {
+            name: "harn-x".into(),
+            workdir: "/w/x".into(),
+        });
+        let inner = claude_args(&cfg, &plain_req());
+        let (program, args) = agent_command(&cfg, &plain_req());
+        assert_eq!(program, "docker");
+        assert_eq!(args[..6], ["exec", "-w", "/w/x", "-e", "FOO=bar", "harn-x"]);
+        assert_eq!(args[6], "claude");
+        assert_eq!(args[7..], inner[..]);
+    }
+
+    #[test]
+    fn a_container_skips_the_claude_sandbox_settings() {
+        let mut cfg = AgentConfig {
+            sandbox: true,
+            ..AgentConfig::default()
+        };
+        // Where the sandbox can start it is on without a container...
+        assert_eq!(sandbox_on(&cfg), sandbox_unavailable().is_none());
+        // ...and never with one, so no `--settings` goes to the agent.
+        cfg.container = Some(crate::container::Container {
+            name: "harn-x".into(),
+            workdir: "/w/x".into(),
+        });
+        assert!(!sandbox_on(&cfg));
+        assert!(!claude_args(&cfg, &plain_req()).contains(&"--settings".to_string()));
     }
 
     fn settings_of(a: &[String]) -> Option<Value> {

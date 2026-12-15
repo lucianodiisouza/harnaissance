@@ -10,6 +10,7 @@ pub mod cfaccess;
 pub mod checks;
 pub mod compress;
 pub mod config;
+pub mod container;
 pub mod context;
 pub mod deploy;
 pub mod errlog;

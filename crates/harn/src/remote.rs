@@ -126,7 +126,7 @@ pub fn push(root: &Path, remote: &str, checks_: &[String]) -> Result<String> {
                 "{remote}/{branch} moved and its commits conflict with ours; merge them by hand"
             )));
         }
-        let results = checks::run_all(&wt, checks_)?;
+        let results = checks::run_all(&wt, checks_, None)?;
         if !results.iter().all(|r| r.ok) {
             bail!(
                 "{remote}/{branch} moved, and with its commits merged the checks fail:\n{}",

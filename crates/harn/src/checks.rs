@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 
 use crate::compress::compress;
+use crate::container::{self, Container};
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct CheckResult {
@@ -19,11 +20,39 @@ pub struct CheckResult {
     pub errors: String,
 }
 
+/// The environment every check runs with.
+const CHECK_ENV: [(&str, &str); 2] = [("CARGO_TERM_COLOR", "never"), ("NO_COLOR", "1")];
+
+/// The program and arguments that run `command`: `sh -c` on the host, or the
+/// same through `docker exec` in `container`.
+fn check_command(command: &str, container: Option<&Container>) -> (String, Vec<String>) {
+    let sh_args = vec!["-c".to_string(), command.to_string()];
+    match container {
+        None => ("sh".into(), sh_args),
+        Some(c) => {
+            let envs: Vec<(String, String)> = CHECK_ENV
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            (
+                "docker".into(),
+                container::exec_args(c, &envs, "sh", &sh_args),
+            )
+        }
+    }
+}
+
 /// Runs each command with `sh -c` in `dir`, stopping at the first failure.
-pub fn run_all(dir: &Path, commands: &[String]) -> Result<Vec<CheckResult>> {
+/// With `container` (the card's, when `[env]` is set) they run through
+/// `docker exec` instead; a verify step can pass its own container here.
+pub fn run_all(
+    dir: &Path,
+    commands: &[String],
+    container: Option<&Container>,
+) -> Result<Vec<CheckResult>> {
     let mut results = Vec::new();
     for cmd in commands {
-        let r = run_one(dir, cmd)?;
+        let r = run_one(dir, cmd, container)?;
         let ok = r.ok;
         results.push(r);
         if !ok {
@@ -33,14 +62,13 @@ pub fn run_all(dir: &Path, commands: &[String]) -> Result<Vec<CheckResult>> {
     Ok(results)
 }
 
-pub fn run_one(dir: &Path, command: &str) -> Result<CheckResult> {
+pub fn run_one(dir: &Path, command: &str, container: Option<&Container>) -> Result<CheckResult> {
     let start = Instant::now();
-    let out = Command::new("sh")
-        .arg("-c")
-        .arg(command)
+    let (program, args) = check_command(command, container);
+    let out = Command::new(&program)
+        .args(&args)
         .current_dir(dir)
-        .env("CARGO_TERM_COLOR", "never")
-        .env("NO_COLOR", "1")
+        .envs(CHECK_ENV)
         .output()
         .with_context(|| format!("failed to start check `{command}`"))?;
     let ok = out.status.success();
@@ -61,8 +89,15 @@ pub fn run_one(dir: &Path, command: &str) -> Result<CheckResult> {
 }
 
 /// Runs each fix command in `dir`, all of them, whatever their outcome.
-pub fn run_fixes(dir: &Path, commands: &[String]) -> Result<Vec<CheckResult>> {
-    commands.iter().map(|c| run_one(dir, c)).collect()
+pub fn run_fixes(
+    dir: &Path,
+    commands: &[String],
+    container: Option<&Container>,
+) -> Result<Vec<CheckResult>> {
+    commands
+        .iter()
+        .map(|c| run_one(dir, c, container))
+        .collect()
 }
 
 /// The shell's exit code for a command it could not find.
@@ -121,7 +156,7 @@ mod tests {
             "echo 'error: boom' >&2; exit 2".to_string(),
             "touch never".to_string(),
         ];
-        let rs = run_all(d.path(), &cmds).unwrap();
+        let rs = run_all(d.path(), &cmds, None).unwrap();
         assert_eq!(rs.len(), 2);
         assert!(rs[0].ok && rs[0].errors.is_empty());
         assert!(!rs[1].ok);
@@ -138,7 +173,7 @@ mod tests {
     fn fixes_all_run_even_after_a_failure() {
         let d = tempfile::tempdir().unwrap();
         let cmds = vec!["exit 1".to_string(), "touch fixed".to_string()];
-        let rs = run_fixes(d.path(), &cmds).unwrap();
+        let rs = run_fixes(d.path(), &cmds, None).unwrap();
         assert_eq!(rs.len(), 2);
         assert!(!rs[0].ok && rs[1].ok);
         assert!(d.path().join("fixed").exists());
@@ -147,7 +182,7 @@ mod tests {
     #[test]
     fn runs_in_given_dir() {
         let d = tempfile::tempdir().unwrap();
-        let rs = run_all(d.path(), &["touch here".to_string()]).unwrap();
+        let rs = run_all(d.path(), &["touch here".to_string()], None).unwrap();
         assert!(rs[0].ok);
         assert!(d.path().join("here").exists());
     }
@@ -158,6 +193,7 @@ mod tests {
         let rs = run_all(
             d.path(),
             &["true".into(), "harn-no-such-tool --check".into()],
+            None,
         )
         .unwrap();
         assert_eq!(rs[1].exit_code, Some(127));
@@ -167,7 +203,56 @@ mod tests {
             "{msg}"
         );
 
-        let rs = run_all(d.path(), &["exit 1".into()]).unwrap();
+        let rs = run_all(d.path(), &["exit 1".into()], None).unwrap();
         assert_eq!(missing_command(&rs), None);
+    }
+
+    #[test]
+    fn the_command_line_is_sh_or_docker_exec() {
+        assert_eq!(
+            check_command("cargo test", None),
+            (
+                "sh".to_string(),
+                vec!["-c".to_string(), "cargo test".to_string()]
+            )
+        );
+        let c = Container {
+            name: "harn-x".into(),
+            workdir: "/w/x".into(),
+        };
+        let (program, args) = check_command("cargo test", Some(&c));
+        assert_eq!(program, "docker");
+        assert_eq!(
+            args,
+            [
+                "exec",
+                "-w",
+                "/w/x",
+                "-e",
+                "CARGO_TERM_COLOR=never",
+                "-e",
+                "NO_COLOR=1",
+                "harn-x",
+                "sh",
+                "-c",
+                "cargo test"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_missing_program_in_a_container_is_still_named() {
+        // The exec exit code is the shell's 127, with its message.
+        let r = CheckResult {
+            command: "harn-no-such-tool".into(),
+            ok: false,
+            exit_code: Some(127),
+            duration_ms: 0,
+            errors: "sh: 1: harn-no-such-tool: not found\n".into(),
+        };
+        assert_eq!(
+            missing_program(&[r]).map(|m| m.0),
+            Some("harn-no-such-tool".to_string())
+        );
     }
 }
