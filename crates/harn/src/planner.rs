@@ -70,15 +70,32 @@ pub struct Outcome {
 
 /// Resolves each subtask's `depends_on` indices to the real ids already
 /// assigned to the subtasks (`created_ids[i]` is `subtasks[i]`'s id). An
-/// out-of-range index is dropped rather than causing a panic.
-pub fn resolve_depends_on(subtasks: &[PlannedTask], created_ids: &[String]) -> Vec<Vec<String>> {
+/// out-of-range index is dropped rather than causing a panic. A subtask that
+/// lists its own index meant the main card (the first step, which is not in
+/// the array), so that becomes `main_id`; a card never depends on itself.
+pub fn resolve_depends_on(
+    subtasks: &[PlannedTask],
+    created_ids: &[String],
+    main_id: &str,
+) -> Vec<Vec<String>> {
     subtasks
         .iter()
-        .map(|s| {
-            s.depends_on
-                .iter()
-                .filter_map(|&i| created_ids.get(i).cloned())
-                .collect()
+        .enumerate()
+        .map(|(me, s)| {
+            let mut out: Vec<String> = Vec::new();
+            for &i in &s.depends_on {
+                let id = if i == me {
+                    main_id.to_string()
+                } else if let Some(id) = created_ids.get(i) {
+                    id.clone()
+                } else {
+                    continue;
+                };
+                if id != created_ids[me] && !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+            out
         })
         .collect()
 }
@@ -149,8 +166,8 @@ pub fn system_prompt(
          subtask must pass the checks on its own. The main task is the first step.\n\
          - When a subtask needs code another subtask writes first, set its \"depends_on\" \
          to the 0-based indices of those earlier subtasks in the \"subtasks\" array (the \
-         main task is not in that array and cannot be a dependency); it will wait until \
-         they land. Leave it empty when subtasks are independent.\n\
+         main task is not in that array and cannot be a dependency, and a subtask never \
+         lists its own index); it will wait until they land. Leave it empty when subtasks are independent.\n\
          - When this card's own work needs the output of one of the other cards listed \
          above, set \"depends_on_cards\" to that card's number and explain it in the \
          spec's Context with \"Depends on #N because …\". Leave it empty otherwise.\n\
@@ -161,7 +178,7 @@ pub fn system_prompt(
          End your answer with one line: {PLAN_MARKER} followed by JSON \
          {{\"title\": \"...\", \"body\": \"...\", \"agent\": null, \"depends_on_cards\": [], \
          \"touches\": [], \"subtasks\": [{{\"title\": \"...\", \"body\": \"...\", \"agent\": null, \
-         \"depends_on\": [0], \"touches\": [], \"project\": null}}]}}.\n\n\
+         \"depends_on\": [], \"touches\": [], \"project\": null}}]}}.\n\n\
          {spec}\n\n\
          Repository context:\n{ctx}",
         spec = crate::board::SPEC_FORMAT,
@@ -275,12 +292,24 @@ mod tests {
                 depends_on: vec![0, 9],
                 ..Default::default()
             },
+            PlannedTask {
+                title: "D".into(),
+                depends_on: vec![3],
+                ..Default::default()
+            },
         ];
-        let ids = vec!["id-a".to_string(), "id-b".to_string(), "id-c".to_string()];
-        let resolved = resolve_depends_on(&subtasks, &ids);
+        let ids = vec![
+            "id-a".to_string(),
+            "id-b".to_string(),
+            "id-c".to_string(),
+            "id-d".to_string(),
+        ];
+        let resolved = resolve_depends_on(&subtasks, &ids, "main");
         assert_eq!(resolved[0], Vec::<String>::new());
         assert_eq!(resolved[1], vec!["id-a".to_string()]);
         assert_eq!(resolved[2], vec!["id-a".to_string()]);
+        // Its own index meant the main card.
+        assert_eq!(resolved[3], vec!["main".to_string()]);
     }
 
     #[test]

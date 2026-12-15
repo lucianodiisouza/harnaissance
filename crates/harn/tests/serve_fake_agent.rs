@@ -427,6 +427,65 @@ fn planner_resolves_cross_card_dependencies_by_number_and_drops_the_rest() {
     );
 }
 
+const PLAN_SELF_DEP_AGENT: &str = r#"#!/bin/sh
+emit() { printf '{"type":"result","is_error":false,"result":"%s","session_id":"s1","num_turns":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5}}\n' "$1"; }
+case "$*" in
+  *"Plan this request"*)
+    emit 'PLAN: {\"title\": \"Main\", \"body\": \"spec\", \"subtasks\": [{\"title\": \"Sub\", \"depends_on\": [0]}]}' ;;
+esac
+"#;
+
+/// A subtask that lists its own index meant the main card: it depends on
+/// the parent's id, never on itself.
+#[test]
+fn a_planned_subtask_never_depends_on_itself() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let agent = d.path().join("fake-agent");
+    std::fs::write(&agent, PLAN_SELF_DEP_AGENT).unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = []\nfixes = []\n[agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "demo" }),
+    );
+    let main = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "demo", "title": "main card" }),
+    );
+    let main_id = main["id"].as_str().unwrap().to_string();
+    let url = format!("/api/tasks/{main_id}");
+    call(&app, Method::Post, &format!("{url}/plan"), json!(null));
+    wait_until(&app, &url, |t| t["planning"] == false);
+    let board = harn::board::Board::open(&repo);
+    let sub = board
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.title == "Sub")
+        .expect("subtask created");
+    assert_ne!(sub.depends_on, vec![sub.id.clone()]);
+    assert_eq!(sub.depends_on, vec![main_id]);
+}
+
 #[test]
 fn a_missing_check_program_fails_the_card_and_is_named_before_denials() {
     let d = tempfile::tempdir().unwrap();

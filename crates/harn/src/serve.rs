@@ -1298,7 +1298,7 @@ impl App {
                 let mut subs = Vec::new();
                 let created_ids: Vec<String> =
                     o.plan.subtasks.iter().map(|_| board::new_id()).collect();
-                let depends_on = planner::resolve_depends_on(&o.plan.subtasks, &created_ids);
+                let depends_on = planner::resolve_depends_on(&o.plan.subtasks, &created_ids, &t.id);
                 for (i, sub) in o.plan.subtasks.iter().enumerate() {
                     order += 0.001;
                     let target = sub
