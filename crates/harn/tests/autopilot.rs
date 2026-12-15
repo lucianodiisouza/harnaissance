@@ -42,6 +42,10 @@ struct Env {
 }
 
 fn setup(toml: &str) -> Env {
+    setup_with("checks = [\"grep -q fixed done.txt\"]\n", toml)
+}
+
+fn setup_with(checks: &str, toml: &str) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     let repo = root.join("repo");
@@ -52,7 +56,7 @@ fn setup(toml: &str) -> Env {
     std::fs::write(
         repo.join("harn.toml"),
         format!(
-            "checks = [\"grep -q fixed done.txt\"]\nfixes = []\n{toml}\n[agent]\ncommand = \"{}\"\n",
+            "{checks}fixes = []\n{toml}\n[agent]\ncommand = \"{}\"\n",
             agent.display()
         ),
     )
@@ -836,4 +840,44 @@ fn near_the_limit_finishes_in_flight_work_and_holds_fresh_cards_back() {
         backlog["column"], "review",
         "planned, run and landed in review once finish mode lifted"
     );
+}
+
+/// Without any `checks`, a passed and approved card never merges on its own:
+/// it stays in Review with a note saying why. A person can still merge it.
+#[test]
+fn without_checks_autopilot_leaves_the_card_in_review() {
+    let e = setup_with(
+        "checks = []\n",
+        "[review]\nenabled = true\n[autopilot]\nqueue = true\nland = \"merge\"",
+    );
+    let id = new_card(&e.app, "ready");
+    let url = format!("/api/tasks/{id}");
+    drive(&e.app, &url, |t| t["column"] == "review");
+    idle(&e.app);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let texts = loop {
+        let chat = call(&e.app, Method::Get, &format!("{url}/chat"), json!(null));
+        let texts: Vec<String> = chat
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["text"].as_str().unwrap().to_string())
+            .collect();
+        if texts
+            .iter()
+            .any(|t| t.starts_with("No checks are configured"))
+            || Instant::now() > deadline
+        {
+            break texts;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        texts.iter().any(|t| t == "No checks are configured, so autopilot will not merge this. Add checks in harn.toml or accept the proposal in Config."),
+        "{texts:?}"
+    );
+    let t = call(&e.app, Method::Get, &url, json!(null));
+    assert_eq!(t["column"], "review", "{t}");
+    call(&e.app, Method::Post, &format!("{url}/merge"), json!(null));
+    assert_eq!(git(&e.repo, "cat done.txt"), "fixed");
 }

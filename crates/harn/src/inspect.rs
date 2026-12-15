@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{config, context, git};
 
@@ -209,10 +209,9 @@ fn detect(root: &Path, dir: &str) -> Vec<Stack> {
     out
 }
 
-/// A starting harn.toml for `stacks`. Commands of a stack in a subfolder run
-/// from it (`cd web && …`). Without any stack the checks are left empty, and
-/// the comment says so: an agent's work then passes as soon as it ends.
-pub fn propose_toml(stacks: &[Stack]) -> String {
+/// The checks and fixes of `stacks`; commands of a stack in a subfolder run
+/// from it (`cd web && …`).
+fn commands(stacks: &[Stack]) -> (Vec<String>, Vec<String>) {
     let scoped = |dir: &str, cmd: &str| {
         if dir.is_empty() {
             cmd.to_string()
@@ -220,6 +219,82 @@ pub fn propose_toml(stacks: &[Stack]) -> String {
             format!("cd {dir} && {cmd}")
         }
     };
+    let all = |pick: fn(&Stack) -> &Vec<String>| -> Vec<String> {
+        stacks
+            .iter()
+            .flat_map(|s| pick(s).iter().map(|c| scoped(&s.dir, c)))
+            .collect()
+    };
+    (all(|s| &s.checks), all(|s| &s.fixes))
+}
+
+/// Checks harn proposes for a project that has none, kept under `.harn/`
+/// until a person accepts them (or autopilot applies them).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Proposal {
+    pub checks: Vec<String>,
+    pub fixes: Vec<String>,
+}
+
+const PROPOSAL_FILE: &str = "proposed-checks.json";
+
+fn proposal_path(root: &Path) -> PathBuf {
+    root.join(git::HARN_DIR).join(PROPOSAL_FILE)
+}
+
+/// Looks at the project again and stores the checks of the stacks it finds.
+/// None (and nothing stored) while no stack gives any.
+pub fn propose_checks(root: &Path) -> Result<Option<Proposal>> {
+    let (checks, fixes) = commands(&inspect(root)?.stacks);
+    if checks.is_empty() {
+        clear_proposal(root);
+        return Ok(None);
+    }
+    let proposal = Proposal { checks, fixes };
+    let path = proposal_path(root);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, serde_json::to_string_pretty(&proposal)?)?;
+    Ok(Some(proposal))
+}
+
+pub fn load_proposal(root: &Path) -> Option<Proposal> {
+    serde_json::from_str(&std::fs::read_to_string(proposal_path(root)).ok()?).ok()
+}
+
+pub fn clear_proposal(root: &Path) {
+    let _ = std::fs::remove_file(proposal_path(root));
+}
+
+/// `text` (a harn.toml) with `checks` and `fixes` set from `p`; every other
+/// key and comment stays.
+pub fn apply_proposal(text: &str, p: &Proposal) -> Result<String> {
+    use toml_edit::{Array, DocumentMut};
+    let mut doc: DocumentMut = text.parse().context("invalid harn.toml")?;
+    let arr = |v: &[String]| v.iter().map(String::as_str).collect::<Array>();
+    doc["checks"] = toml_edit::value(arr(&p.checks));
+    doc["fixes"] = toml_edit::value(arr(&p.fixes));
+    Ok(doc.to_string())
+}
+
+/// Writes the stored proposal into the project's harn.toml and clears it.
+/// Returns what was applied, or None when there was no proposal.
+pub fn accept_proposal(root: &Path) -> Result<Option<Proposal>> {
+    let Some(p) = load_proposal(root) else {
+        return Ok(None);
+    };
+    let path = root.join(config::FILE_NAME);
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    std::fs::write(&path, apply_proposal(&text, &p)?)?;
+    clear_proposal(root);
+    Ok(Some(p))
+}
+
+/// A starting harn.toml for `stacks`. Commands of a stack in a subfolder run
+/// from it (`cd web && …`). Without any stack the checks are left empty, and
+/// the comment says so: an agent's work then passes as soon as it ends.
+pub fn propose_toml(stacks: &[Stack]) -> String {
     let list = |v: Vec<String>| {
         if v.is_empty() {
             "[]".to_string()
@@ -228,14 +303,7 @@ pub fn propose_toml(stacks: &[Stack]) -> String {
             format!("[\n{}\n]", items.join("\n"))
         }
     };
-    let checks: Vec<String> = stacks
-        .iter()
-        .flat_map(|s| s.checks.iter().map(|c| scoped(&s.dir, c)))
-        .collect();
-    let fixes: Vec<String> = stacks
-        .iter()
-        .flat_map(|s| s.fixes.iter().map(|c| scoped(&s.dir, c)))
-        .collect();
+    let (checks, fixes) = commands(stacks);
     let note = if checks.is_empty() {
         "# No build, lint or test command found. Add the ones that must pass,\n\
          # or every card goes to Review as soon as the agent stops.\n"
@@ -343,5 +411,27 @@ mod tests {
         assert_eq!(f.files, 1);
         assert!(f.toml.contains("No build, lint or test command found"));
         assert!(config::Config::parse(&f.toml).unwrap().checks.is_empty());
+    }
+
+    #[test]
+    fn proposes_checks_and_applies_them_keeping_other_keys() {
+        let d = repo(&[("harn.toml", "max_attempts = 5\n"), ("Cargo.toml", "")]);
+        let p = propose_checks(d.path()).unwrap().expect("a Rust stack");
+        assert!(p.checks.contains(&"cargo test".to_string()));
+        assert_eq!(load_proposal(d.path()), Some(p.clone()));
+        let out = apply_proposal("# note\nmax_attempts = 5\n", &p).unwrap();
+        assert!(out.starts_with("# note\n"));
+        let c = config::Config::parse(&out).unwrap();
+        assert_eq!(c.checks, p.checks);
+        assert_eq!(c.fixes, p.fixes);
+        assert_eq!(c.max_attempts, 5);
+        accept_proposal(d.path()).unwrap().unwrap();
+        assert!(load_proposal(d.path()).is_none());
+        let text = std::fs::read_to_string(d.path().join("harn.toml")).unwrap();
+        assert_eq!(config::Config::parse(&text).unwrap().checks, p.checks);
+
+        let none = repo(&[("README.md", "x")]);
+        assert!(propose_checks(none.path()).unwrap().is_none());
+        assert!(load_proposal(none.path()).is_none());
     }
 }

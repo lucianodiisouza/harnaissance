@@ -1061,6 +1061,7 @@ impl App {
             .as_ref()
             .map(|c| c.autopilot.clone())
             .unwrap_or_default();
+        let no_checks = cfg.as_ref().is_ok_and(|c| c.checks.is_empty());
         if let Some(why) = cfg
             .as_ref()
             .ok()
@@ -1250,7 +1251,12 @@ impl App {
                 ),
             );
         }
-        if approved && !resent && autopilot.land == config::Land::Merge {
+        let held = reached == Some(Column::Review)
+            && !resent
+            && self.hold_without_checks(p, &board, &task.id, &autopilot, approved, no_checks);
+        if held {
+            // Stays in Review for a person.
+        } else if approved && !resent && autopilot.land == config::Land::Merge {
             self.land_or_requeue(p, &task.id);
         } else if approved && !resent && autopilot.land == config::Land::Pr {
             if let Err(Fail(_, msg)) = self.open_pr(&task.id) {
@@ -1267,6 +1273,52 @@ impl App {
             }
         }
         self.running.lock().unwrap().remove(&task.id);
+    }
+
+    /// For a card that reached Review in a project with no `checks`: looks
+    /// for a stack again and proposes its checks (autopilot applies them).
+    /// True when autopilot must not land the card because none exist.
+    fn hold_without_checks(
+        &self,
+        p: &Project,
+        board: &Board,
+        id: &str,
+        autopilot: &config::Autopilot,
+        approved: bool,
+        no_checks: bool,
+    ) -> bool {
+        if !no_checks {
+            return false;
+        }
+        let proposal = crate::inspect::propose_checks(&p.path).ok().flatten();
+        let on = autopilot.queue || autopilot.plan || autopilot.land != config::Land::Review;
+        if let (Some(_), true) = (&proposal, on) {
+            if let Ok(Some(done)) = crate::inspect::accept_proposal(&p.path) {
+                let _ = board.post(
+                    id,
+                    &ChatEntry::new(
+                        "harn",
+                        "status",
+                        format!(
+                            "No checks were configured; autopilot applied the ones it found in harn.toml: {}",
+                            done.checks.join(", ")
+                        ),
+                    ),
+                );
+                return false;
+            }
+        }
+        if approved && autopilot.land != config::Land::Review {
+            let _ = board.post(
+                id,
+                &ChatEntry::new(
+                    "harn",
+                    "status",
+                    "No checks are configured, so autopilot will not merge this. Add checks in harn.toml or accept the proposal in Config.",
+                ),
+            );
+        }
+        true
     }
 
     /// Holds the worker back until `reset` (epoch ms), or for a backoff of
@@ -1890,7 +1942,19 @@ impl App {
                 let p = self.project(id)?;
                 let text =
                     std::fs::read_to_string(p.path.join(config::FILE_NAME)).unwrap_or_default();
-                Ok(json!({ "text": text, "file": config::FILE_NAME }))
+                let no_checks = Config::load(&p.path).is_ok_and(|c| c.checks.is_empty());
+                let proposed = crate::inspect::load_proposal(&p.path).filter(|_| no_checks);
+                Ok(json!({ "text": text, "file": config::FILE_NAME, "proposedChecks": proposed }))
+            }
+            (Post, ["api", "projects", id, "config", "accept"]) => {
+                let p = self.project(id)?;
+                match crate::inspect::accept_proposal(&p.path) {
+                    Ok(Some(done)) => {
+                        Ok(json!({ "ok": true, "proposedChecks": null, "applied": done }))
+                    }
+                    Ok(None) => Err(conflict("there is no proposal to accept")),
+                    Err(e) => Err(bad(format!("{e:#}"))),
+                }
             }
             (Put, ["api", "projects", id, "config"]) => {
                 let p = self.project(id)?;
