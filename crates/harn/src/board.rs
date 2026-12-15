@@ -173,9 +173,34 @@ pub struct Task {
     /// next run says so and clears it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_hand: bool,
+    /// The route each role ran on, one record per run and role.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<RouteRecord>,
 }
 
+/// The route a role used in one run, and why it was chosen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RouteRecord {
+    /// The run log file name (empty when the call has no log).
+    pub run: String,
+    pub role: String,
+    pub route: String,
+    pub reason: String,
+}
+
+/// Records kept on a card: the newest ones.
+const MAX_ROUTE_RECORDS: usize = 40;
+
 impl Task {
+    /// Stores `rec`, replacing the record of the same run and role.
+    pub fn record_route(&mut self, rec: RouteRecord) {
+        self.routes
+            .retain(|r| !(r.run == rec.run && r.role == rec.role));
+        self.routes.push(rec);
+        let extra = self.routes.len().saturating_sub(MAX_ROUTE_RECORDS);
+        self.routes.drain(..extra);
+    }
+
     pub fn new(project: &str, title: &str, body: &str, column: Column, order: f64) -> Self {
         let now = now_ms() as u64;
         Self {
@@ -217,6 +242,7 @@ impl Task {
             session: None,
             paused: false,
             by_hand: false,
+            routes: Vec::new(),
         }
     }
 
@@ -638,6 +664,29 @@ mod tests {
         let old: Task = serde_json::from_value(old).unwrap();
         assert_eq!(old.session, None);
         assert!(!old.paused);
+    }
+
+    #[test]
+    fn a_route_record_replaces_the_same_run_and_role() {
+        let mut t = Task::new("p", "t", "", Column::Ready, 1.0);
+        let rec = |run: &str, role: &str, route: &str| RouteRecord {
+            run: run.into(),
+            role: role.into(),
+            route: route.into(),
+            reason: String::new(),
+        };
+        t.record_route(rec("r1", "implementer", "a"));
+        t.record_route(rec("r1", "reviewer", "b"));
+        t.record_route(rec("r1", "implementer", "c"));
+        t.record_route(rec("r2", "implementer", "a"));
+        let got: Vec<(&str, &str)> = t
+            .routes
+            .iter()
+            .map(|r| (r.run.as_str(), r.route.as_str()))
+            .collect();
+        assert_eq!(got, [("r1", "b"), ("r1", "c"), ("r2", "a")]);
+        let v = serde_json::to_value(Task::new("p", "t", "", Column::Ready, 1.0)).unwrap();
+        assert!(v.get("routes").is_none(), "omitted when empty");
     }
 
     #[test]

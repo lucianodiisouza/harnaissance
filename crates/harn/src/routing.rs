@@ -276,9 +276,182 @@ fn default_routes(cfg: &Config) -> Vec<Route> {
     ]
 }
 
+/// The command that speaks `kind`'s protocol, when a route changes the CLI.
+pub fn default_command(kind: AgentKind) -> &'static str {
+    kind_name(kind)
+}
+
+/// What can run now, in one place: the CLIs the catalog found, the providers
+/// with a stored key, and the routes cooling down.
+pub fn availability(
+    reg: Option<&crate::projects::Registry>,
+    catalog: &[crate::catalog::Entry],
+    cooling: BTreeMap<String, u64>,
+    now_ms: u64,
+) -> Availability {
+    Availability {
+        installed: catalog.iter().filter(|e| e.found).map(|e| e.kind).collect(),
+        providers: reg
+            .map(|r| {
+                crate::providers::PROVIDERS
+                    .iter()
+                    .filter(|p| r.provider_key(p.id).is_some())
+                    .map(|p| p.id.to_string())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        cooling,
+        now_ms,
+    }
+}
+
+/// Whether routes pick the agent for `role` on `card`. They do when the
+/// project has `[[routing.routes]]`. Without them the old rules stay when a
+/// card's own agent, a profile's model or the `[models]` tiers already fix it.
+pub fn active(cfg: &Config, role: RouteRole, card: &crate::board::Task) -> bool {
+    if !cfg.routing.routes.is_empty() {
+        return true;
+    }
+    let m = &cfg.models;
+    if m.light.is_some() || m.standard.is_some() || m.heavy.is_some() {
+        return false;
+    }
+    if role == RouteRole::Implementer && card.agent.is_some() {
+        return false;
+    }
+    !cfg.role
+        .as_ref()
+        .is_some_and(|r| cfg.profile(&r.name).is_some_and(|p| p.model.is_some()))
+}
+
+/// The request for `card` in `role`.
+pub fn request(
+    role: RouteRole,
+    card: &crate::board::Task,
+    attempt: u32,
+    avoid: Option<&str>,
+) -> Request {
+    Request {
+        role,
+        text: format!("{}\n{}", card.title, card.body),
+        touches: card.touches.clone(),
+        attempt,
+        avoid: avoid.map(String::from),
+    }
+}
+
+/// [`choose`] for the agent `cfg` runs: its own CLI and provider count as
+/// available, since the project configured them.
+pub fn pick(cfg: &Config, req: &Request, avail: &Availability) -> Option<Choice> {
+    let mut a = avail.clone();
+    if !a.installed.contains(&cfg.agent.kind) {
+        a.installed.push(cfg.agent.kind);
+    }
+    if let Some(p) = &cfg.agent.provider {
+        if !a.providers.contains(p) {
+            a.providers.push(p.clone());
+        }
+    }
+    choose(cfg, req, &a)
+}
+
+/// A second opinion: a route other than `avoid` when one is eligible, else
+/// the same route.
+pub fn pick_other(cfg: &Config, req: &Request, avail: &Availability) -> Option<Choice> {
+    pick(cfg, req, avail).or_else(|| {
+        let same = Request {
+            avoid: None,
+            ..req.clone()
+        };
+        pick(cfg, &same, avail)
+    })
+}
+
+/// Makes `agent` run the route `c`. The provider's key goes to this config
+/// only; a route with no provider hands over none.
+pub fn apply(
+    agent: &mut crate::config::AgentConfig,
+    c: &Choice,
+    reg: Option<&crate::projects::Registry>,
+) {
+    if agent.kind != c.agent {
+        agent.kind = c.agent;
+        agent.command = default_command(c.agent).into();
+        agent.extra_args.clear();
+        agent.model = None;
+        agent.effort = None;
+    }
+    if c.model.is_some() {
+        agent.model = c.model.clone();
+    }
+    if c.effort.is_some() {
+        agent.effort = c.effort.clone();
+    }
+    agent.provider = c.provider.clone();
+    agent.load_provider_key(reg);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apply_sets_the_route_and_only_its_providers_key() {
+        let mut a = Config::default().agent;
+        a.provider = Some("anthropic".into());
+        let c = Choice {
+            route: "r".into(),
+            agent: AgentKind::Codex,
+            provider: None,
+            model: Some("gpt-5".into()),
+            effort: Some("high".into()),
+            reason: String::new(),
+        };
+        apply(&mut a, &c, None);
+        assert_eq!(a.kind, AgentKind::Codex);
+        assert_eq!(a.command, "codex");
+        assert_eq!(a.model.as_deref(), Some("gpt-5"));
+        assert_eq!(a.effort.as_deref(), Some("high"));
+        assert_eq!(a.provider, None);
+        assert!(a.provider_env.0.is_empty());
+    }
+
+    #[test]
+    fn pick_other_prefers_a_different_route_and_falls_back_to_the_same() {
+        let c = cfg(ROUTES);
+        let avail = Availability {
+            installed: vec![AgentKind::Claude, AgentKind::Codex],
+            ..all()
+        };
+        let mut r = req(RouteRole::Reviewer, "text");
+        r.avoid = Some("reviewer".into());
+        let other = pick_other(&c, &r, &avail).unwrap();
+        assert_ne!(other.route, "reviewer");
+        let one = cfg("[[routing.routes]]\nname = \"only\"\nagent = \"claude\"");
+        r.avoid = Some("only".into());
+        assert_eq!(pick_other(&one, &r, &avail).unwrap().route, "only");
+    }
+
+    #[test]
+    fn active_follows_routes_tiers_and_fixed_agents() {
+        let card = crate::board::Task::new("p", "t", "", crate::board::Column::Ready, 1.0);
+        assert!(active(&Config::default(), RouteRole::Implementer, &card));
+        assert!(!active(
+            &cfg("[models]\nstandard = \"m\""),
+            RouteRole::Implementer,
+            &card
+        ));
+        assert!(active(
+            &cfg(
+                "[models]\nstandard = \"m\"\n[[routing.routes]]\nname = \"a\"\nagent = \"claude\""
+            ),
+            RouteRole::Implementer,
+            &card
+        ));
+        let mut fixed = card.clone();
+        fixed.agent = Some("x".into());
+        assert!(!active(&Config::default(), RouteRole::Implementer, &fixed));
+    }
 
     fn req(role: RouteRole, text: &str) -> Request {
         Request {

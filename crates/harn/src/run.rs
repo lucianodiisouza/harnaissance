@@ -10,13 +10,14 @@ use serde_json::json;
 use crate::agent::{self, Cancel, ToolCall, Usage};
 use crate::board::{Column, Task};
 use crate::checks;
-use crate::config::Config;
+use crate::config::{Config, RouteRole};
 use crate::container::{self, Container};
 use crate::context;
 use crate::git;
 use crate::index;
 use crate::models;
 use crate::projects::Registry;
+use crate::routing;
 use crate::runlog::RunLog;
 use crate::slug::slugify;
 use crate::verify;
@@ -64,6 +65,46 @@ pub struct Summary {
     /// The agent's session id after the last call, for a later resume.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// The route each role ran on (the last one, per role).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<RouteUse>,
+    /// The route of the call that hit the usage limit, when it was routed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_route: Option<String>,
+}
+
+/// A route a role ran on, and why it was chosen.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RouteUse {
+    pub role: String,
+    pub route: String,
+    pub reason: String,
+}
+
+impl Summary {
+    /// Notes the route `role` ran on, replacing an earlier one of that role.
+    fn note_route(&mut self, role: RouteRole, c: &routing::Choice) {
+        self.routes.retain(|r| r.role != role.as_str());
+        self.routes.push(RouteUse {
+            role: role.as_str().into(),
+            route: c.route.clone(),
+            reason: c.reason.clone(),
+        });
+    }
+}
+
+/// The run log event for a chosen route.
+fn route_event(attempt: u32, role: RouteRole, c: &routing::Choice) -> serde_json::Value {
+    json!({
+        "attempt": attempt,
+        "role": role.as_str(),
+        "route": c.route,
+        "agent": c.agent,
+        "provider": c.provider,
+        "model": c.model,
+        "effort": c.effort,
+        "reason": c.reason,
+    })
 }
 
 /// The cost cap for this run is spent (`max_cost_usd`, 0 meaning none).
@@ -196,6 +237,7 @@ pub fn run(cwd: &Path, task: &str, cfg: &Config, base: Option<&str>) -> Result<S
         None,
         None,
         None,
+        None,
         &mut |_| {},
     )
 }
@@ -206,7 +248,8 @@ pub fn run(cwd: &Path, task: &str, cfg: &Config, base: Option<&str>) -> Result<S
 /// (a change request on work already done). `reg`, when given, is used to
 /// find the group `cwd`'s project belongs to, if any, so the group's shared
 /// context files are included. `card` is the board card behind the task, for
-/// the model choice; without one it is made from the task text.
+/// the model choice; without one it is made from the task text. `avail` says
+/// which routes can run now; without it only the configured agent can.
 #[allow(clippy::too_many_arguments)]
 pub fn run_observed(
     cwd: &Path,
@@ -218,6 +261,7 @@ pub fn run_observed(
     card: Option<&Task>,
     cancel: Option<&Cancel>,
     steer: Option<&agent::Steer>,
+    avail: Option<&routing::Availability>,
     on_start: &mut dyn FnMut(&Started),
 ) -> Result<Summary> {
     let made;
@@ -351,7 +395,11 @@ pub fn run_observed(
         model: None,
         model_reason: None,
         session: None,
+        routes: Vec::new(),
+        limit_route: None,
     };
+    let avail = avail.cloned().unwrap_or_default();
+    let mut impl_route: Option<String> = None;
     // With `[env]`, the agent and the checks run in this card's container.
     // It goes with the run, except across a usage-limit pause that resumes it.
     let mut guard = ContainerGuard::default();
@@ -427,16 +475,37 @@ pub fn run_observed(
         ));
         let _ = std::fs::remove_file(&approver_log);
         let approver_task = approver_task(task);
-        let choice = models::choose(cfg, models::Role::Implementer, card, attempt);
-        if let Some(m) = &choice.model {
-            agent_cfg.model = Some(m.clone());
-        }
+        let routed = if routing::active(cfg, RouteRole::Implementer, card) {
+            let rq = routing::request(RouteRole::Implementer, card, attempt, None);
+            routing::pick(cfg, &rq, &avail)
+        } else {
+            None
+        };
+        let (tier, reason) = match &routed {
+            Some(c) => {
+                // This call gets its own route's provider key and no other.
+                routing::apply(&mut agent_cfg, c, reg);
+                log.hide(agent_cfg.provider_env.0.values());
+                summary.note_route(RouteRole::Implementer, c);
+                impl_route = Some(c.route.clone());
+                log.event("route", &route_event(attempt, RouteRole::Implementer, c))?;
+                (None, c.reason.clone())
+            }
+            None => {
+                let choice = models::choose(cfg, models::Role::Implementer, card, attempt);
+                if let Some(m) = &choice.model {
+                    agent_cfg.model = Some(m.clone());
+                }
+                (choice.tier.map(|t| t.as_str()), choice.reason)
+            }
+        };
         summary.model = agent_cfg.model.clone();
-        summary.model_reason = Some(choice.reason.clone());
+        summary.model_reason = Some(reason.clone());
         let model_event = json!({
             "model": agent_cfg.model,
-            "model_tier": choice.tier.map(|t| t.as_str()),
-            "model_reason": choice.reason,
+            "model_tier": tier,
+            "model_reason": reason,
+            "route": routed.as_ref().map(|c| &c.route),
         });
         // A message sent to the running agent ends a call at a turn boundary;
         // the next call resumes the session with it, within the same attempt.
@@ -502,6 +571,9 @@ pub fn run_observed(
             summary.error = Some(res.result.clone());
             summary.usage_limit =
                 agent::limit_hit(&res, crate::runlog::now_ms() as u64).map(|r| r.unwrap_or(0));
+            if summary.usage_limit.is_some() {
+                summary.limit_route = impl_route.clone();
+            }
             log.event(
                 "attempt",
                 &json!({ "n": attempt, "agent": res, "checks": [], "model": model_event }),
@@ -633,9 +705,26 @@ pub fn run_observed(
             review_rounds += 1;
             eprintln!("harn: attempt {attempt}: review round {review_rounds}");
             let mut rcfg = rcfg.clone();
-            let rc = models::choose(&rcfg, models::Role::Reviewer, card, attempt);
-            if let Some(m) = rc.model {
-                rcfg.agent.model = Some(m);
+            let rroute = if routing::active(&rcfg, RouteRole::Reviewer, card) {
+                let rq =
+                    routing::request(RouteRole::Reviewer, card, attempt, impl_route.as_deref());
+                routing::pick_other(&rcfg, &rq, &avail)
+            } else {
+                None
+            };
+            match &rroute {
+                Some(c) => {
+                    routing::apply(&mut rcfg.agent, c, reg);
+                    log.hide(rcfg.agent.provider_env.0.values());
+                    summary.note_route(RouteRole::Reviewer, c);
+                    log.event("route", &route_event(attempt, RouteRole::Reviewer, c))?;
+                }
+                None => {
+                    let rc = models::choose(&rcfg, models::Role::Reviewer, card, attempt);
+                    if let Some(m) = rc.model {
+                        rcfg.agent.model = Some(m);
+                    }
+                }
             }
             let (verdict, rres) = review(
                 &wt,
@@ -983,6 +1072,8 @@ mod tests {
             model: None,
             model_reason: None,
             session: None,
+            routes: Vec::new(),
+            limit_route: None,
         };
         assert!(render(&s).contains("tools:    Bash 2, Edit 1 (1 failed)\n"));
         assert!(!render(&Summary {
@@ -990,5 +1081,47 @@ mod tests {
             ..s
         })
         .contains("tools:"));
+    }
+
+    #[test]
+    fn note_route_keeps_the_last_route_per_role() {
+        let mut s = Summary {
+            status: Status::Passed,
+            task: "t".into(),
+            branch: "b".into(),
+            worktree: PathBuf::new(),
+            base: "m".into(),
+            attempts: 1,
+            commits: Vec::new(),
+            usage: Usage::default(),
+            cost_usd: 0.0,
+            tools: Vec::new(),
+            log: PathBuf::new(),
+            error: None,
+            review: None,
+            usage_limit: None,
+            model: None,
+            model_reason: None,
+            session: None,
+            routes: Vec::new(),
+            limit_route: None,
+        };
+        let choice = |route: &str| routing::Choice {
+            route: route.into(),
+            agent: crate::config::AgentKind::Claude,
+            provider: None,
+            model: None,
+            effort: None,
+            reason: format!("{route}: default"),
+        };
+        s.note_route(RouteRole::Implementer, &choice("a"));
+        s.note_route(RouteRole::Reviewer, &choice("b"));
+        s.note_route(RouteRole::Implementer, &choice("c"));
+        let got: Vec<(&str, &str)> = s
+            .routes
+            .iter()
+            .map(|r| (r.role.as_str(), r.route.as_str()))
+            .collect();
+        assert_eq!(got, [("reviewer", "b"), ("implementer", "c")]);
     }
 }

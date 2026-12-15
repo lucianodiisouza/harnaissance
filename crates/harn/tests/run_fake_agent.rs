@@ -109,7 +109,15 @@ fn retries_with_feedback_then_commits_on_branch() {
     let feed: Vec<&serde_json::Value> = all.iter().filter(|e| e["event"] == "feed").collect();
     assert!(!feed.is_empty());
     assert_eq!(feed[0]["attempt"], 1);
-    let events: Vec<serde_json::Value> = all.into_iter().filter(|e| e["event"] != "feed").collect();
+    // Each attempt logs the route it ran on; without `[routing]` that is `standard`.
+    let routes: Vec<&serde_json::Value> = all.iter().filter(|e| e["event"] == "route").collect();
+    assert_eq!(routes.len(), 2);
+    assert_eq!(routes[0]["route"], "standard");
+    assert_eq!(routes[0]["role"], "implementer");
+    let events: Vec<serde_json::Value> = all
+        .into_iter()
+        .filter(|e| e["event"] != "feed" && e["event"] != "route")
+        .collect();
     let names: Vec<&str> = events
         .iter()
         .map(|e| e["event"].as_str().unwrap())
