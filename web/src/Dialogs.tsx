@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { PickRepo } from "./PickRepo";
-import { addGroup, api, useAgents, usePoll, type Column, type Priority, type Project, type ServerInfo, type Settings, type Task } from "./api";
+import { addGroup, api, useAgents, usePoll, type Column, type Priority, type Project, type ProviderStatus, type ServerInfo, type Settings, type Task } from "./api";
 import { cardRef, PRIORITIES } from "./cards";
-import { Actions, Button, Choice, CodeBlock, ErrorBlock, Field, FieldError, Form, FormSep, Hint, Input, List, Modal, MoneyInput, Picker, Textarea } from "./ui";
+import { ago } from "./format";
+import { Actions, Button, Choice, CodeBlock, ConfirmButton, ErrorBlock, Field, FieldError, Form, FormSep, Hint, Input, List, Modal, MoneyInput, Picker, Pill, Textarea } from "./ui";
 import { subscribeToPush, unsubscribeFromPush } from "./push";
 import "./Dialogs.css";
 
@@ -437,6 +438,8 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
             </Field>
           )}
           <FormSep />
+          <Providers />
+          <FormSep />
           <ServerControls />
           <FormSep />
           <ThemeChoice />
@@ -454,6 +457,106 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
         </Form>
       )}
     </Modal>
+  );
+}
+
+/** Provider keys: write-only. The server says whether a key is set and when, never the key. */
+function Providers() {
+  const [list, setList] = useState<ProviderStatus[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const load = () =>
+    api<ProviderStatus[]>("GET", "/api/providers")
+      .then(setList)
+      .catch((e) => setError((e as Error).message));
+  useEffect(() => {
+    load();
+  }, []);
+  return (
+    <div className="field">
+      <span className="field-label">Providers</span>
+      <p className="muted small">API keys for the providers agents may call. A key is stored on the server and never shown again.</p>
+      {error && <FieldError>{error}</FieldError>}
+      {list?.map((p) => (
+        <ProviderRow key={p.id} p={p} reload={load} />
+      ))}
+    </div>
+  );
+}
+
+function ProviderRow({ p, reload }: { p: ProviderStatus; reload: () => Promise<unknown> }) {
+  const [key, setKey] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [test, setTest] = useState<string | null>(null);
+  const url = `/api/providers/${encodeURIComponent(p.id)}`;
+  const act = async (f: () => Promise<void>) => {
+    setBusy(true);
+    setError(null);
+    setTest(null);
+    try {
+      await f();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const save = () =>
+    act(async () => {
+      const value = key;
+      setKey("");
+      await api("PUT", url, { key: value });
+      await reload();
+    });
+  return (
+    <div className="provider">
+      <div>
+        <strong>{p.name}</strong>{" "}
+        <Pill tone={p.set ? "ok" : "neutral"}>{p.set ? "set" : "not set"}</Pill>
+        {p.set && p.setAt != null && <span className="muted small"> {ago(p.setAt)}</span>}
+      </div>
+      <Input
+        type="password"
+        autoComplete="off"
+        placeholder={p.set ? "New key" : "Key"}
+        aria-label={`${p.name} key`}
+        value={key}
+        onChange={(e) => setKey(e.target.value)}
+      />
+      <Actions>
+        <Button disabled={busy || !key.trim()} onClick={save}>
+          {p.set ? "Replace" : "Save"}
+        </Button>
+        {p.set && (
+          <>
+            <Button
+              disabled={busy}
+              onClick={() =>
+                act(async () => {
+                  const r = await api<{ ok?: boolean; error?: string | null }>("POST", `${url}/test`);
+                  setTest(r.ok === false || r.error ? (r.error ?? "failed") : "ok");
+                })
+              }
+            >
+              Test
+            </Button>
+            <ConfirmButton
+              label="Remove"
+              question="Remove this key?"
+              disabled={busy}
+              onConfirm={() =>
+                act(async () => {
+                  await api("DELETE", url);
+                  await reload();
+                })
+              }
+            />
+          </>
+        )}
+      </Actions>
+      {test && <span className="muted small">{test}</span>}
+      {error && <FieldError>{error}</FieldError>}
+    </div>
   );
 }
 
