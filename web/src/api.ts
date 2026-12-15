@@ -499,3 +499,17 @@ export type SecretEnvironment = { name: string; secrets: SecretInfo[] };
 
 /** `GET /api/projects/:id/secrets`. */
 export type SecretsList = { environments: SecretEnvironment[] };
+
+export type MemoryEntry = {
+  id: string;
+  text: string;
+  kind: "convention" | "failure" | "command";
+  /** Number or id of the card the lesson came from. */
+  card: string | null;
+  pinned: boolean;
+  hits: number;
+  /** Milliseconds since the epoch; 0 when unknown. */
+  created: number;
+};
+
+export type MemoryList = { entries: MemoryEntry[] };
