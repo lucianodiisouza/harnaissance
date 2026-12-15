@@ -3531,8 +3531,8 @@ fn origin_allowed(origin: &str, bound: &SocketAddr) -> bool {
 /// Refuses a non-loopback bind unless `insecure_no_auth` opts out (the caller
 /// also passes true when a login is on): with no authentication, binding
 /// beyond loopback is remote code execution for anyone who can reach this host.
-fn check_bindable(addr: &SocketAddr, insecure_no_auth: bool) -> Result<()> {
-    if addr.ip().is_loopback() || insecure_no_auth {
+fn check_bindable(addr: &str, insecure_no_auth: bool) -> Result<()> {
+    if crate::auth::is_loopback(addr) || insecure_no_auth {
         return Ok(());
     }
     Err(anyhow!(
@@ -3928,9 +3928,7 @@ pub fn serve(
     insecure_no_auth: bool,
 ) -> Result<()> {
     let auth_off = Registry::new(home.clone()).settings()?.auth.mode == AuthMode::Off;
-    if let Ok(parsed) = addr.parse::<SocketAddr>() {
-        check_bindable(&parsed, insecure_no_auth || !auth_off)?;
-    }
+    check_bindable(addr, insecure_no_auth || !auth_off)?;
     // Listen first: a second server on a taken port must not "recover" the
     // work the first one is doing.
     let server = Server::http(addr).map_err(|e| anyhow!("cannot listen on {addr}: {e}"))?;
@@ -4042,10 +4040,20 @@ mod tests {
 
     #[test]
     fn check_bindable_allows_loopback_and_opted_in_non_loopback() {
-        assert!(check_bindable(&loopback(7778), false).is_ok());
-        let wide = SocketAddr::from(([0, 0, 0, 0], 7778));
-        assert!(check_bindable(&wide, false).is_err());
-        assert!(check_bindable(&wide, true).is_ok());
+        assert!(check_bindable("127.0.0.1:7778", false).is_ok());
+        assert!(check_bindable("localhost:7778", false).is_ok());
+        assert!(check_bindable("0.0.0.0:7778", false).is_err());
+        assert!(check_bindable("myhost.example.com:7778", false).is_err());
+        assert!(check_bindable("0.0.0.0:7778", true).is_ok());
+    }
+
+    #[test]
+    fn serve_refuses_a_non_loopback_address_without_auth_before_binding() {
+        let home = tempfile::tempdir().unwrap();
+        for addr in ["0.0.0.0:0", "myhost.example.com:0"] {
+            let err = serve(addr, home.path().to_path_buf(), None, false).unwrap_err();
+            assert!(err.to_string().contains("--insecure-no-auth"), "{err}");
+        }
     }
 
     #[test]

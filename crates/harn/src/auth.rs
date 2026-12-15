@@ -12,6 +12,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use totp_rs::{Builder, Secret, Totp};
 
+/// True when `addr` (`host:port`) is a loopback address: `127.0.0.1`,
+/// `localhost` or `[::1]`.
+pub fn is_loopback(addr: &str) -> bool {
+    if let Ok(parsed) = addr.parse::<std::net::SocketAddr>() {
+        return parsed.ip().is_loopback();
+    }
+    let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
+    host.eq_ignore_ascii_case("localhost")
+}
+
 fn setup_token_path(home: &Path) -> PathBuf {
     home.join("setup_token")
 }
@@ -307,6 +317,28 @@ mod tests {
         let a = hash_password("hunter2").unwrap();
         let b = hash_password("hunter2").unwrap();
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn loopback_addresses_are_recognised() {
+        assert!(is_loopback("127.0.0.1:7778"));
+        assert!(is_loopback("localhost:80"));
+        assert!(is_loopback("[::1]:7778"));
+        assert!(!is_loopback("0.0.0.0:7778"));
+        assert!(!is_loopback("8.8.8.8:7778"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_setup_token_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        create_setup_token(home.path()).unwrap();
+        let mode = std::fs::metadata(setup_token_path(home.path()))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]
