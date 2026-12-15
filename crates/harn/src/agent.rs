@@ -15,7 +15,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::{AgentConfig, AgentKind};
+use crate::config::{AgentConfig, AgentKind, Approver};
 
 /// What one `claude -p` call reported.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -412,6 +412,39 @@ pub struct Request<'a> {
     pub system: &'a str,
     /// Continue this session instead of starting a new one (retries).
     pub resume: Option<&'a str>,
+    /// Set for attempts the approver takes part in (see [`ApproverRun`]).
+    pub approver: Option<ApproverRun<'a>>,
+}
+
+/// What the approver hook needs for one agent call.
+#[derive(Debug, Clone, Copy)]
+pub struct ApproverRun<'a> {
+    /// The card's title and a slice of its spec; never tool output.
+    pub task: &'a str,
+    /// File the hook appends its decisions to.
+    pub log: &'a Path,
+}
+
+/// The shell command Claude Code runs for the `PermissionRequest` hook: this
+/// very binary, so there is nothing else to install.
+fn hook_command() -> String {
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "harn".into());
+    let plain = exe
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-+:@".contains(c));
+    let exe = if plain {
+        exe
+    } else {
+        format!("'{}'", exe.replace('\'', "'\\''"))
+    };
+    format!("{exe} hook permission")
+}
+
+/// Whether this call has the approver hook.
+fn approver_on(cfg: &AgentConfig, req: &Request) -> bool {
+    cfg.approver == Approver::Jev && req.approver.is_some()
 }
 
 /// The argument list for `claude`, without the program name.
@@ -440,8 +473,22 @@ fn claude_args(cfg: &AgentConfig, req: &Request) -> Vec<String> {
     if !req.system.is_empty() {
         a.extend(["--append-system-prompt".into(), req.system.into()]);
     }
-    if cfg.sandbox && sandbox_unavailable().is_none() {
-        a.extend(["--settings".into(), sandbox_settings().to_string()]);
+    let sandboxed = cfg.sandbox && sandbox_unavailable().is_none();
+    let hooked = approver_on(cfg, req);
+    if sandboxed || hooked {
+        let mut settings = if sandboxed {
+            sandbox_settings()
+        } else {
+            serde_json::json!({})
+        };
+        if hooked {
+            settings["hooks"] = serde_json::json!({
+                "PermissionRequest": [{
+                    "hooks": [{ "type": "command", "command": hook_command(), "timeout": 20 }]
+                }]
+            });
+        }
+        a.extend(["--settings".into(), settings.to_string()]);
     }
     a.extend(cfg.extra_args.iter().cloned());
     a.extend(["-p".into(), req.prompt.into()]);
@@ -886,6 +933,17 @@ fn run_events(
         cmd.env_remove(var);
     }
     cmd.envs(&cfg.env);
+    if let (true, Some(run)) = (approver_on(cfg, req), &req.approver) {
+        // The API key is not set here: the hook reads it from the
+        // environment harn already has, or the key file.
+        cmd.env("HARN_APPROVER", cfg.approver.as_str())
+            .env(
+                "HARN_APPROVER_THRESHOLD",
+                cfg.approver_threshold.to_string(),
+            )
+            .env("HARN_APPROVER_TASK", run.task)
+            .env("HARN_APPROVER_LOG", run.log);
+    }
     let mut child = cmd
         .args(adapter.args(cfg, req))
         .current_dir(dir)
@@ -1018,12 +1076,64 @@ mod tests {
         assert_eq!(classifier_reason("boom"), None);
     }
 
+    fn settings_of(a: &[String]) -> Option<Value> {
+        let i = a.iter().position(|x| x == "--settings")?;
+        serde_json::from_str(&a[i + 1]).ok()
+    }
+
+    #[test]
+    fn approver_adds_the_hook_to_the_settings() {
+        let log = std::path::PathBuf::from("/tmp/a.jsonl");
+        let req = Request {
+            prompt: "p",
+            system: "",
+            resume: None,
+            approver: Some(ApproverRun {
+                task: "t",
+                log: &log,
+            }),
+        };
+        let plain = Request {
+            prompt: "p",
+            system: "",
+            resume: None,
+            approver: None,
+        };
+        // Off: no hook, the args are what they were.
+        let mut cfg = AgentConfig::default();
+        assert_eq!(claude_args(&cfg, &req), claude_args(&cfg, &plain));
+        assert!(!claude_args(&cfg, &req).contains(&"--settings".to_string()));
+        // Jev alone: one --settings with only the hook.
+        cfg.approver = Approver::Jev;
+        let v = settings_of(&claude_args(&cfg, &req)).unwrap();
+        let cmd = v["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(cmd.ends_with(" hook permission"), "{cmd}");
+        assert!(v.get("sandbox").is_none());
+        // Without the run's details there is nothing to hook.
+        assert!(settings_of(&claude_args(&cfg, &plain)).is_none());
+        // Jev with the sandbox: merged into one JSON.
+        cfg.sandbox = true;
+        let a = claude_args(&cfg, &req);
+        assert_eq!(a.iter().filter(|x| *x == "--settings").count(), 1);
+        if sandbox_unavailable().is_none() {
+            let v = settings_of(&a).unwrap();
+            assert_eq!(v["sandbox"]["enabled"], true);
+            assert!(v["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .ends_with(" hook permission"));
+        }
+    }
+
     #[test]
     fn sandbox_goes_in_settings_only_when_asked() {
         let req = Request {
             prompt: "p",
             system: "",
             resume: None,
+            approver: None,
         };
         let mut cfg = AgentConfig::default();
         assert!(!claude_args(&cfg, &req).contains(&"--settings".to_string()));
@@ -1193,6 +1303,7 @@ mod tests {
             prompt: "x",
             system: "",
             resume: None,
+            approver: None,
         };
         let t = Instant::now();
         let res = run_limited(
@@ -1237,6 +1348,7 @@ mod tests {
                 prompt: "do it",
                 system: "ctx",
                 resume: Some("s1"),
+                approver: None,
             },
         );
         let s = a.join(" ");
@@ -1250,6 +1362,7 @@ mod tests {
                 prompt: "x",
                 system: "",
                 resume: None,
+                approver: None,
             },
         );
         assert!(!a.contains(&"--append-system-prompt".to_string()));
@@ -1270,6 +1383,7 @@ mod tests {
                 prompt: "do it",
                 system: "ctx",
                 resume: Some("ignored"),
+                approver: None,
             },
         );
         assert_eq!(
@@ -1314,6 +1428,7 @@ mod tests {
             prompt: "x",
             system: "",
             resume: None,
+            approver: None,
         };
         let res = run_limited(
             d.path(),

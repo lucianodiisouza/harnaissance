@@ -220,6 +220,7 @@ pub fn plan(
         prompt: &prompt,
         system: &system,
         resume: None,
+        approver: None,
     };
     let res = agent::run(root, &cfg.agent, &req, &mut |line| {
         on_feed(line);

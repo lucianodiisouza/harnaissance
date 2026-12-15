@@ -65,8 +65,15 @@ pub struct Settings {
     /// The worker starts no new card once agents spent this much (USD) in
     /// the last 24 hours, across all projects. 0 means no limit.
     pub daily_budget_usd: f64,
+    /// Whether a card reaching Review or Failed sends a Web Push
+    /// notification to every subscribed browser.
+    pub notifications_enabled: bool,
     /// How `harn serve`'s HTTP API authenticates requests.
     pub auth: AuthSettings,
+    /// Whether a daily digest push goes out across every project.
+    pub digest_enabled: bool,
+    /// The local hour (0-23) past which the daily digest is sent.
+    pub digest_hour: u8,
 }
 
 impl Default for Settings {
@@ -74,7 +81,10 @@ impl Default for Settings {
         Self {
             max_parallel: 2,
             daily_budget_usd: 0.0,
+            notifications_enabled: true,
             auth: AuthSettings::default(),
+            digest_enabled: false,
+            digest_hour: 8,
         }
     }
 }
@@ -627,7 +637,7 @@ impl Registry {
             }
             Backend::Postgres(client) => {
                 let row = client.lock().unwrap().query_opt(
-                    "SELECT max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings, oidc_settings, \
+                    "SELECT max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings, oidc_settings, notifications_enabled, digest_enabled, digest_hour, \
                      github_allowed_users, github_allowed_org, github_allowed_team, github_base_url \
                      FROM settings WHERE id = 1",
                     &[],
@@ -636,6 +646,7 @@ impl Registry {
                     Some(r) => Settings {
                         max_parallel: r.get::<_, i32>(0) as u32,
                         daily_budget_usd: r.get(1),
+                        notifications_enabled: r.get(7),
                         auth: AuthSettings {
                             mode: match r.get::<_, String>(2).as_str() {
                                 "password" => AuthMode::Password,
@@ -648,12 +659,14 @@ impl Registry {
                             proxy: serde_json::from_str(&r.get::<_, String>(5)).unwrap_or_default(),
                             oidc: serde_json::from_str(&r.get::<_, String>(6)).unwrap_or_default(),
                             github: GithubAuthSettings {
-                                allowed_users: r.get(7),
-                                allowed_org: r.get(8),
-                                allowed_team: r.get(9),
-                                base_url: r.get(10),
+                                allowed_users: r.get(10),
+                                allowed_org: r.get(11),
+                                allowed_team: r.get(12),
+                                base_url: r.get(13),
                             },
                         },
+                        digest_enabled: r.get(8),
+                        digest_hour: r.get::<_, i16>(9) as u8,
                     },
                     None => Settings::default(),
                 })
@@ -673,6 +686,9 @@ impl Registry {
         if s.daily_budget_usd.is_nan() || s.daily_budget_usd < 0.0 {
             bail!("dailyBudgetUsd cannot be negative");
         }
+        if s.digest_hour > 23 {
+            bail!("digestHour must be between 0 and 23");
+        }
         match &self.backend {
             Backend::File => write_json(&self.home.join("settings.json"), s),
             Backend::Postgres(client) => {
@@ -685,12 +701,13 @@ impl Registry {
                 let proxy = serde_json::to_string(&s.auth.proxy)?;
                 let oidc = serde_json::to_string(&s.auth.oidc)?;
                 client.lock().unwrap().execute(
-                    "INSERT INTO settings (id, max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings, oidc_settings, \
+                    "INSERT INTO settings (id, max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings, oidc_settings, notifications_enabled, digest_enabled, digest_hour, \
                      github_allowed_users, github_allowed_org, github_allowed_team, github_base_url) \
-                     VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
+                     VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
                      ON CONFLICT (id) DO UPDATE SET max_parallel = $1, daily_budget_usd = $2, \
                      auth_mode = $3, require_totp = $4, session_hours = $5, proxy_settings = $6, oidc_settings = $7, \
-                     github_allowed_users = $8, github_allowed_org = $9, github_allowed_team = $10, github_base_url = $11",
+                     notifications_enabled = $8, digest_enabled = $9, digest_hour = $10, \
+                     github_allowed_users = $11, github_allowed_org = $12, github_allowed_team = $13, github_base_url = $14",
                     &[
                         &(s.max_parallel as i32),
                         &s.daily_budget_usd,
@@ -699,6 +716,9 @@ impl Registry {
                         &(s.auth.session_hours as i64),
                         &proxy,
                         &oidc,
+                        &s.notifications_enabled,
+                        &s.digest_enabled,
+                        &(s.digest_hour as i16),
                         &s.auth.github.allowed_users,
                         &s.auth.github.allowed_org,
                         &s.auth.github.allowed_team,
@@ -745,6 +765,23 @@ impl Registry {
         Ok(())
     }
 
+    /// The date ("YYYY-MM-DD", local) the daily digest was last sent, if
+    /// ever. Kept across restarts so a missed tick still sends once that
+    /// day, and a restart does not resend the same day's digest.
+    pub fn digest_last_sent(&self) -> Result<Option<String>> {
+        match std::fs::read_to_string(self.home.join("digest_last_sent")) {
+            Ok(s) => Ok(Some(s.trim().to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn set_digest_last_sent(&self, date: &str) -> Result<()> {
+        std::fs::create_dir_all(&self.home)?;
+        std::fs::write(self.home.join("digest_last_sent"), date)?;
+        Ok(())
+    }
+
     /// Records what an agent call cost.
     pub fn spend(&self, project: &str, what: &str, usd: f64) -> Result<()> {
         if usd <= 0.0 {
@@ -774,6 +811,35 @@ impl Registry {
                     &[&(ts as i64), &project, &what, &usd],
                 )?;
                 Ok(())
+            }
+        }
+    }
+
+    pub fn vapid_public_key(&self) -> Result<String> {
+        Ok(crate::push::vapid_keys(&self.home)?.public_key)
+    }
+
+    pub fn push_subscribe(&self, sub: crate::push::Subscription) -> Result<()> {
+        crate::push::add_subscription(&self.home, sub)
+    }
+
+    pub fn push_unsubscribe(&self, endpoint: &str) -> Result<bool> {
+        crate::push::remove_subscription(&self.home, endpoint)
+    }
+
+    /// Sends a notification to every subscribed browser; logs but does not
+    /// fail on a send error (an expired subscription, a network hiccup).
+    pub fn notify_push(&self, title: &str, body: &str) {
+        let subs = match crate::push::subscriptions(&self.home) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("push: could not read subscriptions: {e:#}");
+                return;
+            }
+        };
+        for sub in &subs {
+            if let Err(e) = crate::push::notify(&self.home, sub, title, body) {
+                eprintln!("push: send failed for {}: {e:#}", sub.endpoint);
             }
         }
     }
@@ -819,7 +885,7 @@ impl Registry {
     }
 }
 
-fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> Result<T> {
+pub(crate) fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> Result<T> {
     match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).with_context(|| path.display().to_string()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
@@ -827,7 +893,7 @@ fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> Result<T> {
     }
 }
 
-fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let dir = path.parent().context("no parent dir")?;
     std::fs::create_dir_all(dir)?;
     let tmp = path.with_extension("json.tmp");
@@ -888,6 +954,12 @@ mod tests {
                 ..s(2)
             })
             .is_err());
+        assert!(reg
+            .save_settings(&Settings {
+                digest_hour: 24,
+                ..s(2)
+            })
+            .is_err());
 
         reg.save_settings(&Settings {
             auth: AuthSettings {
@@ -910,6 +982,18 @@ mod tests {
                 allowed_team: "platform".into(),
                 base_url: "https://harn.example.com".into(),
             }
+        );
+    }
+
+    #[test]
+    fn digest_last_sent_round_trips() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Registry::new(home.path().to_path_buf());
+        assert_eq!(reg.digest_last_sent().unwrap(), None);
+        reg.set_digest_last_sent("2026-12-01").unwrap();
+        assert_eq!(
+            reg.digest_last_sent().unwrap(),
+            Some("2026-12-01".to_string())
         );
     }
 
@@ -1161,5 +1245,23 @@ mod tests {
             reg.spent_since_day_before(now + DAY_MS + 1000).unwrap(),
             0.0
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn digest_settings_persist_postgres() {
+        let Some((_home, reg)) = postgres_registry() else {
+            eprintln!("skipping: DATABASE_URL is not set");
+            return;
+        };
+        reg.save_settings(&Settings {
+            digest_enabled: true,
+            digest_hour: 6,
+            ..Settings::default()
+        })
+        .unwrap();
+        let s = reg.settings().unwrap();
+        assert!(s.digest_enabled);
+        assert_eq!(s.digest_hour, 6);
     }
 }

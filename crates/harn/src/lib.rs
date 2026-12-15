@@ -25,6 +25,7 @@ pub mod oidc;
 pub mod planner;
 pub mod power;
 pub mod projects;
+pub mod push;
 pub mod remote;
 pub mod router;
 pub mod run;

@@ -55,6 +55,11 @@ CREATE TABLE IF NOT EXISTS settings (
 -- already exists, so columns added later need their own migration.
 ALTER TABLE settings ADD COLUMN IF NOT EXISTS proxy_settings TEXT NOT NULL DEFAULT '{}';
 ALTER TABLE settings ADD COLUMN IF NOT EXISTS oidc_settings TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE settings ADD COLUMN IF NOT EXISTS notifications_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+
+-- The daily digest push: whether it is on, and the local hour (0-23) it goes out.
+ALTER TABLE settings ADD COLUMN IF NOT EXISTS digest_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE settings ADD COLUMN IF NOT EXISTS digest_hour SMALLINT NOT NULL DEFAULT 8;
 ALTER TABLE settings ADD COLUMN IF NOT EXISTS github_allowed_users TEXT[] NOT NULL DEFAULT '{}';
 ALTER TABLE settings ADD COLUMN IF NOT EXISTS github_allowed_org TEXT NOT NULL DEFAULT '';
 ALTER TABLE settings ADD COLUMN IF NOT EXISTS github_allowed_team TEXT NOT NULL DEFAULT '';
