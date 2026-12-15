@@ -610,7 +610,20 @@ fn a_merge_conflict_requeues_the_card_for_a_rebase() {
         "the old, still-conflicting branch was abandoned"
     );
 
-    let chat = call(&e.app, Method::Get, &format!("{url}/chat"), json!(null));
+    // The card is Done before autopilot posts its note: wait for the note.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let chat = loop {
+        let chat = call(&e.app, Method::Get, &format!("{url}/chat"), json!(null));
+        let posted = chat.as_array().unwrap().iter().any(|c| {
+            c["text"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("Autopilot merged it"))
+        });
+        if posted || Instant::now() > deadline {
+            break chat;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
     let texts: Vec<&str> = chat
         .as_array()
         .unwrap()
