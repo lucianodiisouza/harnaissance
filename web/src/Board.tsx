@@ -5,7 +5,7 @@ import { go } from "./App";
 import { NewTask } from "./Dialogs";
 import { TaskPanel } from "./TaskPanel";
 import { Team } from "./Team";
-import { cardHref, cardRef, epicOf, findCard, matches, PRIORITIES, progress, QUEUED, queueCmp, touchesOverlap } from "./cards";
+import { cardHref, cardRef, epicOf, findCard, landNote, matches, PRIORITIES, progress, QUEUED, queueCmp, touchesOverlap } from "./cards";
 import { Button, ChoicePill, Dot, EmptyState, Hint, Input, Picker, Pill, Priority as PriorityTag, Progress, Pulse, Tabs, Tag, Toast } from "./ui";
 import "./Board.css";
 export const COLUMNS: { id: Column; label: string; hint: string }[] = [
@@ -585,6 +585,11 @@ function Card({
               ? `reviewer still has ${t.review.comments.length} comment${t.review.comments.length === 1 ? "" : "s"}`
               : "reviewer gave no verdict"}
         </div>
+      )}
+      {t.column === "review" && landNote(t) && (
+        <Pill tone="warn" outline compact className="hold-chip">
+          {landNote(t)?.retry ?? landNote(t)?.label}
+        </Pill>
       )}
       {running && <LiveLine t={t} />}
       {t.column === "failed" && t.error && <p className="card-err">{t.error}</p>}

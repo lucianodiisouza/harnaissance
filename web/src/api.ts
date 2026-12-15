@@ -111,6 +111,10 @@ export type Task = {
   dependsOn: string[];
   /** 1-based position among this project's Ready cards; null off the Ready column. */
   queuePosition: number | null;
+  /** Automatic land attempts (rebase requeues and retries) since the last passing run. */
+  landAttempts?: number;
+  /** Epoch ms when autopilot retries landing again; absent when not waiting. */
+  landRetryAt?: number | null;
   /** The card's pull request, when it has one (omitted by the server otherwise). */
   prUrl?: string | null;
   /** The commit the card landed as, and when (ms). */

@@ -90,3 +90,20 @@ export function findCard(all: Task[], arg: string | undefined, project: string) 
     (/^\d+$/.test(arg) ? all.find((t) => String(t.number) === arg && (project === "all" || t.project === project)) : undefined)
   );
 }
+
+/** Mirrors the server's cap on automatic land attempts (rebases and retries). */
+export const MAX_LAND_ATTEMPTS = 5;
+
+/** What autopilot's landing is doing on a card: attempts so far and a scheduled retry; null when quiet. */
+export function landNote(t: { landAttempts?: number; landRetryAt?: number | null }) {
+  const attempts = t.landAttempts ?? 0;
+  const retryAt = t.landRetryAt ?? null;
+  if (attempts <= 0 && retryAt === null) return null;
+  const at = retryAt === null ? null : new Date(retryAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return {
+    attempts,
+    retryAt,
+    label: attempts > 0 ? `Land attempt ${attempts} of ${MAX_LAND_ATTEMPTS} (rebased or retried)` : null,
+    retry: at ? `Landing retry scheduled for ${at}` : null,
+  };
+}
