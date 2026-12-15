@@ -100,3 +100,29 @@ To produce the numbers, run from a normal terminal (not a sandboxed session) at 
 cargo build
 cargo run -q -- eval --review false --case max-attempts-flag --case base-option --case run-dry-run --case eval-list --case max-cost-flag --case quiet-flag
 ```
+
+## 2026-12-15 · first route comparison (blocked, no numbers)
+
+harn `6eb3855`. Intended settings: the repo's `harn.toml` unchanged, `--review false`, one run per cell, on five cases that span kinds: `max-attempts-flag` (small single-file edit), `eval-list` (small, two files), `run-dry-run` (two files plus proof checks), `base-option` (multi-file, with tests and README), `memory-test-naming` (tiny edit with a convention trap). Routes: every profile `harn` offers for the project (`harn eval --list` is not needed; the names are the agent profiles in `harn.toml` and the built-in ones from `config::builtin_profile`).
+
+The run did not happen. `harn eval --route` creates one git worktree per case and route, and the sandboxed session this was attempted in makes the repository's `.git/worktrees` read-only:
+
+```
+git worktree add -q -b probe-route-test $TMPDIR/probe-wt HEAD
+fatal: could not create directory of '.../harnaissance/.git/worktrees/probe-wt': Operation not permitted
+```
+
+This is an environment limit, not a problem with the cases, the `--route` option or harn. No case ran, so there are no statuses, attempts, review rounds, tokens, cost or times to report, and none are invented here.
+
+Suggested default route per card kind: none yet; there is no data.
+
+Defaults unchanged: the default route set in the code stays as it is, because without numbers nothing supports a different one.
+
+To produce the numbers, run from a normal terminal (not a sandboxed session) at the repo root, once per route name `<a>`, `<b>`, ... you want to compare (the `--route` flag is repeatable):
+
+```
+cargo build
+cargo run -q -- eval --review false --route <a> --route <b> --case max-attempts-flag --case eval-list --case run-dry-run --case base-option --case memory-test-naming
+```
+
+Then add a table (route, status, attempts, review rounds, tokens, cost, time) per case, read it with the one-run-per-cell noise caveat, and change the defaults only if a cheaper route passes on the first attempt for a card kind.
