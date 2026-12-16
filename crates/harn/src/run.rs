@@ -495,6 +495,7 @@ pub fn run_observed(
     .into_iter()
     .flatten()
     .chain(adapter.config_notes(&agent_cfg))
+    .chain(cfg.env.as_ref().and_then(container::agent_home_note))
     {
         log.event("note", &json!({ "text": note }))?;
     }

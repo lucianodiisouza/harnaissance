@@ -176,6 +176,33 @@ pub struct EnvConfig {
     /// by the project's cards.
     #[serde(default)]
     pub cache: Vec<String>,
+    /// The host directory with the agent CLI's login (for Claude Code,
+    /// `~/.claude`), mounted at `/root/.claude` in the container. A leading
+    /// `~` is expanded when the file loads. Unset: the agent has no login.
+    #[serde(default)]
+    pub agent_home: Option<String>,
+    /// `ro` or `rw` (default): how `agent_home` is mounted.
+    #[serde(default)]
+    pub agent_home_mode: AgentHomeMode,
+}
+
+/// `[env] agent_home_mode`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentHomeMode {
+    Ro,
+    #[default]
+    Rw,
+}
+
+/// Expands a leading `~` (alone or `~/...`) with `home`.
+fn expand_tilde(path: &str, home: Option<&str>) -> String {
+    match (path.strip_prefix('~'), home) {
+        (Some(rest), Some(h)) if rest.is_empty() || rest.starts_with('/') => {
+            format!("{}{rest}", h.trim_end_matches('/'))
+        }
+        _ => path.to_string(),
+    }
 }
 
 /// `[env] devcontainer`: a switch or the path of a devcontainer.json.
@@ -1083,7 +1110,19 @@ impl Config {
             );
             anyhow::ensure!(!t.team.trim().is_empty(), "tracker.team cannot be empty");
         }
-        if let Some(e) = &config.env {
+        if let Some(e) = &mut config.env {
+            if let Some(a) = e.agent_home.take() {
+                let a = a.trim();
+                if !a.is_empty() {
+                    let home = std::env::var("HOME").ok();
+                    let a = expand_tilde(a, home.as_deref());
+                    anyhow::ensure!(
+                        Path::new(&a).is_absolute(),
+                        "[env] agent_home \"{a}\" must be an absolute path (or start with ~/)"
+                    );
+                    e.agent_home = Some(a);
+                }
+            }
             let image = e.image.as_deref().is_some_and(|i| !i.trim().is_empty());
             let dev = match &e.devcontainer {
                 Some(DevContainer::Enabled(b)) => *b,
@@ -1984,6 +2023,25 @@ provider = "openai"
         let err = Config::parse("[env]\nservices = \"c.yml\"").unwrap_err();
         assert!(format!("{err:#}").contains("image"), "{err:#}");
         assert!(Config::parse("[env]\ndevcontainer = false").is_err());
+    }
+
+    #[test]
+    fn agent_home_parses_expands_and_checks() {
+        let home = std::env::var("HOME").unwrap();
+        let c = Config::parse("[env]\nimage = 'i'\nagent_home = '~/.claude'").unwrap();
+        let e = c.env.unwrap();
+        assert_eq!(e.agent_home, Some(format!("{home}/.claude")));
+        assert_eq!(e.agent_home_mode, AgentHomeMode::Rw);
+        let c = Config::parse("[env]\nimage = 'i'\nagent_home = '/h/c'\nagent_home_mode = 'ro'")
+            .unwrap();
+        let e = c.env.unwrap();
+        assert_eq!(e.agent_home.as_deref(), Some("/h/c"));
+        assert_eq!(e.agent_home_mode, AgentHomeMode::Ro);
+        assert!(Config::parse("[env]\nimage = 'i'\nagent_home_mode = 'read'").is_err());
+        let err = Config::parse("[env]\nimage = 'i'\nagent_home = 'rel/dir'").unwrap_err();
+        assert!(format!("{err:#}").contains("agent_home"), "{err:#}");
+        let c = Config::parse("[env]\nimage = 'i'\nagent_home = ''").unwrap();
+        assert_eq!(c.env.unwrap().agent_home, None);
     }
 
     #[test]

@@ -482,16 +482,20 @@ With an `[env]` section, each card's agent and checks run inside a docker contai
 
 ```toml
 [env]
-image = "harn-env:latest"                 # required: the image the card's container starts from
-# devcontainer = ".devcontainer/devcontainer.json"  # planned; harn.toml fails to parse with it today
+image = "harn-env:latest"                 # the image the card's container starts from (or use devcontainer)
+# devcontainer = ".devcontainer/devcontainer.json"  # instead of image: take it from a devcontainer.json
 services = "docker-compose.harn.yml"      # optional: compose file with postgres, redis...
 cache = ["/root/.cargo/registry", "/root/.npm"]   # optional: absolute dirs kept between cards
+agent_home = "~/.claude"                  # optional: your CLI config dir, mounted at /root/.claude
+# agent_home_mode = "ro"                  # optional: "rw" (default) or "ro"
 ```
 
 | Key | Meaning |
 |---|---|
-| `image` | The docker image. It must hold the toolchain your `checks` use and the agent CLI (`claude`). harn does not build it: build or pull it yourself. |
-| `devcontainer` | Path of a `devcontainer.json`, for projects that already describe their environment that way. **Not supported yet, and rejected today**: harn.toml does not accept unknown keys, so setting `devcontainer` makes the file fail to parse. Leave it out until the code supports it. |
+| `image` | The docker image. It must hold the toolchain your `checks` use and the agent CLI (`claude`). Either `image` or `devcontainer` is required. harn does not build it: build or pull it yourself (unless it comes from a devcontainer, see below). |
+| `devcontainer` | `true` for `.devcontainer/devcontainer.json`, or the path of another file, for projects that already describe their environment that way. Used when `image` is unset (`image` wins). The file's `image` is used as is; with `build.dockerfile`, harn builds it (context from `build.context`, default the file's folder) and tags it `harn-devcontainer-<project>`. |
+| `agent_home` | Host directory with the agent CLI's login (for Claude Code, `~/.claude`), mounted at `/root/.claude` in the container, with `HOME=/root` set. A leading `~` expands to `$HOME`; otherwise the path must be absolute. The card fails to start if it is not a directory. Unset: the container has no login. |
+| `agent_home_mode` | `rw` (default) or `ro`: how `agent_home` is mounted. Anything else fails to parse. |
 | `services` | A compose file, relative to the repository (resolved inside the card's worktree). Brought up for each card with `docker compose up -d --wait`; the card's container joins its network, so it reaches `postgres` or `redis` by service name. |
 | `cache` | Absolute paths inside the container (cargo registry, npm cache, pip cache). Each is a named docker volume, `harn-cache-<project>-<dir>`, shared by all of the project's cards. |
 
@@ -510,6 +514,7 @@ allowed_tools = ["Bash(cargo *)", "Bash(git status *)", "Bash(git diff *)"]
 image = "harn-env:latest"
 services = "docker-compose.harn.yml"
 cache = ["/root/.cargo/registry", "/root/.npm"]
+agent_home = "~/.claude"
 ```
 
 ```yaml
@@ -546,13 +551,17 @@ harn starts one container per card (`docker run -d ... sleep infinity`, named `h
 
 ### Credentials
 
-harn never reads, stores or forwards your Claude credentials; that rule does not change with containers. The agent in the container is the `claude` CLI you installed in the image, and it needs a login of its own. The decision is to give it **your own CLI config directory** (`~/.claude`) by bind-mounting it into the container, read-only where the CLI can work that way, rather than copying tokens into the image or passing them as environment variables. The trade-off:
+harn never reads, stores or forwards your Claude credentials; that rule does not change with containers. The agent in the container is the `claude` CLI you installed in the image, and it needs a login of its own. You give it **your own CLI config directory** (`~/.claude`) by setting `[env] agent_home`: harn bind-mounts it at `/root/.claude` (read-write by default; `agent_home_mode = "ro"` for read-only) and sets `HOME=/root` for the container. This is only a path passed to docker: harn never opens, copies or logs anything under it. Without `agent_home`, each card's notes say the container has no login. Credentials are never copied into the image or passed as environment variables. The trade-off:
 
 - The container (and so any command the agent runs in it) can read your login. Anything that escapes the container, or a malicious dependency a check installs, can use it. A card in a container is isolated from your files and processes, not from your credentials.
 - Read-only keeps the agent from changing the config, but the CLI writes session state and refreshes tokens there, so a fully read-only mount can make it fail. Where it does, mount it read-write, or use a separate login for a dedicated machine.
 - Never put the login in the image: images get pushed and shared.
 
-> **Current limit.** `[env]` cannot authenticate the agent yet. harn's container start mounts only the worktree and the cache volumes; it does not mount `~/.claude` (nor support `devcontainer`), and it has no setting for extra mounts. The `claude` inside a card's container therefore starts without a login, and cards that use `[env]` will not get a working agent until harn adds that mount. The mount described above is the intended design, not current behavior.
+What was checked about where the CLI keeps its login (on one macOS host, only looking at whether files exist, never reading them):
+
+- **macOS:** `~/.claude/.credentials.json` does not exist there, which fits the login living in the Keychain rather than in `~/.claude`. If so, mounting `~/.claude` would not carry a macOS login into a Linux container. The Keychain itself was not queried, so this is **unverified**.
+- **Linux:** not checked (no Linux host available); that the login is a file under `~/.claude` is **unverified**.
+- **`~/.claude.json`:** the CLI also keeps this file directly in `$HOME`, outside `~/.claude`. harn mounts only the directory, so that file is not in the container. Whether a login works without it is **unverified**; harn does not mount extra files. If it matters for you, log in once inside the container with a read-write mount.
 
 ### Networks, ports and clean-up
 

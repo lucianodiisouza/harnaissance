@@ -7,7 +7,30 @@ use std::process::{Command, Stdio};
 
 use anyhow::{bail, Context, Result};
 
-use crate::config::{DevContainer, EnvConfig};
+use crate::config::{AgentHomeMode, DevContainer, EnvConfig};
+
+/// The home directory of the user the container's processes run as.
+pub const CONTAINER_HOME: &str = "/root";
+
+/// Where the agent's config directory is mounted in the container.
+const AGENT_HOME_TARGET: &str = "/root/.claude";
+
+/// A line for the card's notes about the agent's login in its container.
+/// Only formats the path: nothing under it is read.
+pub fn agent_home_note(env: &EnvConfig) -> Option<String> {
+    Some(match env.agent_home.as_deref() {
+        None => "no agent login in the container: set [env] agent_home to your CLI config \
+             directory (for Claude Code, ~/.claude) to mount it"
+            .to_string(),
+        Some(p) => {
+            let mode = match env.agent_home_mode {
+                AgentHomeMode::Ro => "ro",
+                AgentHomeMode::Rw => "rw",
+            };
+            format!("mounts {p} at {AGENT_HOME_TARGET} ({mode}) for the agent's login")
+        }
+    })
+}
 
 /// A running container for one card.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -127,6 +150,11 @@ pub fn start(
     name: &str,
     workdir: &Path,
 ) -> Result<Container> {
+    if let Some(h) = env.agent_home.as_deref() {
+        if !Path::new(h).is_dir() {
+            bail!("[env] agent_home {h} is not a directory");
+        }
+    }
     let image = match resolve_image(env, workdir, project)? {
         Image::Name(n) => n,
         Image::Build {
@@ -320,6 +348,19 @@ pub fn run_args(
         ]);
     }
     run.extend(["-v".into(), format!("{wd}:{wd}")]);
+    if let Some(h) = env.agent_home.as_deref() {
+        let ro = if env.agent_home_mode == AgentHomeMode::Ro {
+            ":ro"
+        } else {
+            ""
+        };
+        run.extend([
+            "-v".into(),
+            format!("{h}:{AGENT_HOME_TARGET}{ro}"),
+            "-e".into(),
+            format!("HOME={CONTAINER_HOME}"),
+        ]);
+    }
     for dir in &env.cache {
         run.extend(["-v".into(), format!("{}:{dir}", cache_volume(project, dir))]);
     }
@@ -547,7 +588,48 @@ mod tests {
             devcontainer: dev,
             services: None,
             cache: vec!["/root/.cargo/registry".into()],
+            agent_home: None,
+            agent_home_mode: AgentHomeMode::Rw,
         }
+    }
+
+    #[test]
+    fn run_args_mount_the_agent_home() {
+        let mut e = env(Some("img:1"), None);
+        e.agent_home = Some("/host/claude".into());
+        let s = run_args(&e, "img:1", "p", "n", Path::new("/w"), None).join(" ");
+        assert!(
+            s.contains("-v /host/claude:/root/.claude -e HOME=/root"),
+            "{s}"
+        );
+        assert!(!s.contains(":ro"), "{s}");
+        e.agent_home_mode = AgentHomeMode::Ro;
+        let s = run_args(&e, "img:1", "p", "n", Path::new("/w"), None).join(" ");
+        assert!(s.contains("-v /host/claude:/root/.claude:ro"), "{s}");
+    }
+
+    #[test]
+    fn agent_home_note_names_the_setting_or_the_mount() {
+        let mut e = env(Some("img:1"), None);
+        assert!(agent_home_note(&e).unwrap().contains("agent_home"));
+        e.agent_home = Some("/host/claude".into());
+        e.agent_home_mode = AgentHomeMode::Ro;
+        let n = agent_home_note(&e).unwrap();
+        assert!(n.contains("/host/claude") && n.contains("ro"), "{n}");
+    }
+
+    #[test]
+    fn start_refuses_a_missing_agent_home_before_calling_docker() {
+        let d = tempfile::tempdir().unwrap();
+        let mut e = env(Some("img:1"), None);
+        let missing = d.path().join("nope");
+        e.agent_home = Some(missing.display().to_string());
+        let err = start(&e, "p", "b", "n", d.path()).unwrap_err();
+        let m = format!("{err:#}");
+        assert!(
+            m.contains("is not a directory") && m.contains("agent_home"),
+            "{m}"
+        );
     }
 
     #[test]
