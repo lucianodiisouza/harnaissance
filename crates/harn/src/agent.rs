@@ -1044,9 +1044,11 @@ pub fn own_group(cmd: &mut Command) {
 pub fn kill_tree(child: &mut Child, grouped: bool) {
     #[cfg(unix)]
     if grouped {
-        let _ = Command::new("sh")
-            .arg("-c")
-            .arg(format!("kill -KILL -- -{}", child.id()))
+        // `/bin/kill`, not `sh -c "kill ..."`: dash (Debian and Ubuntu's
+        // `sh`) rejects the `--` its builtin needs before a negative pid, so
+        // the group was never killed there.
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
             .stderr(Stdio::null())
             .status();
     }
