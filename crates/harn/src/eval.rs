@@ -298,6 +298,7 @@ fn status_str(s: Status) -> &'static str {
         Status::Failed => "failed",
         Status::AgentError => "agent error",
         Status::Stopped => "stopped",
+        Status::Waiting => "waiting",
     }
 }
 

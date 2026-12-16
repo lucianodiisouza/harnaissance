@@ -33,6 +33,9 @@ pub enum Status {
     AgentError,
     /// A person stopped the run; the work stays as it was.
     Stopped,
+    /// The agent asked the person something; no checks ran, nothing was
+    /// committed, and the card waits for the answers.
+    Waiting,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -71,6 +74,9 @@ pub struct Summary {
     /// The route of the call that hit the usage limit, when it was routed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_route: Option<String>,
+    /// What the agent asked, for `Waiting`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<crate::assistant::Question>,
 }
 
 /// A route a role ran on, and why it was chosen.
@@ -157,11 +163,18 @@ pub fn system_prompt(branch: &str, cfg: &Config, ctx: &str) -> String {
          and sends you only the errors, and formatting is applied automatically. A quick \
          `cargo build` or one targeted test while you work is fine.\n\
          Make independent edits in the same turn instead of one per turn.\n\
+         If a decision the task and the brief do not answer would change the work, you may \
+         stop and ask: end your final message with one line {ASK_MARKER} followed by a JSON \
+         array of at most 5 questions, each {{\"id\": \"...\", \"text\": \"...\", \"why\": \"...\", \
+         \"options\": [], \"suggested\": null, \"multi\": false, \"free_text\": true}}. The card \
+         waits for the person and you continue on this branch with the answers. Do not ask \
+         what you can decide or find in the repository.\n\
          The context below has a map of the repository (`.harn/index.md`: every file with \
          its symbols) and the full current contents of each `<file>` entry. Do not read \
          those entries again, and use the map instead of exploring with ls, find or grep. \
          Open other files only when you need their contents.\n\n\
-         Repository context:\n{ctx}"
+         Repository context:\n{ctx}",
+        ASK_MARKER = crate::assistant::ASK_MARKER
     )
 }
 
@@ -426,6 +439,7 @@ pub fn run_observed(
         session: None,
         routes: Vec::new(),
         limit_route: None,
+        questions: Vec::new(),
     };
     let avail = avail.cloned().unwrap_or_default();
     let mut impl_route: Option<String> = None;
@@ -624,6 +638,17 @@ pub fn run_observed(
             log.event(
                 "attempt",
                 &json!({ "n": attempt, "agent": res, "checks": [], "model": model_event }),
+            )?;
+            break;
+        }
+
+        let asked = crate::assistant::parse_ask(&res.result);
+        if !asked.is_empty() {
+            summary.status = Status::Waiting;
+            summary.questions = asked;
+            log.event(
+                "attempt",
+                &json!({ "n": attempt, "agent": res, "checks": [], "questions": summary.questions, "model": model_event }),
             )?;
             break;
         }
@@ -1011,6 +1036,7 @@ pub fn render(s: &Summary) -> String {
         Status::Failed => "failed",
         Status::AgentError => "agent error",
         Status::Stopped => "stopped",
+        Status::Waiting => "waiting",
     };
     let mut out = format!(
         "status:   {status}\nattempts: {}\ntokens:   {} (in {}, out {}, cache write {}, cache read {})\ncost:     ${:.4}\nbranch:   {}\nworktree: {}\n",
@@ -1039,6 +1065,27 @@ pub fn render(s: &Summary) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_prompt_offers_the_ask_line_and_the_status_reads_waiting() {
+        let p = system_prompt("harn/x", &Config::default(), "CTX");
+        assert!(p.contains("ASK:"));
+        assert_eq!(serde_json::to_value(Status::Waiting).unwrap(), "waiting");
+    }
+
+    #[test]
+    fn asks_are_read_from_the_final_message_and_cleaned() {
+        use crate::assistant::{parse_ask, MAX_QUESTIONS};
+        let item = |i: usize| format!("{{\"id\":\"q{i}\",\"text\":\"t\"}}");
+        let mut items: Vec<String> = (0..9).map(item).collect();
+        items.insert(1, item(0));
+        let qs = parse_ask(&format!("Done thinking.\nASK: [{}]", items.join(",")));
+        assert_eq!(qs.len(), MAX_QUESTIONS);
+        let mut ids: Vec<&str> = qs.iter().map(|q| q.id.as_str()).collect();
+        ids.dedup();
+        assert_eq!(ids.len(), MAX_QUESTIONS);
+        assert!(parse_ask("all done, nothing to ask").is_empty());
+    }
+
     #[test]
     fn the_prompt_says_to_read_the_brief_first() {
         let p = system_prompt("harn/x", &Config::default(), "CTX");
@@ -1144,6 +1191,7 @@ mod tests {
             session: None,
             routes: Vec::new(),
             limit_route: None,
+            questions: Vec::new(),
         };
         assert!(render(&s).contains("tools:    Bash 2, Edit 1 (1 failed)\n"));
         assert!(!render(&Summary {
@@ -1175,6 +1223,7 @@ mod tests {
             session: None,
             routes: Vec::new(),
             limit_route: None,
+            questions: Vec::new(),
         };
         let choice = |route: &str| routing::Choice {
             route: route.into(),

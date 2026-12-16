@@ -267,9 +267,28 @@ pub fn split_reply(text: &str) -> (String, Vec<Action>) {
     (text[..i].trim().to_string(), actions)
 }
 
+/// The marker an agent ends its answer with to ask the person, followed by a
+/// JSON array of questions.
+pub const ASK_MARKER: &str = "ASK:";
+
+/// The questions of the last `ASK:` line in `text`, cleaned; empty when there
+/// is none or it cannot be read.
+pub fn parse_ask(text: &str) -> Vec<Question> {
+    let Some(i) = text.rfind(ASK_MARKER) else {
+        return Vec::new();
+    };
+    let rest = &text[i + ASK_MARKER.len()..];
+    match (rest.find('['), rest.rfind(']')) {
+        (Some(a), Some(b)) if b > a => serde_json::from_str(&rest[a..=b])
+            .map(clean_questions)
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
 /// Keeps the usable questions: an id and a text, no repeated id, a suggestion
 /// that is one of the options, at most `MAX_QUESTIONS`.
-fn clean_questions(questions: Vec<Question>) -> Vec<Question> {
+pub fn clean_questions(questions: Vec<Question>) -> Vec<Question> {
     let mut out: Vec<Question> = Vec::new();
     for mut q in questions {
         q.id = q.id.trim().to_string();
@@ -536,6 +555,21 @@ pub fn system_prompt(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parse_ask_cleans_and_ignores_unreadable() {
+        let many: Vec<String> = (0..8)
+            .map(|i| format!("{{\"id\":\"q{}\",\"text\":\"t\"}}", i % 7))
+            .collect();
+        let text = format!("hm\nASK: [{}]", many.join(","));
+        let qs = parse_ask(&text);
+        assert_eq!(qs.len(), MAX_QUESTIONS);
+        assert_eq!(qs[0].id, "q0");
+        assert!(parse_ask("no marker").is_empty());
+        assert!(parse_ask("ASK: [not json]").is_empty());
+        let dup = parse_ask("ASK: [{\"id\":\"a\",\"text\":\"x\"},{\"id\":\"a\",\"text\":\"y\"}]");
+        assert_eq!(dup.len(), 1);
+    }
+
     #[test]
     fn the_brief_is_in_the_prompt_only_when_there_is_one() {
         let cfg = Config::default();
