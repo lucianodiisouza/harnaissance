@@ -83,7 +83,7 @@ enum Command {
         /// rounds and cost. Runs nothing.
         #[arg(
             long,
-            conflicts_with_all = ["suite", "case", "max_attempts", "keep", "review", "route", "compare"]
+            conflicts_with_all = ["suite", "case", "max_attempts", "keep", "review", "route", "compare", "from_history"]
         )]
         outcomes: bool,
         /// With --outcomes, days after landing a revert or fix still counts.
