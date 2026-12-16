@@ -243,6 +243,8 @@ export type Settings = {
   digestHour: number;
   /** Hold new cards when free disk space drops below this many GB. 0 for never. */
   minFreeGb: number;
+  /** "required": a card fails unless it is isolated (container or sandbox). */
+  isolation: "best-effort" | "required";
 };
 
 /** A provider and whether its key is set. The key itself never reaches the browser. */

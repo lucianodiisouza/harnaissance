@@ -96,3 +96,6 @@ CREATE TABLE IF NOT EXISTS project_secrets (
 
 -- Free disk (GB) the projects' disk must keep before a card starts; 0 turns it off.
 ALTER TABLE settings ADD COLUMN IF NOT EXISTS min_free_gb DOUBLE PRECISION NOT NULL DEFAULT 10;
+
+-- Whether card runs must be isolated ('required') or may fall back to the host ('best-effort').
+ALTER TABLE settings ADD COLUMN IF NOT EXISTS isolation TEXT NOT NULL DEFAULT 'best-effort';

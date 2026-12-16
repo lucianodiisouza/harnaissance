@@ -1804,10 +1804,14 @@ impl App {
             .as_ref()
             .map(|c| c.approvals.clone())
             .unwrap_or_default();
+        let isolation_required = self
+            .reg
+            .settings()
+            .is_ok_and(|s| s.isolation == crate::projects::Isolation::Required);
         if let Some(why) = cfg
             .as_ref()
             .ok()
-            .filter(|c| c.agent.sandbox)
+            .filter(|c| c.agent.sandbox && !isolation_required)
             .and_then(|_| agent::sandbox_unavailable())
         {
             let _ = Board::open(&p.path).post(
