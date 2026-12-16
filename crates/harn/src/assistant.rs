@@ -245,14 +245,14 @@ impl Sessions {
 /// The reply without its actions line, and the actions (empty if none or
 /// unreadable).
 pub fn split_reply(text: &str) -> (String, Vec<Action>) {
-    let Some(i) = text.rfind(ACTIONS_MARKER) else {
-        return (text.trim().to_string(), Vec::new());
-    };
-    let rest = &text[i + ACTIONS_MARKER.len()..];
-    let items: Vec<serde_json::Value> = match (rest.find('['), rest.rfind(']')) {
-        (Some(a), Some(b)) if b > a => serde_json::from_str(&rest[a..=b]).unwrap_or_default(),
-        _ => Vec::new(),
-    };
+    let (i, items) =
+        match crate::planner::find_marked::<Vec<serde_json::Value>>(text, ACTIONS_MARKER, '[') {
+            Some(found) => found,
+            None => match text.rfind(ACTIONS_MARKER) {
+                Some(i) => (i, Vec::new()),
+                None => return (text.trim().to_string(), Vec::new()),
+            },
+        };
     let actions = items
         .into_iter()
         .filter_map(|v| serde_json::from_value::<Action>(v).ok())
@@ -750,6 +750,19 @@ mod tests {
         assert!(matches!(&actions[1], Action::Move { id, column: Column::Ready } if id == "x1"));
         assert_eq!(split_reply("Just talk.").1, vec![]);
         assert_eq!(split_reply("x ACTIONS: nonsense").0, "x");
+    }
+
+    #[test]
+    fn actions_that_quote_the_marker_still_split() {
+        // A card body that talks about the `ACTIONS:` line must not hide the
+        // real one.
+        let text =
+            "Done.\nACTIONS: [{\"do\": \"create\", \"title\": \"Fix the ACTIONS: [x] parser\"}]";
+        let (reply, actions) = split_reply(text);
+        assert_eq!(reply, "Done.");
+        assert!(
+            matches!(&actions[..], [Action::Create { title, .. }] if title == "Fix the ACTIONS: [x] parser")
+        );
     }
 
     #[test]

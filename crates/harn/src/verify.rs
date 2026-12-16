@@ -47,18 +47,13 @@ pub fn parse_results(text: &str) -> Vec<Criterion> {
     struct V {
         results: Vec<Criterion>,
     }
-    let Some(at) = text.rfind(VERIFY_MARKER) else {
+    if !text.contains(VERIFY_MARKER) {
         return unreadable("the verifier's answer has no VERIFY: line");
-    };
-    let rest = text[at + VERIFY_MARKER.len()..]
-        .trim_start_matches(|c: char| c.is_whitespace() || c == '`');
-    match serde_json::Deserializer::from_str(rest)
-        .into_iter::<V>()
-        .next()
-    {
-        Some(Ok(v)) if !v.results.is_empty() => v.results,
-        Some(Ok(_)) => unreadable("the VERIFY: line has no results"),
-        _ => unreadable("the VERIFY: line is not valid JSON"),
+    }
+    match crate::planner::parse_marked::<V>(text, VERIFY_MARKER) {
+        Some(v) if !v.results.is_empty() => v.results,
+        Some(_) => unreadable("the VERIFY: line has no results"),
+        None => unreadable("the VERIFY: line is not valid JSON"),
     }
 }
 
@@ -449,6 +444,15 @@ mod tests {
         let r = parse_results(t);
         assert_eq!(r.len(), 1);
         assert!(r[0].pass && r[0].evidence == "y" && r[0].screenshots == ["a.png"]);
+    }
+
+    #[test]
+    fn evidence_that_quotes_the_marker_does_not_hide_the_results() {
+        let t = "VERIFY: {\"results\": [{\"criterion\": \"a\", \"pass\": true, \
+                 \"evidence\": \"the page shows VERIFY: {ok}\"}]}";
+        let r = parse_results(t);
+        assert_eq!(r.len(), 1);
+        assert!(r[0].pass);
     }
 
     #[test]

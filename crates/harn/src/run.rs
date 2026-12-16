@@ -857,18 +857,9 @@ pub fn parse_verdict(text: &str) -> (Verdict, Vec<String>) {
         #[serde(default)]
         comments: Vec<String>,
     }
-    let Some(i) = text.rfind(VERDICT_MARKER) else {
-        return (Verdict::Unknown, Vec::new());
-    };
-    let rest = text[i + VERDICT_MARKER.len()..].trim();
-    let rest = rest.trim_start_matches("```json").trim_start_matches("```");
-    let json = match (rest.find('{'), rest.rfind('}')) {
-        (Some(a), Some(b)) if b > a => &rest[a..=b],
-        _ => return (Verdict::Unknown, Vec::new()),
-    };
-    match serde_json::from_str::<V>(json) {
-        Ok(v) => (v.verdict, v.comments),
-        Err(_) => (Verdict::Unknown, Vec::new()),
+    match crate::planner::parse_marked::<V>(text, VERDICT_MARKER) {
+        Some(v) => (v.verdict, v.comments),
+        None => (Verdict::Unknown, Vec::new()),
     }
 }
 
@@ -1095,6 +1086,16 @@ mod tests {
         assert_eq!(v, Verdict::Approve);
         assert_eq!(parse_verdict("no marker").0, Verdict::Unknown);
         assert_eq!(parse_verdict("VERDICT: maybe").0, Verdict::Unknown);
+    }
+
+    #[test]
+    fn a_comment_that_quotes_the_marker_does_not_hide_the_verdict() {
+        let (v, c) = parse_verdict(
+            "Reviewed.\nVERDICT: {\"verdict\": \"changes\", \"comments\": \
+             [\"run.rs parse_verdict: a reply ending in VERDICT: {} is not handled\"]}",
+        );
+        assert_eq!(v, Verdict::Changes);
+        assert_eq!(c.len(), 1);
     }
 
     #[test]

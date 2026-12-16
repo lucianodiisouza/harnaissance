@@ -100,15 +100,39 @@ pub fn resolve_depends_on(
         .collect()
 }
 
-/// Reads the JSON after the last `marker` in `text`.
+/// Reads the JSON object after the last `marker` in `text` that is followed
+/// by one. See [`find_marked`].
 pub fn parse_marked<T: for<'de> Deserialize<'de>>(text: &str, marker: &str) -> Option<T> {
-    let i = text.rfind(marker)?;
-    let rest = &text[i + marker.len()..];
-    let (a, b) = (rest.find('{')?, rest.rfind('}')?);
-    if b <= a {
-        return None;
-    }
-    serde_json::from_str(&rest[a..=b]).ok()
+    find_marked(text, marker, '{').map(|(_, v)| v)
+}
+
+/// Finds the last `marker` in `text` whose JSON value (starting at the next
+/// `open`, `{` or `[`) reads as a `T`, and returns the marker's byte offset
+/// with the value. Markers that start a line are tried first, then the rest,
+/// each from last to first: an agent's answer can quote its own marker (a
+/// plan about the `PLAN:` line, a review of the `VERDICT:` parser), and that
+/// quote must not hide the real line.
+pub fn find_marked<T: for<'de> Deserialize<'de>>(
+    text: &str,
+    marker: &str,
+    open: char,
+) -> Option<(usize, T)> {
+    let mut at: Vec<usize> = text.match_indices(marker).map(|(i, _)| i).collect();
+    at.reverse();
+    let starts_line = |i: usize| {
+        let before = text[..i].trim_end_matches([' ', '\t']);
+        before.is_empty() || before.ends_with('\n')
+    };
+    let (first, rest): (Vec<usize>, Vec<usize>) = at.into_iter().partition(|&i| starts_line(i));
+    first.into_iter().chain(rest).find_map(|i| {
+        let after = &text[i + marker.len()..];
+        let a = after.find(open)?;
+        let v = serde_json::Deserializer::from_str(&after[a..])
+            .into_iter::<T>()
+            .next()?
+            .ok()?;
+        Some((i, v))
+    })
 }
 
 pub fn system_prompt(
@@ -316,6 +340,22 @@ mod tests {
         assert_eq!(p.subtasks.len(), 1);
         assert_eq!(p.subtasks[0].body, "");
         assert!(parse_marked::<Plan>("nothing", PLAN_MARKER).is_none());
+    }
+
+    #[test]
+    fn parses_a_plan_whose_text_mentions_the_marker() {
+        // The body itself talks about `PLAN:`, so the last occurrence of
+        // the marker is inside a JSON string, not the real line.
+        let text = "I mention PLAN: in passing.\n\
+                    PLAN: {\"title\": \"Ask\", \"body\": \"A reply with both markers uses `PLAN:` {x}.\", \
+                    \"subtasks\": [{\"title\": \"Two\", \"body\": \"Parse PLAN: lines\"}]}\n";
+        let p: Plan = parse_marked(text, PLAN_MARKER).unwrap();
+        assert_eq!(p.task.title, "Ask");
+        assert_eq!(p.subtasks.len(), 1);
+        assert_eq!(p.subtasks[0].title, "Two");
+        // A marker mid-line still works when it is the only one.
+        let p: Plan = parse_marked("Done. PLAN: {\"title\": \"Y\"} ok", PLAN_MARKER).unwrap();
+        assert_eq!(p.task.title, "Y");
     }
 
     #[test]

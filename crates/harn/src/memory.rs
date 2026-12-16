@@ -451,15 +451,7 @@ pub fn parse_lessons(reply: &str) -> Vec<(Kind, String)> {
         #[serde(default)]
         lessons: Vec<L>,
     }
-    let Some(i) = reply.rfind(LESSONS_MARKER) else {
-        return Vec::new();
-    };
-    let rest = &reply[i + LESSONS_MARKER.len()..];
-    let json = match (rest.find('{'), rest.rfind('}')) {
-        (Some(a), Some(b)) if b > a => &rest[a..=b],
-        _ => return Vec::new(),
-    };
-    let Ok(r) = serde_json::from_str::<R>(json) else {
+    let Some(r) = crate::planner::parse_marked::<R>(reply, LESSONS_MARKER) else {
         return Vec::new();
     };
     r.lessons
@@ -560,6 +552,15 @@ mod tests {
         assert!(parse_lessons("no marker {\"lessons\": []}").is_empty());
         assert!(parse_lessons("LESSONS: not json").is_empty());
         assert!(parse_lessons("LESSONS: {\"lessons\": 5}").is_empty());
+    }
+
+    #[test]
+    fn parse_lessons_ignores_the_marker_inside_a_lesson() {
+        let reply = "LESSONS: {\"lessons\": [{\"kind\": \"failure\", \
+                     \"text\": \"End with LESSONS: {...} on its own line\"}]}";
+        let l = parse_lessons(reply);
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].0, Kind::Failure);
     }
 
     #[test]
