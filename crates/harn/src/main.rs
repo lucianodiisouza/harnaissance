@@ -53,6 +53,20 @@ enum Command {
         /// Run each case this many times and report the mean and spread.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..), default_value_t = 1)]
         repeat: u32,
+        /// Write eval cases generated from the merged `harn:` commits in git
+        /// history instead of running a suite.
+        #[arg(long)]
+        from_history: bool,
+        /// With --from-history: use only the newest N cases.
+        #[arg(long, value_name = "N", requires = "from_history", value_parser = clap::value_parser!(u32).range(1..))]
+        limit: Option<u32>,
+        /// With --from-history: where to write the suite (default evals/history.toml).
+        #[arg(long, value_name = "PATH", requires = "from_history")]
+        out: Option<String>,
+        /// With --from-history: keep only cases whose proof fails on the base
+        /// and passes on the commit (runs cargo; slow).
+        #[arg(long, requires = "from_history")]
+        verify: bool,
         /// Compare two result files (a name under .harn/evals, or a path):
         /// per case and metric, is B better, worse or noise against A.
         #[arg(
@@ -155,8 +169,20 @@ fn main() -> Result<()> {
             repeat,
             compare,
             json,
+            from_history,
+            limit,
+            out,
+            verify,
         } => {
             let cwd = std::env::current_dir()?;
+            if from_history {
+                let limit = limit.map(|n| n as usize);
+                print!(
+                    "{}",
+                    harn::history::run(&cwd, limit, out.as_deref(), verify)?
+                );
+                return Ok(());
+            }
             if let Some(files) = compare {
                 let root = harn::git::repo_root(&cwd).unwrap_or_else(|_| cwd.clone());
                 let c = harn::compare::compare(&root, &files[0], &files[1])?;
@@ -373,6 +399,38 @@ mod tests {
         assert!(!keep);
         assert_eq!(review, None);
         assert!(route.is_empty());
+    }
+
+    #[test]
+    fn eval_history_flags_are_parsed() {
+        let cli = parse(&[
+            "harn",
+            "eval",
+            "--from-history",
+            "--limit",
+            "5",
+            "--out",
+            "h.toml",
+            "--verify",
+        ])
+        .unwrap();
+        let Command::Eval {
+            from_history,
+            limit,
+            out,
+            verify,
+            ..
+        } = cli.command
+        else {
+            panic!("expected Eval");
+        };
+        assert!(from_history && verify);
+        assert_eq!(limit, Some(5));
+        assert_eq!(out, Some("h.toml".to_string()));
+        assert!(parse(&["harn", "eval", "--limit", "5"]).is_err());
+        assert!(parse(&["harn", "eval", "--out", "x"]).is_err());
+        assert!(parse(&["harn", "eval", "--verify"]).is_err());
+        assert!(parse(&["harn", "eval", "--from-history", "--limit", "0"]).is_err());
     }
 
     #[test]
