@@ -195,6 +195,13 @@ pub struct Task {
     /// first report (the card started in Backlog).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slack_column: Option<String>,
+    /// What the planner or the agent asked; the card waits for answers while
+    /// this is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub questions: Option<Vec<crate::assistant::Question>>,
+    /// Epoch ms when the card started waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub questions_at: Option<u64>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -283,6 +290,8 @@ impl Task {
             handled_comments: Vec::new(),
             ci_fix_rounds: 0,
             slack_column: None,
+            questions: None,
+            questions_at: None,
         }
     }
 
@@ -698,6 +707,19 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_card_written_before_questions_loads_and_round_trips() {
+        let t = Task::new("p", "t", "", Column::Ready, 1.0);
+        let mut v = serde_json::to_value(&t).unwrap();
+        assert!(v.get("questions").is_none() && v.get("questionsAt").is_none());
+        v.as_object_mut().unwrap().remove("number");
+        let back: Task = serde_json::from_value(v.clone()).unwrap();
+        assert!(back.questions.is_none() && back.questions_at.is_none());
+        let mut v2 = serde_json::to_value(&back).unwrap();
+        v2.as_object_mut().unwrap().remove("number");
+        assert_eq!(v, v2);
+    }
 
     #[test]
     fn idle_since_is_set_on_review_and_failed_and_cleared_after() {

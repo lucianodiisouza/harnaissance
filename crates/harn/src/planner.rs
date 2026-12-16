@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::agent::{self, AgentResult};
+use crate::assistant::{parse_ask, Question};
 use crate::config::Config;
 use crate::context;
 use crate::index;
@@ -16,6 +17,7 @@ use crate::runlog::RunLog;
 use crate::slug::slugify;
 
 pub const PLAN_MARKER: &str = "PLAN:";
+pub use crate::assistant::ASK_MARKER;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PlannedTask {
@@ -66,6 +68,34 @@ pub struct Outcome {
     pub plan: Plan,
     pub agent: AgentResult,
     pub log: PathBuf,
+}
+
+/// What the planner came back with.
+pub enum PlanResult {
+    Plan(Outcome),
+    /// The brief does not answer a decision: questions for the person.
+    Ask {
+        questions: Vec<Question>,
+        agent: AgentResult,
+        log: PathBuf,
+    },
+}
+
+/// A readable reply: a plan (which wins) or questions.
+pub enum Reply {
+    Plan(Plan),
+    Ask(Vec<Question>),
+}
+
+/// Reads the planner's final message: `PLAN:` first, then `ASK:`.
+pub fn read_reply(text: &str) -> Option<Reply> {
+    if let Some(p) =
+        parse_marked::<Plan>(text, PLAN_MARKER).filter(|p| !p.task.title.trim().is_empty())
+    {
+        return Some(Reply::Plan(p));
+    }
+    let qs = parse_ask(text);
+    (!qs.is_empty()).then_some(Reply::Ask(qs))
 }
 
 /// Resolves each subtask's `depends_on` indices to the real ids already
@@ -217,6 +247,12 @@ pub fn system_prompt(
          whole directories. Two cards on the board with overlapping \"touches\" never run \
          at the same time, so keep it accurate and keep it short.\n\
          {setup}{assumed}\
+         - When the brief does not answer a decision that would change the plan, you may \
+         end with one line {ASK_MARKER} followed by a JSON array of at most 5 questions \
+         instead of {PLAN_MARKER}: {{\"id\": \"hosting\", \"text\": \"...\", \"why\": \"...\", \
+         \"options\": [\"A\", \"B\"], \"suggested\": \"A\", \"multi\": false, \"free_text\": true}}. \
+         The card waits for the person and you are run again with the answers. Ask only \
+         what changes the plan, and never what the brief settles.\n\
          End your answer with one line: {PLAN_MARKER} followed by JSON \
          {{\"title\": \"...\", \"body\": \"...\", \"agent\": null, \"depends_on_cards\": [], \
          \"touches\": [], \"subtasks\": [{{\"title\": \"...\", \"body\": \"...\", \"agent\": null, \
@@ -239,7 +275,7 @@ pub fn plan(
     other_cards: &[OtherCard],
     siblings: &[(String, String)],
     on_feed: &mut dyn FnMut(&str),
-) -> Result<Outcome> {
+) -> Result<PlanResult> {
     let slug = format!(
         "plan-{}",
         slugify(request.lines().next().unwrap_or(request))
@@ -279,17 +315,25 @@ pub fn plan(
         );
     })?;
     log.event("attempt", &json!({ "n": 1, "agent": res, "checks": [] }))?;
-    let plan = if res.is_error {
+    let reply = if res.is_error {
         None
     } else {
-        parse_marked::<Plan>(&res.result, PLAN_MARKER).filter(|p| !p.task.title.trim().is_empty())
+        read_reply(&res.result)
     };
-    let status = if plan.is_some() { "passed" } else { "failed" };
+    let (status, plan) = match &reply {
+        Some(Reply::Plan(p)) => ("passed", Some(p)),
+        Some(Reply::Ask(_)) => ("waiting", None),
+        None => ("failed", None),
+    };
+    let questions = match &reply {
+        Some(Reply::Ask(q)) => Some(q),
+        _ => None,
+    };
     log.event(
         "run_end",
-        &json!({ "status": status, "attempts": 1, "commits": [], "plan": plan, "error": if plan.is_none() { Some(&res.result) } else { None } }),
+        &json!({ "status": status, "attempts": 1, "commits": [], "plan": plan, "questions": questions, "error": if reply.is_none() { Some(&res.result) } else { None } }),
     )?;
-    if plan.is_none() {
+    if reply.is_none() {
         if let Some(reset) = agent::limit_hit(&res, crate::runlog::now_ms() as u64) {
             return Err(agent::LimitHit {
                 reset,
@@ -298,9 +342,14 @@ pub fn plan(
             .into());
         }
     }
-    match plan {
-        Some(plan) => Ok(Outcome {
+    match reply {
+        Some(Reply::Plan(plan)) => Ok(PlanResult::Plan(Outcome {
             plan,
+            agent: res,
+            log: log.path,
+        })),
+        Some(Reply::Ask(questions)) => Ok(PlanResult::Ask {
+            questions,
             agent: res,
             log: log.path,
         }),
@@ -329,6 +378,30 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn prompt_offers_the_ask_line() {
+        let p = system_prompt(&Config::default(), &[], "CTX", &[], &[]);
+        assert!(p.contains("ASK:") && p.contains("instead of PLAN:"));
+    }
+
+    #[test]
+    fn an_ask_only_reply_gives_ask() {
+        let r = read_reply("hm\nASK: [{\"id\":\"a\",\"text\":\"Where?\"}]");
+        assert!(matches!(r, Some(Reply::Ask(q)) if q.len() == 1 && q[0].id == "a"));
+    }
+
+    #[test]
+    fn a_plan_quoting_ask_still_gives_plan() {
+        let text = "ASK: [{\"id\":\"a\",\"text\":\"x\"}]\nPLAN: {\"title\": \"T\", \"body\": \"say ASK: [] to ask\"}";
+        assert!(matches!(read_reply(text), Some(Reply::Plan(p)) if p.task.title == "T"));
+    }
+
+    #[test]
+    fn a_malformed_ask_with_no_plan_is_unreadable() {
+        assert!(read_reply("ASK: [oops").is_none());
+        assert!(read_reply("ASK: []").is_none());
+    }
 
     #[test]
     fn parses_a_plan_with_subtasks() {

@@ -206,6 +206,7 @@ max_cost_usd = 3          # stop a card once its runs cost this much (0: no cap)
 queue = true              # cards the planner wrote, and their subtasks, go straight to Ready
 plan = true               # when Ready runs dry, plan the next Backlog card by priority (one at a time; needs queue; never an epic)
 land = "merge"            # "merge": merge a card on its own once checks pass and the reviewer approves; "pr": open a GitHub pull request instead
+answer_after_minutes = 30 # a card waiting for answers takes the suggested ones after this long (absent: waits for a person)
 
 [review]
 enabled = true            # required by land = "merge" and "pr": harn lands only what the reviewer approved
@@ -216,6 +217,8 @@ idle_minutes = 10         # stop it when it prints nothing for this long: stuck
 ```
 
 With `plan = true` the Backlog is the to-do list: whenever a worker slot is free and Ready is empty, the planner takes the top Backlog card that nobody touched yet (no runs, no error, not split off another card), one card at a time across all projects, and queues it. Planning keeps pace with the work instead of planning everything up front, so reorder the Backlog to set the priority. A card the planner fails on keeps its error and is skipped; write to it to plan it again.
+
+**Asking.** When the brief does not answer a decision that changes the work, the planner or an implementing agent ends its answer with an `ASK:` line, a JSON array of up to five questions (`id`, `text`, `why`, `options`, `suggested`, `multi`, `free_text`, like the chat's). The card then waits: a planner card stays in Backlog and an agent card stays in Ready, both skipped by the worker and by autopilot planning, while other cards keep running. No checks run and nothing is committed. harn posts the questions on the card and sends one push notification, `<project> needs you`. Answer with `POST /api/tasks/{id}/answer` and `{"answers": [{"id": "...", "text": "..."}]}` (every question, no empty answer; 409 if the card is not waiting). A planner card is planned again with the answers in its request; an agent card goes first in Ready and continues on its branch and session with the answers as Q and A lines. With `answer_after_minutes`, a card nobody answered in that long takes each question's `suggested` option (or "Use your best judgment and say what you chose."), says so on the card, and continues; `0` answers on the next tick.
 
 `land = "merge"` merges into the branch checked out in the repository. To review the night's work in the morning, check out an integration branch (say `harn/integration`) before you leave and merge that one yourself.
 

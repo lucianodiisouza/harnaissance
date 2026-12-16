@@ -741,6 +741,7 @@ impl App {
         self.check_issues();
         self.check_slack();
         self.check_pr_feedback();
+        self.check_answers();
         self.cleanup_tick();
         self.relieve_disk();
         if self.hold()?.is_some() {
@@ -762,6 +763,11 @@ impl App {
         {
             let _g = self.lock.lock().unwrap();
             let now = crate::runlog::now_ms() as u64;
+            // A run or plan that hit the usage limit may have paused the
+            // worker since the hold check above: start nothing then.
+            if self.pause.lock().unwrap().until > now {
+                return Ok(0);
+            }
             let mut ready = Vec::new();
             let mut backlog = Vec::new();
             let mut planning = false;
@@ -788,7 +794,11 @@ impl App {
                     if t.column == Column::Running {
                         running_touches.push(t.touches.clone());
                     }
-                    if t.column == Column::Ready && !t.is_epic() && !t.paused {
+                    if t.column == Column::Ready
+                        && !t.is_epic()
+                        && !t.paused
+                        && t.questions.is_none()
+                    {
                         if !review_only || is_rework(&t) {
                             ready.push((p.clone(), t));
                         }
@@ -1928,6 +1938,37 @@ impl App {
                 return;
             }
         }
+        // The agent asked: the card waits in Ready, with its branch and
+        // session, until the person answers.
+        if let Ok(s) = &outcome {
+            if s.status == Status::Waiting {
+                let log = s.log.file_name().map(|n| n.to_string_lossy().into_owned());
+                post_run(&board, &task.id, &author, &s.log, log.as_deref());
+                let (cost, usage, attempts) = (s.cost_usd, s.usage.total(), s.attempts);
+                let session = s.session.clone();
+                let asked = s.questions.clone();
+                let _ = self.update(p, &task.id, |t| {
+                    if session.is_some() {
+                        t.session = session;
+                    }
+                    self.drain_steer(t);
+                    t.tokens += usage;
+                    t.cost_usd += cost;
+                    t.attempts += attempts;
+                    t.model = s.model.clone();
+                    t.model_reason = s.model_reason.clone();
+                    record_routes(t, s);
+                    t.review = None;
+                    t.error = None;
+                    t.column = Column::Ready;
+                    t.questions = Some(asked.clone());
+                    t.questions_at = Some(crate::runlog::now_ms() as u64);
+                });
+                self.announce_questions(p, &board, &task.id, &task.title, &s.questions);
+                self.forget_run(&task.id);
+                return;
+            }
+        }
         // The provider's usage limit is not the card's fault: back to the
         // queue, and the worker waits for the reset.
         if let Ok(s) = &outcome {
@@ -2015,6 +2056,7 @@ impl App {
                         ),
                     },
                     Status::Stopped => run::STOPPED.to_string(),
+                    Status::Waiting => "Waiting for your answers.".to_string(),
                     Status::AgentError => format!(
                         "The agent stopped with an error: {}",
                         s.error.clone().unwrap_or_default()
@@ -2407,6 +2449,7 @@ impl App {
             .unwrap_or_default()
             .into_iter()
             .filter(|e| e.author == "you" && e.kind == "message")
+            .filter(|e| e.meta.get("answers").is_none())
             .skip(1)
             .map(|e| format!("- {}", e.text))
             .collect();
@@ -2480,6 +2523,35 @@ impl App {
             .map(|o| (o, cfg, routed))
         });
         self.live.lock().unwrap().remove(&task.id);
+        let outcome = match outcome {
+            Ok((planner::PlanResult::Plan(o), cfg, routed)) => Ok((o, cfg, routed)),
+            Ok((
+                planner::PlanResult::Ask {
+                    questions,
+                    agent,
+                    log,
+                },
+                _,
+                _,
+            )) => {
+                let _ = self.reg.spend(&p.id, "plan", agent.total_cost_usd);
+                let name = log.file_name().map(|n| n.to_string_lossy().into_owned());
+                let (tokens, cost) = (agent.usage.total(), agent.total_cost_usd);
+                let qs = questions.clone();
+                let _ = self.update(p, &task.id, |t| {
+                    t.planning = false;
+                    t.error = None;
+                    t.tokens += tokens;
+                    t.cost_usd += cost;
+                    t.runs.extend(name);
+                    t.questions = Some(qs);
+                    t.questions_at = Some(crate::runlog::now_ms() as u64);
+                });
+                self.announce_questions(p, &board, &task.id, &task.title, &questions);
+                return;
+            }
+            Err(e) => Err(e),
+        };
         if let Ok((o, _, _)) = &outcome {
             let _ = self.reg.spend(&p.id, "plan", o.agent.total_cost_usd);
         }
@@ -3648,6 +3720,7 @@ impl App {
             (Post, ["api", "tasks", id, "discard"]) => self.discard_task(id),
             (Post, ["api", "tasks", id, "stop"]) => self.stop_task(id),
             (Post, ["api", "tasks", id, "pause"]) => self.pause_task(id),
+            (Post, ["api", "tasks", id, "answer"]) => self.answer_task(id, body),
             (Post, ["api", "tasks", id, "resume"]) => self.resume_task(id),
             (Post, ["api", "tasks", id, "open"]) => self.open_task(id, body, auth),
             (Post, ["api", "tasks", id, "handback"]) => self.handback_task(id),
@@ -5434,12 +5507,166 @@ impl App {
         Ok(())
     }
 
+    /// Posts the questions on the card and sends one push.
+    fn announce_questions(
+        &self,
+        p: &Project,
+        board: &Board,
+        id: &str,
+        title: &str,
+        qs: &[assistant::Question],
+    ) {
+        let list: Vec<String> = qs
+            .iter()
+            .enumerate()
+            .map(|(i, q)| format!("{}. {}", i + 1, q.text))
+            .collect();
+        let _ = board.post(
+            id,
+            &ChatEntry::new("harn", "questions", list.join("\n"))
+                .with_meta(json!({ "questions": qs })),
+        );
+        if self.reg.settings().is_ok_and(|s| s.notifications_enabled) {
+            let first = qs.first().map(|q| q.text.as_str()).unwrap_or_default();
+            self.reg.notify_push(
+                &format!("{} needs you", p.name),
+                &format!("{title}: {first}"),
+            );
+        }
+    }
+
+    /// Applies `answers` to a waiting card (the lock held, the card saved).
+    /// `auto` is the minutes after which harn took suggested answers itself.
+    /// True when the card is a planner card that must be planned again.
+    fn apply_answers(
+        &self,
+        board: &Board,
+        t: &mut Task,
+        qs: &[assistant::Question],
+        answers: &[(String, String)],
+        auto: Option<u64>,
+    ) -> Result<bool> {
+        let qa = answers_text(qs, answers);
+        t.questions = None;
+        t.questions_at = None;
+        let entry = match auto {
+            None => {
+                ChatEntry::new("you", "message", qa.clone()).with_meta(json!({ "answers": true }))
+            }
+            Some(m) => ChatEntry::new(
+                "harn",
+                "status",
+                format!("No answer after {m} minutes, so harn took the suggested answers:\n\n{qa}"),
+            ),
+        };
+        board.post(&t.id, &entry)?;
+        if t.column == Column::Backlog {
+            let body = std::mem::take(&mut t.body);
+            t.body = join_notes(
+                Some(body),
+                &format!("The person answered your questions:\n\n{qa}"),
+            );
+            t.planning = true;
+            t.error = None;
+            board.save(t)?;
+            return Ok(true);
+        }
+        let mut notes = format!("You asked questions and the person answered:\n\n{qa}");
+        if let Some(p) = t.pending.take() {
+            notes = join_notes(Some(notes), &p);
+        }
+        resend(board, t, notes);
+        board.save(t)?;
+        Ok(false)
+    }
+
+    /// Waiting cards whose project answers on its own after
+    /// `answer_after_minutes` take their suggested answers.
+    fn check_answers(self: &Arc<Self>) {
+        let now = crate::runlog::now_ms() as u64;
+        for p in self.reg.list().unwrap_or_default() {
+            let Some(minutes) = Config::load(&p.path)
+                .ok()
+                .and_then(|c| c.autopilot.answer_after_minutes)
+            else {
+                continue;
+            };
+            let board = Board::open(&p.path);
+            for t in board.list().unwrap_or_default() {
+                let (Some(qs), Some(at)) = (&t.questions, t.questions_at) else {
+                    continue;
+                };
+                let Some(answers) = due_answers(qs, at, now, Some(minutes)) else {
+                    continue;
+                };
+                let replan = {
+                    let _g = self.lock.lock().unwrap();
+                    let Ok(Some(mut cur)) = board.get(&t.id) else {
+                        continue;
+                    };
+                    if cur.questions.is_none() {
+                        continue;
+                    }
+                    match self.apply_answers(&board, &mut cur, qs, &answers, Some(minutes)) {
+                        Ok(true) => Some(cur),
+                        _ => None,
+                    }
+                };
+                if let Some(cur) = replan {
+                    let (app, p2) = (Arc::clone(self), p.clone());
+                    std::thread::spawn(move || app.plan_task(&p2, &cur));
+                }
+            }
+        }
+    }
+
+    /// `POST /api/tasks/{id}/answer`: the person answers a waiting card.
+    fn answer_task(&self, id: &str, body: &str) -> Reply {
+        #[derive(Deserialize)]
+        struct Answer {
+            id: String,
+            text: String,
+        }
+        #[derive(Deserialize)]
+        struct AnswerBody {
+            answers: Vec<Answer>,
+        }
+        let given: Vec<(String, String)> = parse::<AnswerBody>(body)?
+            .answers
+            .into_iter()
+            .map(|a| (a.id, a.text))
+            .collect();
+        let (p, t, replan) = {
+            let _g = self.lock.lock().unwrap();
+            let (p, board, mut t) = self.task(id)?;
+            let Some(qs) = t.questions.clone() else {
+                return Err(conflict("this card is not waiting for answers"));
+            };
+            let answers = check_answers(&qs, &given).map_err(bad)?;
+            let replan = self.apply_answers(&board, &mut t, &qs, &answers, None)?;
+            (p, t, replan)
+        };
+        if replan {
+            let app = self
+                .this
+                .get()
+                .and_then(|w| w.upgrade())
+                .ok_or_else(|| Fail(500, "server not ready".into()))?;
+            let t2 = t.clone();
+            std::thread::spawn(move || app.plan_task(&p, &t2));
+        }
+        Ok(json!(t))
+    }
+
     fn start_plan(&self, id: &str) -> Reply {
         let (p, t) = {
             let _g = self.lock.lock().unwrap();
             let (p, board, mut t) = self.task(id)?;
             if t.column != Column::Backlog || t.planning {
                 return Err(conflict("only backlog cards that are not being planned"));
+            }
+            if t.questions.is_some() {
+                return Err(conflict("this card is waiting for your answers"));
             }
             if t.is_epic() {
                 return Err(conflict("an epic is not planned; plan its cards"));
@@ -6523,6 +6750,76 @@ fn note_limit_in_chat(p: &Project, until: u64) {
 }
 
 /// `old` and `new` as one note, a blank line apart.
+/// What a question gets when its time is up and it has no suggestion.
+const NO_SUGGESTION: &str = "Use your best judgment and say what you chose.";
+
+/// The answers harn takes for a waiting card once `minutes` have passed since
+/// `questions_at`: each question's suggested option, or a fallback. `None`
+/// while it is not due, or when `minutes` is unset.
+fn due_answers(
+    questions: &[assistant::Question],
+    questions_at: u64,
+    now: u64,
+    minutes: Option<u64>,
+) -> Option<Vec<(String, String)>> {
+    let due = questions_at.saturating_add(minutes?.saturating_mul(60_000));
+    if now < due {
+        return None;
+    }
+    Some(
+        questions
+            .iter()
+            .map(|q| {
+                (
+                    q.id.clone(),
+                    q.suggested.clone().unwrap_or_else(|| NO_SUGGESTION.into()),
+                )
+            })
+            .collect(),
+    )
+}
+
+/// Checks a person's answers against the questions: known ids, no empty
+/// text, every question answered. Returns them in the questions' order.
+fn check_answers(
+    questions: &[assistant::Question],
+    given: &[(String, String)],
+) -> std::result::Result<Vec<(String, String)>, String> {
+    for (id, text) in given {
+        if !questions.iter().any(|q| &q.id == id) {
+            return Err(format!("unknown question \"{id}\""));
+        }
+        if text.trim().is_empty() {
+            return Err(format!("the answer to \"{id}\" is empty"));
+        }
+    }
+    questions
+        .iter()
+        .map(|q| {
+            given
+                .iter()
+                .rev()
+                .find(|(id, _)| id == &q.id)
+                .map(|(id, text)| (id.clone(), text.trim().to_string()))
+                .ok_or_else(|| format!("question \"{}\" is not answered", q.id))
+        })
+        .collect()
+}
+
+/// The questions with their answers, as Q and A lines.
+fn answers_text(questions: &[assistant::Question], answers: &[(String, String)]) -> String {
+    questions
+        .iter()
+        .filter_map(|q| {
+            answers
+                .iter()
+                .find(|(id, _)| id == &q.id)
+                .map(|(_, a)| format!("Q: {}\nA: {a}", q.text))
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 fn join_notes(old: Option<String>, new: &str) -> String {
     match old {
         Some(o) if !o.trim().is_empty() => format!("{o}\n\n{new}"),
@@ -6583,6 +6880,7 @@ fn pick_ready<P: PartialEq>(
 ) -> Vec<(P, Task)> {
     let eligible: Vec<(P, Task)> = ready
         .into_iter()
+        .filter(|(_, t)| t.questions.is_none())
         .filter(|(_, t)| t.depends_on.iter().all(|d| done.contains(d)))
         .filter(|(p, t)| !finish_active(p) || t.branch.is_some())
         .collect();
@@ -6728,6 +7026,7 @@ fn unplanned(t: &Task, epics: &HashSet<&str>) -> bool {
     t.column == Column::Backlog
         && !t.is_epic()
         && !t.planning
+        && t.questions.is_none()
         && t.error.is_none()
         && t.runs.is_empty()
         && t.parent.as_deref().is_none_or(|p| epics.contains(p))
@@ -7293,6 +7592,57 @@ mod tests {
         assert_eq!(
             content_type(Path::new("manifest.webmanifest")),
             "application/manifest+json"
+        );
+    }
+
+    fn q(id: &str, suggested: Option<&str>) -> assistant::Question {
+        assistant::Question {
+            id: id.into(),
+            text: format!("Question {id}?"),
+            options: suggested.map(|s| vec![s.to_string()]).unwrap_or_default(),
+            suggested: suggested.map(String::from),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pick_ready_skips_a_card_waiting_for_answers() {
+        let mut waiting = Task::new("p", "waiting", "", Column::Ready, 1.0);
+        waiting.questions = Some(vec![q("a", None)]);
+        let other = Task::new("p", "other", "", Column::Ready, 2.0);
+        let ready = vec![((), waiting), ((), other.clone())];
+        let picked = pick_ready(ready, &HashSet::new(), 2, &mut Vec::new(), |_| false);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].1.id, other.id);
+        let mut b = Task::new("p", "b", "", Column::Backlog, 1.0);
+        assert!(unplanned(&b, &HashSet::new()));
+        b.questions = Some(vec![q("a", None)]);
+        assert!(!unplanned(&b, &HashSet::new()));
+    }
+
+    #[test]
+    fn due_answers_waits_for_the_boundary_then_takes_suggestions() {
+        let qs = vec![q("a", Some("Vercel")), q("b", None)];
+        assert!(due_answers(&qs, 1000, 1000 + 59_999, Some(1)).is_none());
+        let got = due_answers(&qs, 1000, 1000 + 60_000, Some(1)).unwrap();
+        assert_eq!(got[0], ("a".into(), "Vercel".into()));
+        assert_eq!(got[1], ("b".into(), NO_SUGGESTION.into()));
+        assert!(due_answers(&qs, 1000, u64::MAX, None).is_none());
+        assert!(due_answers(&qs, 1000, 1000, Some(0)).is_some());
+    }
+
+    #[test]
+    fn answers_are_checked_and_become_q_and_a_lines() {
+        let qs = vec![q("a", None), q("b", None)];
+        let ok = |id: &str, t: &str| (id.to_string(), t.to_string());
+        assert!(check_answers(&qs, &[ok("zzz", "x"), ok("a", "x"), ok("b", "y")]).is_err());
+        assert!(check_answers(&qs, &[ok("a", "  "), ok("b", "y")]).is_err());
+        assert!(check_answers(&qs, &[ok("a", "x")]).is_err());
+        let got = check_answers(&qs, &[ok("b", "y"), ok("a", " x ")]).unwrap();
+        assert_eq!(got, vec![ok("a", "x"), ok("b", "y")]);
+        assert_eq!(
+            answers_text(&qs, &got),
+            "Q: Question a?\nA: x\n\nQ: Question b?\nA: y"
         );
     }
 

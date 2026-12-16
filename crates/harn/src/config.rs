@@ -683,6 +683,9 @@ pub struct Autopilot {
     pub goal: String,
     /// How often the goal fires, in minutes. 0 means off.
     pub goal_every_minutes: u64,
+    /// A card waiting for answers takes the suggested ones after this many
+    /// minutes. Absent means it waits for a person.
+    pub answer_after_minutes: Option<u64>,
 }
 
 /// `[chat]`: how the project chat behaves.
@@ -1573,6 +1576,16 @@ pub fn allow_local(root: &Path, agent: Option<&str>, rule: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn answer_after_minutes_parses_and_defaults_to_none() {
+        let c = Config::parse("[autopilot]\nanswer_after_minutes = 30\n").unwrap();
+        assert_eq!(c.autopilot.answer_after_minutes, Some(30));
+        assert_eq!(
+            Config::parse("").unwrap().autopilot.answer_after_minutes,
+            None
+        );
+    }
+
     #[test]
     fn github_trigger_parses_defaults_off_and_rejects_unknown_keys() {
         let off = Config::parse("").unwrap().triggers.github;
