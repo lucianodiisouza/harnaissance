@@ -261,17 +261,18 @@ fn read_decisions(path: &Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// Why this card would run on the host, or None when it is isolated: it has
-/// an `[env]` container, or a Claude agent with a sandbox that can start.
-/// Used when the server's isolation setting is `required`.
-pub fn isolation_gap(cfg: &Config) -> Option<String> {
-    if cfg.env.is_some() {
+/// Why this agent would run on the host, or None when it is isolated: it
+/// runs in an `[env]` container (`in_container`), or it is Claude with a
+/// sandbox that can start. Used when the server's isolation setting is
+/// `required`.
+pub fn isolation_gap(agent: &crate::config::AgentConfig, in_container: bool) -> Option<String> {
+    if in_container {
         return None;
     }
     let hint = "Add [env] to harn.toml, or set sandbox = true under [agent] with sandbox-exec \
                 (macOS) or bwrap and socat (Linux) installed, or ask the owner to change \
                 Settings > Isolation.";
-    if cfg.agent.kind != crate::config::AgentKind::Claude || !cfg.agent.sandbox {
+    if agent.kind != crate::config::AgentKind::Claude || !agent.sandbox {
         return Some(format!(
             "isolation is required, but this card would run on the host. {hint}"
         ));
@@ -475,11 +476,12 @@ pub fn run_observed(
     {
         log.hide(c.provider_env.0.values());
     }
-    if reg.is_some_and(|r| {
+    let isolation_required = reg.is_some_and(|r| {
         r.settings()
             .is_ok_and(|s| s.isolation == crate::projects::Isolation::Required)
-    }) {
-        if let Some(why) = isolation_gap(cfg) {
+    });
+    if isolation_required {
+        if let Some(why) = isolation_gap(&agent_cfg, cfg.env.is_some()) {
             summary.error = Some(why);
             log.event("run_end", &summary)?;
             return Ok(summary);
@@ -585,6 +587,15 @@ pub fn run_observed(
                 (choice.tier.map(|t| t.as_str()), choice.reason)
             }
         };
+        // A route can switch the agent (to Codex, say): check it again.
+        if isolation_required {
+            if let Some(why) = isolation_gap(&agent_cfg, agent_cfg.container.is_some()) {
+                summary.status = Status::Failed;
+                summary.error = Some(why);
+                log.event("run_end", &summary)?;
+                return Ok(summary);
+            }
+        }
         summary.model = agent_cfg.model.clone();
         summary.model_reason = Some(reason.clone());
         let model_event = json!({

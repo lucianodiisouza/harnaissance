@@ -100,6 +100,18 @@ fn required_fails_a_card_that_would_run_on_the_host() {
     let docker = bin.join("docker");
     std::fs::write(&docker, "#!/bin/sh\necho no daemon >&2\nexit 1\n").unwrap();
     std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // A codex that leaves the same marker when it runs, for the routed agent.
+    // The catalog's probes (`--version`, `login status`) leave none.
+    let codex = bin.join("codex");
+    std::fs::write(
+        &codex,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in --version|login) exit 0 ;; esac\necho run >> {}\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
     let old = std::env::var("PATH").unwrap_or_default();
     std::env::set_var("PATH", format!("{}:{old}", bin.display()));
 
@@ -147,4 +159,26 @@ fn required_fails_a_card_that_would_run_on_the_host() {
         "{t}"
     );
     assert!(!marker.exists(), "the agent must not start");
+
+    // Required, a sandboxed Claude base agent, but a route that switches the
+    // implementer to Codex: the routed agent is not isolated, so no run.
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = [\"test -f notes.txt\"]\nfixes = []\n\
+             [[routing.routes]]\nname = \"codex\"\nagent = \"codex\"\nwhen = {{ role = \"implementer\" }}\n\
+             [agent]\ncommand = \"{}\"\nsandbox = true\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    let url = card(&app, "fourth card");
+    let t = drive(&app, &url, |t| t["column"] == "failed");
+    let err = t["error"].as_str().unwrap_or_default();
+    assert!(err.contains("isolation is required"), "{t}");
+    if harn::agent::sandbox_unavailable().is_none() {
+        // The base agent passed the first gate; the route check stopped it.
+        assert!(err.contains("would run on the host"), "{err}");
+    }
+    assert!(!marker.exists(), "the routed agent must not start");
 }
