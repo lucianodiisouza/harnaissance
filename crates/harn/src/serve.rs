@@ -3730,6 +3730,7 @@ impl App {
             (Post, ["api", "tasks", id, "handback"]) => self.handback_task(id),
             (Get, ["api", "tasks", id, "denials"]) => self.denials(id),
             (Post, ["api", "tasks", id, "allow"]) => self.allow(id, body),
+            (Post, ["api", "tasks", id, "allow-host"]) => self.allow_host(id, body),
             (Post, ["api", "tasks", id, "approve"]) => self.approve_task(id),
             (Post, ["api", "tasks", id, "reject"]) => self.reject_task(id),
             (Post, ["api", "tasks", id, "plan"]) => self.start_plan(id),
@@ -5898,9 +5899,30 @@ impl App {
             (Some(w), Some(s)) if w != s => Some(json!({ "wanted": w, "started": s })),
             _ => None,
         };
+        // Hosts the card's container was denied, once each with its count.
+        let mut egress: Vec<(String, u64)> = Vec::new();
+        if cfg.env.is_some() {
+            for e in events
+                .iter()
+                .filter(|e| e["event"] == "egress" && e["allowed"] == false)
+            {
+                let Some(host) = e["host"].as_str() else {
+                    continue;
+                };
+                let n = e["count"].as_u64().unwrap_or(1);
+                match egress.iter_mut().find(|(h, _)| h == host) {
+                    Some((_, c)) => *c += n,
+                    None => egress.push((host.to_string(), n)),
+                }
+            }
+        }
+        let egress: Vec<Value> = egress
+            .into_iter()
+            .map(|(host, count)| json!({ "host": host, "count": count }))
+            .collect();
         Ok(json!({
             "agent": t.agent, "denials": out, "missing": missing, "fallback": fallback,
-            "approved": approved,
+            "approved": approved, "egress": egress,
         }))
     }
 
@@ -5918,11 +5940,38 @@ impl App {
         let (p, _, t) = self.task(id)?;
         config::allow_local(&p.path, t.agent.as_deref(), &rule)
             .map_err(|e| bad(format!("{e:#}")))?;
-        // Was the last run blocked? Only then does the card resume.
+        let resumed = self.resume_if_blocked(id, "denials", &rule)?;
+        Ok(json!({
+            "rule": rule, "agent": resumed["agent"], "file": config::LOCAL_ALLOW, "task": resumed,
+        }))
+    }
+
+    /// Adds a host the card's container was denied to `[env] allow_hosts` in
+    /// `.harn/allow.toml`, and resumes the card when its last run was blocked.
+    fn allow_host(&self, id: &str, body: &str) -> Reply {
+        #[derive(Deserialize)]
+        struct B {
+            host: String,
+        }
+        let host = parse::<B>(body)?.host.trim().to_ascii_lowercase();
+        if host.is_empty() {
+            return Err(bad("which host?"));
+        }
+        let (p, _, _) = self.task(id)?;
+        config::allow_host_local(&p.path, &host).map_err(|e| bad(format!("{e:#}")))?;
+        let task = self.resume_if_blocked(id, "egress", &host)?;
+        Ok(json!({ "host": host, "file": config::LOCAL_ALLOW, "task": task }))
+    }
+
+    /// After `rule` (a tool rule or a host) was allowed: a Review or Failed card whose last run has
+    /// entries under `list` (of [`Self::denials`]) goes back to Ready to
+    /// continue; a running card is told it applies to the next run.
+    fn resume_if_blocked(&self, id: &str, list: &str, rule: &str) -> Reply {
+        let (_, _, t) = self.task(id)?;
         let blocked = matches!(t.column, Column::Review | Column::Failed)
             && self
                 .denials(id)
-                .map(|d| d["denials"].as_array().is_some_and(|a| !a.is_empty()))
+                .map(|d| d[list].as_array().is_some_and(|a| !a.is_empty()))
                 .unwrap_or(false);
         let _g = self.lock.lock().unwrap();
         let (_, board, mut t) = self.task(id)?;
@@ -5943,9 +5992,7 @@ impl App {
                 ),
             )?;
         }
-        Ok(json!({
-            "rule": rule, "agent": t.agent, "file": config::LOCAL_ALLOW, "task": t,
-        }))
+        Ok(json!(t))
     }
 
     /// Ends a running card's agent and checks; `run_task` then moves it to

@@ -697,6 +697,7 @@ function Blocked({ t }: { t: Task }) {
     missing: { name: string; command: string } | null;
     fallback: { wanted: string; started: string } | null;
     approved?: { command: string; scores: Record<string, number> }[];
+    egress?: { host: string; count: number }[];
   }>(`/api/tasks/${t.id}/denials`, t.column === "running" ? 3000 : 15000);
   const [done, setDone] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState<string | null>(null);
@@ -706,7 +707,8 @@ function Blocked({ t }: { t: Task }) {
   const missing = data?.missing ?? null;
   const fallback = data?.fallback ?? null;
   const approved = data?.approved ?? [];
-  if ((!list.length && !missing && !fallback && !approved.length) || t.column === "done") return null;
+  const hosts = data?.egress ?? [];
+  if ((!list.length && !missing && !fallback && !approved.length && !hosts.length) || t.column === "done") return null;
   const who = data?.agent ?? "implementer";
   const allow = async (rule: string) => {
     setBusy(rule);
@@ -720,6 +722,60 @@ function Blocked({ t }: { t: Task }) {
       setBusy(null);
     }
   };
+  const allowHost = async (host: string) => {
+    const key = `host:${host}`;
+    setBusy(key);
+    setErr(null);
+    try {
+      await api("POST", `/api/tasks/${t.id}/allow-host`, { host });
+      setDone((d) => ({ ...d, [key]: true }));
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
+  const deniedHosts = hosts.length > 0 && (
+    <>
+      <div className="blocked-head">
+        <b>Blocked hosts</b>
+        <span>
+          The card's container could not reach {hosts.length === 1 ? "this host" : `these ${hosts.length} hosts`}: its
+          network only lets the allowed hosts through.
+        </span>
+      </div>
+      <ul>
+        {hosts.map((h) => (
+          <li key={h.host}>
+            <span className="blocked-what">
+              <span className="blocked-tool">Host</span>
+              <code>{h.host}</code>
+              <span className="blocked-reason">
+                Denied {h.count} {h.count === 1 ? "time" : "times"}
+              </span>
+            </span>
+            {done[`host:${h.host}`] ? (
+              <span className="blocked-note ok">✓ Allowed from the next attempt</span>
+            ) : (
+              <Button
+                className="allow-btn"
+                aria-label={`Allow host ${h.host}`}
+                disabled={busy !== null}
+                onClick={() => allowHost(h.host)}
+              >
+                {busy === `host:${h.host}` ? "Allowing…" : "Allow host"}
+              </Button>
+            )}
+          </li>
+        ))}
+      </ul>
+      {!list.length && err && <FieldError>{err}</FieldError>}
+      <p className="blocked-foot">
+        Allowing adds the host to <code>[env] allow_hosts</code> in <code>.harn/allow.toml</code>, a local file next to
+        harn.toml that is not committed.
+      </p>
+    </>
+  );
   const denials = (
     <>
       <ul>
@@ -797,19 +853,22 @@ function Blocked({ t }: { t: Task }) {
   const byClassifier = list.length > 0 && list.every((d) => d.reason);
   return (
     <section className="blocked">
-      <div className="blocked-head">
-        <b>{list.length ? "Blocked by permissions" : "Permission mode"}</b>
-        {list.length > 0 && (
-          <span>
-            The {who} could not run {list.length === 1 ? "this" : `these ${list.length}`}.{" "}
-            {byClassifier
-              ? "The auto mode classifier refused it; a rule lets it through anyway."
-              : "Agents run with no one to approve, so anything outside its allowed tools is refused."}
-          </span>
-        )}
-      </div>
+      {(list.length > 0 || fallback || approved.length > 0) && (
+        <div className="blocked-head">
+          <b>{list.length ? "Blocked by permissions" : "Permission mode"}</b>
+          {list.length > 0 && (
+            <span>
+              The {who} could not run {list.length === 1 ? "this" : `these ${list.length}`}.{" "}
+              {byClassifier
+                ? "The auto mode classifier refused it; a rule lets it through anyway."
+                : "Agents run with no one to approve, so anything outside its allowed tools is refused."}
+            </span>
+          )}
+        </div>
+      )}
       {fallbackNote}
       {list.length > 0 && denials}
+      {deniedHosts}
       {approved.length > 0 && (
         <details className="blocked-approved">
           <summary>

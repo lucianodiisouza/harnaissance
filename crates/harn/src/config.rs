@@ -200,6 +200,37 @@ pub struct EnvConfig {
     /// Process limit (`docker run --pids-limit`), at least 1.
     #[serde(default = "default_pids_limit")]
     pub pids_limit: u32,
+    /// What the container may reach: `open` (default), `allowlist` (only the
+    /// hosts of `allow_hosts`, through a proxy) or `none`.
+    #[serde(default)]
+    pub network: Option<String>,
+    /// Hosts the card may reach with `network = "allowlist"`: lowercase
+    /// names, no scheme, port or wildcard. [`LOCAL_ALLOW`] adds to them.
+    #[serde(default)]
+    pub allow_hosts: Vec<String>,
+    /// The proxy image for `network = "allowlist"`. Unset: a pinned squid.
+    #[serde(default)]
+    pub proxy_image: Option<String>,
+}
+
+impl EnvConfig {
+    /// `open`, `allowlist` or `none`.
+    pub fn network_mode(&self) -> &str {
+        self.network.as_deref().unwrap_or("open")
+    }
+}
+
+/// The values `[env] network` accepts.
+pub const NETWORK_MODES: [&str; 3] = ["open", "allowlist", "none"];
+
+/// Whether `h` is a host name `allow_hosts` takes: lowercase `[a-z0-9.-]+`,
+/// no scheme, port or wildcard.
+pub fn valid_host(h: &str) -> bool {
+    !h.is_empty()
+        && !h.starts_with(['.', '-'])
+        && !h.ends_with(['.', '-'])
+        && h.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-')
 }
 
 fn default_env_user() -> String {
@@ -266,8 +297,15 @@ pub const LOCAL_ALLOW: &str = ".harn/allow.toml";
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct LocalAllow {
+    env: LocalEnv,
     agent: LocalList,
     agents: BTreeMap<String, LocalList>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct LocalEnv {
+    allow_hosts: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1189,6 +1227,17 @@ impl Config {
                 );
             }
             anyhow::ensure!(e.pids_limit >= 1, "[env] pids_limit must be at least 1");
+            anyhow::ensure!(
+                NETWORK_MODES.contains(&e.network_mode()),
+                "[env] network must be one of open, allowlist, none (got \"{}\")",
+                e.network_mode()
+            );
+            for h in &e.allow_hosts {
+                anyhow::ensure!(
+                    valid_host(h),
+                    "[env] allow_hosts \"{h}\" must be lowercase letters, digits, dots and dashes only (no scheme, port or wildcard)"
+                );
+            }
             let image = e.image.as_deref().is_some_and(|i| !i.trim().is_empty());
             let dev = match &e.devcontainer {
                 Some(DevContainer::Enabled(b)) => *b,
@@ -1332,6 +1381,15 @@ impl Config {
             let l: LocalAllow =
                 toml::from_str(&text).with_context(|| local.display().to_string())?;
             extend_unique(&mut c.agent.allowed_tools, &l.agent.allowed_tools);
+            if let Some(e) = &mut c.env {
+                let hosts: Vec<String> = l
+                    .env
+                    .allow_hosts
+                    .into_iter()
+                    .filter(|h| valid_host(h))
+                    .collect();
+                extend_unique(&mut e.allow_hosts, &hosts);
+            }
             c.local_allow = l
                 .agents
                 .into_iter()
@@ -1679,8 +1737,82 @@ pub fn allow_local(root: &Path, agent: Option<&str>, rule: &str) -> Result<()> {
     Ok(())
 }
 
+/// Adds `host` to `[env] allow_hosts` in [`LOCAL_ALLOW`] under `root`.
+/// harn.toml is not touched.
+pub fn allow_host_local(root: &Path, host: &str) -> Result<()> {
+    use toml_edit::{Array, DocumentMut, Item};
+    anyhow::ensure!(
+        valid_host(host),
+        "\"{host}\" is not a host name: lowercase letters, digits, dots and dashes only"
+    );
+    crate::git::exclude_harn_dir(root)?;
+    let path = root.join(LOCAL_ALLOW);
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut doc: DocumentMut = text.parse().context("invalid .harn/allow.toml")?;
+    if !doc.contains_key("env") {
+        doc["env"] = toml_edit::table();
+    }
+    let table = doc["env"]
+        .as_table_like_mut()
+        .context("[env] is not a table")?;
+    if table.get("allow_hosts").is_none() {
+        table.insert("allow_hosts", Item::Value(Array::new().into()));
+    }
+    let list = table
+        .get_mut("allow_hosts")
+        .and_then(|i| i.as_array_mut())
+        .context("allow_hosts is not a list")?;
+    if !list.iter().any(|v| v.as_str() == Some(host)) {
+        list.push(host);
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, doc.to_string())?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn env_network_and_hosts_are_checked() {
+        let ok = Config::parse(
+            "[env]\nimage = \"i\"\nnetwork = \"allowlist\"\nallow_hosts = [\"a-b.example.com\"]\n",
+        )
+        .unwrap();
+        assert_eq!(ok.env.unwrap().network_mode(), "allowlist");
+        let open = Config::parse("[env]\nimage = \"i\"\n").unwrap();
+        assert_eq!(open.env.unwrap().network_mode(), "open");
+        assert!(Config::parse("[env]\nimage = \"i\"\nnetwork = \"wide\"\n").is_err());
+        for bad in ["https://x.com", "x.com:443", "*.x.com", "X.com", ""] {
+            let t = format!("[env]\nimage = \"i\"\nallow_hosts = [\"{bad}\"]\n");
+            assert!(Config::parse(&t).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn allow_host_local_is_local_and_merged_only_with_an_env() {
+        let repo = crate::git::tests::temp_repo();
+        let r = repo.path();
+        std::fs::write(
+            r.join(FILE_NAME),
+            "[env]\nimage = \"i\"\nallow_hosts = [\"a.com\"]\n",
+        )
+        .unwrap();
+        allow_host_local(r, "b.com").unwrap();
+        allow_host_local(r, "b.com").unwrap();
+        assert!(allow_host_local(r, "https://c.com").is_err());
+        let text = std::fs::read_to_string(r.join(LOCAL_ALLOW)).unwrap();
+        assert!(
+            text.contains("[env]") && text.contains("allow_hosts"),
+            "{text}"
+        );
+        let c = Config::load(r).unwrap();
+        assert_eq!(c.env.unwrap().allow_hosts, ["a.com", "b.com"]);
+        std::fs::write(r.join(FILE_NAME), "checks = []\n").unwrap();
+        assert!(Config::load(r).unwrap().env.is_none());
+    }
+
     #[test]
     fn answer_after_minutes_parses_and_defaults_to_none() {
         let c = Config::parse("[autopilot]\nanswer_after_minutes = 30\n").unwrap();

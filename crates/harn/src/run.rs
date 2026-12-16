@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use crate::agent::{self, Cancel, ToolCall, Usage};
 use crate::board::{Column, Task};
 use crate::checks;
-use crate::config::{Config, RouteRole};
+use crate::config::{Config, EnvConfig, RouteRole};
 use crate::container::{self, Container};
 use crate::context;
 use crate::git;
@@ -877,8 +877,27 @@ pub fn run_observed(
 
     // A usage-limit pause resumes on this worktree: keep its container.
     guard.keep = summary.usage_limit.is_some();
+    // What the container tried to reach, read before it is stopped.
+    if let (Some(env), Some(c)) = (&cfg.env, &container) {
+        collect_egress(&mut log, "docker", env, &c.name);
+    }
     log.event("run_end", &summary)?;
     Ok(summary)
+}
+
+/// With `network = "allowlist"`, writes one `egress` event per host the
+/// card's container tried to reach, read from its proxy with `docker` (the
+/// program). Nothing when docker or the proxy cannot be read.
+fn collect_egress(log: &mut RunLog, docker: &str, env: &EnvConfig, container: &str) {
+    if env.network_mode() != "allowlist" {
+        return;
+    }
+    crate::egress::record(
+        log,
+        docker,
+        &crate::egress::proxy_name(container),
+        &env.allow_hosts,
+    );
 }
 
 /// Removes the container when the run function ends, however it ends.
@@ -1098,6 +1117,54 @@ pub fn render(s: &Summary) -> String {
 
 #[cfg(test)]
 mod tests {
+    fn egress_events(log: &RunLog) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(&log.path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|e| e["event"] == "egress")
+            .collect()
+    }
+
+    #[test]
+    fn the_egress_collector_writes_one_event_per_host_and_skips_without_docker() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let docker = dir.path().join("docker");
+        std::fs::write(
+            &docker,
+            "#!/bin/sh\n[ \"$1 $2\" = \"exec harn-x-proxy\" ] || exit 1\n\
+             echo '1 1.2.3.4 CONNECT example.com:443 TCP_DENIED/403'\n\
+             echo '2 1.2.3.4 CONNECT example.com:443 TCP_DENIED/403'\n\
+             echo '3 1.2.3.4 CONNECT crates.io:443 TCP_TUNNEL/200'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let docker = docker.to_str().unwrap();
+        let mut env: EnvConfig = toml::from_str(
+            "image = \"i\"\nnetwork = \"allowlist\"\nallow_hosts = [\"crates.io\"]\n",
+        )
+        .unwrap();
+        let mut log = RunLog::create(dir.path(), "t").unwrap();
+        collect_egress(&mut log, docker, &env, "harn-x");
+        let got = egress_events(&log);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got[0]["host"], "example.com");
+        assert_eq!(got[0]["allowed"], false);
+        assert_eq!(got[0]["count"], 2);
+        assert_eq!(got[1]["host"], "crates.io");
+        assert_eq!(got[1]["allowed"], true);
+
+        // No docker on the machine: nothing is written, and nothing fails.
+        let mut log = RunLog::create(dir.path(), "u").unwrap();
+        collect_egress(&mut log, "/nonexistent/docker", &env, "harn-x");
+        assert!(egress_events(&log).is_empty());
+        // An open network has no proxy to read.
+        env.network = None;
+        collect_egress(&mut log, docker, &env, "harn-x");
+        assert!(egress_events(&log).is_empty());
+    }
+
     #[test]
     fn the_prompt_offers_the_ask_line_and_the_status_reads_waiting() {
         let p = system_prompt("harn/x", &Config::default(), "CTX");
