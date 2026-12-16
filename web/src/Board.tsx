@@ -584,6 +584,11 @@ function Card({
           {landNote(t)?.retry ?? landNote(t)?.label}
         </Pill>
       )}
+      {t.questions && t.questions.length > 0 && (
+        <Pill tone="warn" outline compact className="waiting-badge">
+          Waiting for you
+        </Pill>
+      )}
       {running && <LiveLine t={t} />}
       {t.column === "review" && t.hold?.state === "waiting" && <p className="small">Waiting for approval</p>}
       {t.column === "failed" && t.error && <p className="card-err">{t.error}</p>}

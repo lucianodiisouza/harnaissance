@@ -260,7 +260,7 @@ function Thread({
 }
 
 /** The agent's structured questions: option chips, a free-text box, and three ways to answer. */
-function Questions({
+export function Questions({
   qs,
   live,
   busy,

@@ -83,3 +83,6 @@
   .board-search { width: 100%; min-height: var(--touch); }
   .group-toggle { min-height: var(--touch); }
 }
+
+/* A card that waits for the person to answer. */
+.waiting-badge { align-self: flex-start; }

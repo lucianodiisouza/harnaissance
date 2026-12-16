@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useReveal } from "./reveal";
-import { api, useAgents, usePoll, type RunDetail, type ServerInfo, type Task } from "./api";
+import { answerTask, api, useAgents, usePoll, type Question, type RunDetail, type ServerInfo, type Task } from "./api";
+import { Questions } from "./Chat";
 import { AgentPicker, EpicPicker, PriorityChoice } from "./Dialogs";
 import { cardHref, cardRef, descendants, epicOf, landNote, progress, waitingText } from "./cards";
 import { ago, clock, tokens, usd } from "./format";
@@ -12,6 +13,7 @@ import {
   BoardActions,
   Bubble,
   Choice,
+  ChoicePill,
   Button,
   CloseButton,
   Comments,
@@ -281,6 +283,7 @@ function Body({
         <Tabs variant="line" items={tabs} value={shown} onChange={setTab} />
       </div>
 
+      {t.questions && t.questions.length > 0 && <AnswerForm t={t} onAnswered={onChange} />}
       {t.column === "done" && <CardDeploy project={t.project} card={t.id} />}
       {shown === "conversation" && (
         <Conversation
@@ -299,6 +302,80 @@ function Body({
         </div>
       )}
     </>
+  );
+}
+
+/** The questions a waiting card asks, and a form that answers them. */
+function AnswerForm({ t, onAnswered }: { t: Task; onAnswered: () => void }) {
+  const qs = t.questions ?? [];
+  const [picked, setPicked] = useState<Record<string, string[]>>(() =>
+    Object.fromEntries(qs.map((q) => [q.id, q.suggested ? [q.suggested] : []])),
+  );
+  const [free, setFree] = useState<Record<string, string>>({});
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const textOf = (q: Question) => [...(picked[q.id] ?? []), (free[q.id] ?? "").trim()].filter(Boolean).join(", ");
+  const ready = qs.every((q) => textOf(q) !== "");
+  const toggle = (q: Question, o: string) => {
+    const cur = picked[q.id] ?? [];
+    const has = cur.includes(o);
+    setPicked({ ...picked, [q.id]: q.multi ? (has ? cur.filter((p) => p !== o) : [...cur, o]) : has ? [] : [o] });
+  };
+  const submit = async () => {
+    setSending(true);
+    setError(null);
+    try {
+      await answerTask(
+        t.id,
+        qs.map((q) => ({ id: q.id, text: textOf(q) })),
+      );
+      onAnswered();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSending(false);
+    }
+  };
+  return (
+    <div className="drawer-body answer-form">
+      <h3>Waiting for you</h3>
+      <Questions qs={qs} live={false} busy={false} onSend={async () => {}} />
+      {qs.map((q) => (
+        <Field key={q.id} label={q.text}>
+          {q.options.length > 0 && (
+            <div className="choice" role={q.multi ? "group" : "radiogroup"} aria-label={q.text}>
+              {q.options.map((o) => (
+                <ChoicePill
+                  key={o}
+                  role={q.multi ? "checkbox" : "radio"}
+                  aria-checked={(picked[q.id] ?? []).includes(o)}
+                  on={(picked[q.id] ?? []).includes(o)}
+                  disabled={sending}
+                  onClick={() => toggle(q, o)}
+                >
+                  {o}
+                </ChoicePill>
+              ))}
+            </div>
+          )}
+          {(q.free_text || q.options.length === 0) && (
+            <Input
+              type="text"
+              placeholder={q.options.length > 0 ? "Or write your own…" : "Your answer…"}
+              value={free[q.id] ?? ""}
+              disabled={sending}
+              onChange={(e) => setFree({ ...free, [q.id]: e.target.value })}
+            />
+          )}
+        </Field>
+      ))}
+      {error && <FieldError>{error}</FieldError>}
+      <Actions start>
+        <Button variant="primary" disabled={!ready || sending} onClick={submit}>
+          Send answers
+        </Button>
+      </Actions>
+    </div>
   );
 }
 

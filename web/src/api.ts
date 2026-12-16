@@ -167,6 +167,10 @@ export type Task = {
   worktreeTrimmedAt?: number | null;
   /** The route each role ran on, one record per run and role; absent when none was routed. */
   routes?: RouteRecord[];
+  /** Present only while the card waits for the person to answer. */
+  questions?: Question[];
+  /** Epoch ms when the card started waiting. */
+  questionsAt?: number;
   /** GitHub's cached view of the PR; absent when there is none or the lookup failed. */
   pr?: {
     title: string;
@@ -324,6 +328,11 @@ export const hasCsrf = () => csrf !== "";
 export async function loadCsrf() {
   const r = await fetch("/api/auth/session");
   if (r.ok) setCsrf(((await r.json()) as { csrf: string }).csrf);
+}
+
+/** Answers a waiting card's questions; throws the server's message on 400 or 409. */
+export function answerTask(id: string, answers: { id: string; text: string }[]) {
+  return api("POST", `/api/tasks/${id}/answer`, { answers });
 }
 
 /** Calls the harn serve API; throws the server's error message on failure. */
