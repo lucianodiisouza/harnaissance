@@ -687,6 +687,15 @@ OPENROUTER_API_KEY=... cargo test -p harn --test approver_fake_jev -- --ignored 
 
 To reach the board from another machine, turn on the login or trusted-proxy mode, or put an authenticated proxy in front of a loopback bind (Tailscale, Cloudflare Access, or Caddy with basic auth), rather than exposing `harn serve` directly.
 
+### Isolation
+
+The server-wide `isolation` setting (Settings > Isolation, or `isolation` in `settings.json`) has two values:
+
+- `best-effort` (default): when the sandbox or the `[env]` container cannot start, the agent runs on the host (with a note on the card for the sandbox).
+- `required`: a card fails before any agent starts unless it is isolated. Isolated means the project has `[env]` (a container that starts), or the agent is Claude with `sandbox = true` and a sandbox that can start (`sandbox-exec` on macOS, `bwrap` and `socat` on Linux). Codex's read-only sandbox does not count. The error says what to configure.
+
+The built-in planner and reviewer are exempt: they only read. `harn run` and `harn eval` on the command line have no server settings and behave as `best-effort`.
+
 ## Development
 
 ```sh

@@ -261,6 +261,26 @@ fn read_decisions(path: &Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// Why this card would run on the host, or None when it is isolated: it has
+/// an `[env]` container, or a Claude agent with a sandbox that can start.
+/// Used when the server's isolation setting is `required`.
+pub fn isolation_gap(cfg: &Config) -> Option<String> {
+    if cfg.env.is_some() {
+        return None;
+    }
+    let hint = "Add [env] to harn.toml, or set sandbox = true under [agent] with sandbox-exec \
+                (macOS) or bwrap and socat (Linux) installed, or ask the owner to change \
+                Settings > Isolation.";
+    if cfg.agent.kind != crate::config::AgentKind::Claude || !cfg.agent.sandbox {
+        return Some(format!(
+            "isolation is required, but this card would run on the host. {hint}"
+        ));
+    }
+    agent::sandbox_unavailable().map(|why| {
+        format!("isolation is required, but the sandbox cannot start here ({why}). {hint}")
+    })
+}
+
 /// Runs `task` in the repo containing `cwd`. `base` is the revision the task
 /// branch starts from (defaults to HEAD when `None`). Progress goes to stderr.
 pub fn run(cwd: &Path, task: &str, cfg: &Config, base: Option<&str>) -> Result<Summary> {
@@ -454,6 +474,16 @@ pub fn run_observed(
         .flatten()
     {
         log.hide(c.provider_env.0.values());
+    }
+    if reg.is_some_and(|r| {
+        r.settings()
+            .is_ok_and(|s| s.isolation == crate::projects::Isolation::Required)
+    }) {
+        if let Some(why) = isolation_gap(cfg) {
+            summary.error = Some(why);
+            log.event("run_end", &summary)?;
+            return Ok(summary);
+        }
     }
     if let Some(env) = &cfg.env {
         let started = container::available().and_then(|()| {

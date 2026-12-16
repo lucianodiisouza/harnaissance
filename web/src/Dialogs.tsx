@@ -415,6 +415,19 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
           <FormSep />
           <DiskSection s={s} setS={setS} />
           <FormSep />
+          <Choice
+            label="Isolation"
+            value={s.isolation ?? "best-effort"}
+            onChange={(isolation) => setS({ ...s, isolation })}
+            options={[
+              { value: "best-effort", label: "Best-effort", hint: "Run on the host when the sandbox or container cannot start." },
+              { value: "required", label: "Required", hint: "A card fails unless it is isolated." },
+            ]}
+          />
+          <p className="muted small">
+            best-effort: run on the host when the sandbox or container cannot start. required: a card fails unless it is isolated.
+          </p>
+          <FormSep />
           <NotificationsToggle
             enabled={s.notificationsEnabled}
             onChange={(notificationsEnabled) => setS({ ...s, notificationsEnabled })}

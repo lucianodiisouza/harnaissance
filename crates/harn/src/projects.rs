@@ -77,6 +77,30 @@ pub struct Settings {
     pub digest_enabled: bool,
     /// The local hour (0-23) past which the daily digest is sent.
     pub digest_hour: u8,
+    /// Whether card runs may fall back to the host when the sandbox or
+    /// container cannot start.
+    pub isolation: Isolation,
+}
+
+/// `Settings::isolation`: how strictly card runs must be isolated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Isolation {
+    /// Run on the host when the sandbox or container cannot start.
+    #[default]
+    #[serde(rename = "best-effort")]
+    BestEffort,
+    /// A card fails unless it runs in a container or a working sandbox.
+    #[serde(rename = "required")]
+    Required,
+}
+
+impl Isolation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Isolation::BestEffort => "best-effort",
+            Isolation::Required => "required",
+        }
+    }
 }
 
 impl Default for Settings {
@@ -89,6 +113,7 @@ impl Default for Settings {
             auth: AuthSettings::default(),
             digest_enabled: false,
             digest_hour: 8,
+            isolation: Isolation::BestEffort,
         }
     }
 }
@@ -643,7 +668,7 @@ impl Registry {
             Backend::Postgres(client) => {
                 let row = client.lock().unwrap().query_opt(
                     "SELECT max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings, oidc_settings, notifications_enabled, digest_enabled, digest_hour, \
-                     github_allowed_users, github_allowed_org, github_allowed_team, github_base_url, min_free_gb \
+                     github_allowed_users, github_allowed_org, github_allowed_team, github_base_url, min_free_gb, isolation \
                      FROM settings WHERE id = 1",
                     &[],
                 )?;
@@ -673,6 +698,10 @@ impl Registry {
                         },
                         digest_enabled: r.get(8),
                         digest_hour: r.get::<_, i16>(9) as u8,
+                        isolation: match r.get::<_, String>(15).as_str() {
+                            "required" => Isolation::Required,
+                            _ => Isolation::BestEffort,
+                        },
                     },
                     None => Settings::default(),
                 })
@@ -711,12 +740,12 @@ impl Registry {
                 let oidc = serde_json::to_string(&s.auth.oidc)?;
                 client.lock().unwrap().execute(
                     "INSERT INTO settings (id, max_parallel, daily_budget_usd, auth_mode, require_totp, session_hours, proxy_settings, oidc_settings, notifications_enabled, digest_enabled, digest_hour, \
-                     github_allowed_users, github_allowed_org, github_allowed_team, github_base_url, min_free_gb) \
-                     VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) \
+                     github_allowed_users, github_allowed_org, github_allowed_team, github_base_url, min_free_gb, isolation) \
+                     VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) \
                      ON CONFLICT (id) DO UPDATE SET max_parallel = $1, daily_budget_usd = $2, \
                      auth_mode = $3, require_totp = $4, session_hours = $5, proxy_settings = $6, oidc_settings = $7, \
                      notifications_enabled = $8, digest_enabled = $9, digest_hour = $10, \
-                     github_allowed_users = $11, github_allowed_org = $12, github_allowed_team = $13, github_base_url = $14, min_free_gb = $15",
+                     github_allowed_users = $11, github_allowed_org = $12, github_allowed_team = $13, github_base_url = $14, min_free_gb = $15, isolation = $16",
                     &[
                         &(s.max_parallel as i32),
                         &s.daily_budget_usd,
@@ -733,6 +762,7 @@ impl Registry {
                         &s.auth.github.allowed_team,
                         &s.auth.github.base_url,
                         &s.min_free_gb,
+                        &s.isolation.as_str(),
                     ],
                 )?;
                 Ok(())
@@ -1115,6 +1145,25 @@ mod tests {
         reg.set_review_only(false).unwrap();
         assert!(!reg.review_only());
         reg.set_review_only(false).unwrap();
+    }
+
+    #[test]
+    fn isolation_defaults_to_best_effort_round_trips_and_rejects_unknown() {
+        let home = tempfile::tempdir().unwrap();
+        let reg = Registry::new(home.path().to_path_buf());
+        assert_eq!(reg.settings().unwrap().isolation, Isolation::BestEffort);
+        assert_eq!(
+            serde_json::to_value(Settings::default()).unwrap()["isolation"],
+            "best-effort"
+        );
+        reg.save_settings(&Settings {
+            isolation: Isolation::Required,
+            ..Settings::default()
+        })
+        .unwrap();
+        assert_eq!(reg.settings().unwrap().isolation, Isolation::Required);
+        let err = serde_json::from_str::<Settings>(r#"{"isolation":"sometimes"}"#).unwrap_err();
+        assert!(err.to_string().contains("sometimes"), "{err}");
     }
 
     #[test]
