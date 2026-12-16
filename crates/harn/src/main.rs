@@ -79,6 +79,16 @@ enum Command {
         /// With --compare, print the comparison as JSON.
         #[arg(long, requires = "compare")]
         json: bool,
+        /// Report whether landed cards stuck: reverts, follow-up fixes, review
+        /// rounds and cost. Runs nothing.
+        #[arg(
+            long,
+            conflicts_with_all = ["suite", "case", "max_attempts", "keep", "review", "route", "compare"]
+        )]
+        outcomes: bool,
+        /// With --outcomes, days after landing a revert or fix still counts.
+        #[arg(long, requires = "outcomes", value_name = "N", default_value_t = 7)]
+        days: u64,
     },
     /// Build or update the repository's hash index.
     Index,
@@ -173,6 +183,8 @@ fn main() -> Result<()> {
             limit,
             out,
             verify,
+            outcomes,
+            days,
         } => {
             let cwd = std::env::current_dir()?;
             if from_history {
@@ -180,6 +192,17 @@ fn main() -> Result<()> {
                 print!(
                     "{}",
                     harn::history::run(&cwd, limit, out.as_deref(), verify)?
+                );
+                return Ok(());
+            }
+            if outcomes {
+                let root = harn::git::repo_root(&cwd)?;
+                let tasks = harn::board::Board::open(&root).list()?;
+                let now = harn::runlog::now_ms() as u64;
+                let rows = harn::outcomes::rows(&root, &tasks, days, now);
+                print!(
+                    "{}",
+                    harn::outcomes::render(&harn::outcomes::report(rows, days))
                 );
                 return Ok(());
             }
@@ -431,6 +454,23 @@ mod tests {
         assert!(parse(&["harn", "eval", "--out", "x"]).is_err());
         assert!(parse(&["harn", "eval", "--verify"]).is_err());
         assert!(parse(&["harn", "eval", "--from-history", "--limit", "0"]).is_err());
+    }
+
+    #[test]
+    fn eval_outcomes_flags_are_parsed() {
+        let cli = parse(&["harn", "eval", "--outcomes", "--days", "14"]).unwrap();
+        let Command::Eval { outcomes, days, .. } = cli.command else {
+            panic!("expected Eval");
+        };
+        assert!(outcomes);
+        assert_eq!(days, 14);
+        let cli = parse(&["harn", "eval", "--outcomes"]).unwrap();
+        let Command::Eval { days, .. } = cli.command else {
+            panic!("expected Eval");
+        };
+        assert_eq!(days, 7);
+        assert!(parse(&["harn", "eval", "--days", "3"]).is_err());
+        assert!(parse(&["harn", "eval", "--outcomes", "--suite", "x"]).is_err());
     }
 
     #[test]

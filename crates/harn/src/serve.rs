@@ -3678,6 +3678,10 @@ impl App {
             (Post, ["api", "inbox", id, "merge"]) => self.merge_pr(id),
             (Get, ["api", "tasks"]) => self.tasks(query_param(query, "project").as_deref()),
             (Get, ["api", "routes"]) => self.route_usage(query_param(query, "project").as_deref()),
+            (Get, ["api", "outcomes"]) => self.outcomes(
+                query_param(query, "project").as_deref(),
+                query_param(query, "days").as_deref(),
+            ),
             (Post, ["api", "tasks"]) => self.create_task(body),
             (Get, ["api", "tasks", id, "group"]) => self.group_cards(id),
             (Get, ["api", "tasks", id]) => Ok(self.task_json(&self.task(id)?.2)),
@@ -4711,6 +4715,26 @@ impl App {
             all.extend(Board::open(&p.path).list()?);
         }
         Ok(json!(route_totals(&all)))
+    }
+
+    fn outcomes(&self, project: Option<&str>, days: Option<&str>) -> Reply {
+        let days = match days {
+            Some(d) => d
+                .parse::<u64>()
+                .map_err(|_| bad("days must be a whole number"))?,
+            None => crate::outcomes::DEFAULT_DAYS,
+        };
+        let now = crate::runlog::now_ms() as u64;
+        let _g = self.lock.lock().unwrap();
+        let mut rows = Vec::new();
+        for p in self.reg.list()? {
+            if project.is_some_and(|id| id != p.id && id != "all") {
+                continue;
+            }
+            let tasks = Board::open(&p.path).list()?;
+            rows.extend(crate::outcomes::rows(&p.path, &tasks, days, now));
+        }
+        Ok(json!(crate::outcomes::report(rows, days)))
     }
 
     fn tasks(&self, project: Option<&str>) -> Reply {

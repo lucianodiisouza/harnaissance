@@ -34,6 +34,7 @@ pub mod land;
 pub mod memory;
 pub mod models;
 pub mod oidc;
+pub mod outcomes;
 pub mod planner;
 pub mod power;
 pub mod predict;

@@ -128,6 +128,22 @@ cargo test -q -- --exact <path> 2>&1 | grep -q '1 passed'
 
 `--verify` runs each case's proofs in detached worktrees (it builds with cargo, so it is slow) and drops a case whose proof already passes on the base (`proof passes on base`) or fails on the commit (`proof fails on commit`), listing each drop with its reason.
 
+### Outcome metrics
+
+```sh
+harn eval --outcomes [--days N]
+```
+
+`GET /api/outcomes?project=<id>&days=N` returns the same report as JSON (`days` defaults to 7; a non-numeric value is a 400). It reports whether landed work sticks, one row per Done card with a `landed_sha`, and runs nothing:
+
+- **Window**: a commit counts when its committer time is after the card landed and at most `days` after it. `window_open` is true until the window has passed.
+- **`reverted`**: a commit in the window on the checked-out branch whose message contains `This reverts commit <sha>` for one of the card's commits or the landing commit. The card's commits are derived from the landing commit (a merge's second parent, or `base..landed_sha` after a fast-forward; just the landing commit when the card has no `base`).
+- **`followup_fix`**: a commit in the window, not one of the card's own, that changes a file the card changed and whose subject has a word starting with `fix`, `bug` or `revert` (`fixture` does not match).
+- Each row also has `review_rounds` (null without a review), `attempts`, `cost_usd` and the matching commit shas. A `landed_sha` missing from the repo gives that row an `error` and leaves the rest alone.
+- Totals: cards landed, `% reverted` and `% with follow-up fix` over cards whose window has closed, mean review rounds over cards with a review, and cost per landed card. A rate with nothing to divide is null.
+
+These are heuristics, not proof. A fix on the same file may be unrelated, and a revert or fix that does not say so in its message is missed. Reverts made by hand, and PR or squash merges (on a remote the landed sha changes), are not detected: only local merges and merge commits are covered.
+
 ### Benchmark
 
 ```sh
