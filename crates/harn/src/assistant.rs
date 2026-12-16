@@ -271,19 +271,12 @@ pub fn split_reply(text: &str) -> (String, Vec<Action>) {
 /// JSON array of questions.
 pub const ASK_MARKER: &str = "ASK:";
 
-/// The questions of the last `ASK:` line in `text`, cleaned; empty when there
-/// is none or it cannot be read.
+/// The questions of the last readable `ASK:` line in `text` (see
+/// [`crate::planner::find_marked`]), cleaned; empty when there is none.
 pub fn parse_ask(text: &str) -> Vec<Question> {
-    let Some(i) = text.rfind(ASK_MARKER) else {
-        return Vec::new();
-    };
-    let rest = &text[i + ASK_MARKER.len()..];
-    match (rest.find('['), rest.rfind(']')) {
-        (Some(a), Some(b)) if b > a => serde_json::from_str(&rest[a..=b])
-            .map(clean_questions)
-            .unwrap_or_default(),
-        _ => Vec::new(),
-    }
+    crate::planner::find_marked::<Vec<Question>>(text, ASK_MARKER, '[')
+        .map(|(_, qs)| clean_questions(qs))
+        .unwrap_or_default()
 }
 
 /// Keeps the usable questions: an id and a text, no repeated id, a suggestion
@@ -568,6 +561,15 @@ mod tests {
         assert!(parse_ask("ASK: [not json]").is_empty());
         let dup = parse_ask("ASK: [{\"id\":\"a\",\"text\":\"x\"},{\"id\":\"a\",\"text\":\"y\"}]");
         assert_eq!(dup.len(), 1);
+    }
+
+    #[test]
+    fn a_question_that_quotes_the_marker_is_not_lost() {
+        let text = "I need a decision.\nASK: [{\"id\": \"a\", \
+                    \"text\": \"Should the `ASK: [...]` line also work mid-sentence?\"}]";
+        let qs = parse_ask(text);
+        assert_eq!(qs.len(), 1);
+        assert_eq!(qs[0].id, "a");
     }
 
     #[test]
