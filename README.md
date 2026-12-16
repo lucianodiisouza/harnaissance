@@ -503,6 +503,9 @@ agent_home = "~/.claude"                  # optional: your CLI config dir, mount
 | `memory` | Memory limit as docker writes it (`4g`, `512m`), passed as `--memory`. Unset: none. |
 | `runtime` | OCI runtime, passed as `--runtime`, such as `runsc` for gVisor. If docker does not know it the card fails with docker's error; harn does not retry without it. Unset: docker's default. |
 | `pids_limit` | Process limit, passed as `--pids-limit`. At least 1, default 512. |
+| `network` | What the container may reach: `open` (default: anything), `allowlist` (only the hosts in `allow_hosts`, through a proxy) or `none`. Anything else fails to parse. |
+| `allow_hosts` | With `network = "allowlist"`, the hosts the card may reach; each also lets its subdomains through. Lowercase names only: no scheme, port or wildcard (`crates.io`, not `https://crates.io:443`). Hosts allowed from a card are added from `.harn/allow.toml`. |
+| `proxy_image` | With `network = "allowlist"`, the image of the proxy that enforces it. Unset: a pinned squid image. |
 
 Every container also gets `--cap-drop ALL` and `--security-opt no-new-privileges`.
 
@@ -580,6 +583,8 @@ What was checked about where the CLI keeps its login (on one macOS host, only lo
 
 - **Per-card networks.** With `services`, each card gets its own compose project, `harn-<project>-<slug>`, and so its own network (`<project>_default`). Two cards running at once each have their own `db`; their ports never collide, because services are reached by name inside that network and not through host ports. Your own local postgres on 5432 is not touched, and a service that does publish a port may bind a free local port of your choosing without affecting other cards.
 - **When things are removed.** The container and the card's compose project, with its volumes (`down -v`), are removed when the run ends, when the card lands (merged) or is discarded, and for any leftover found at server start, such as after a crash. A card paused by a usage limit and resumed has its container replaced by a fresh one.
+- **Network modes.** `network = "open"` (the default) leaves the container's network as docker makes it. `"allowlist"` sends its traffic through a proxy container (`proxy_image`) beside it, which lets only `allow_hosts` and their subdomains through and logs every request. `"none"` gives it no network.
+- **Denied hosts.** With `"allowlist"`, before the container is removed harn reads the proxy's access log and writes one `egress` event per host to the run log (`host`, `allowed`, `count`); when docker or the proxy cannot be read, it writes none. The card lists the hosts that were denied under "Blocked hosts", each with how many times and an **Allow host** button (`POST /api/tasks/{id}/allow-host` with `{"host": "example.com"}`). Allowing adds the host to `[env] allow_hosts` in `.harn/allow.toml` (local, not committed; harn.toml is not touched), and a card whose last run was blocked goes back to Ready to continue on its branch, with the note `<host> is now allowed; continue where you stopped.`, as allowing a blocked command does. Cards without `[env]` show no hosts.
 - **The shared cache survives.** The `cache` volumes are named per project, not per card, and are never removed by harn. That is the point (the second card does not download crates again). Delete one yourself when it grows or goes stale: `docker volume ls --filter name=harn-cache-` and `docker volume rm <name>`.
 
 ### macOS setup

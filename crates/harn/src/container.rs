@@ -683,6 +683,9 @@ mod tests {
             memory: None,
             runtime: None,
             pids_limit: 512,
+            network: None,
+            allow_hosts: Vec::new(),
+            proxy_image: None,
         }
     }
 

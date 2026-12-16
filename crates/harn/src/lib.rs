@@ -18,6 +18,7 @@ pub mod config;
 pub mod container;
 pub mod context;
 pub mod deploy;
+pub mod egress;
 pub mod errlog;
 pub mod eval;
 pub mod feed;
