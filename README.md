@@ -110,6 +110,24 @@ Each case writes one line to `.harn/evals/<unix-ms>.jsonl`; the command exits 1 
 - `--json` prints `a`, `b`, `cases` (`name`, `route`, `presence`, `metrics` with `a`, `b`, `diff`, `interval`, `verdict`), `totals` and `worse`.
 - Exit code: 0 normally, 2 when any case is `worse`, 1 for an unreadable file.
 
+### Cases from history
+
+```sh
+harn eval --from-history [--limit N] [--out PATH] [--verify]
+```
+
+Writes a suite from harn's own merged `harn:` commits, so `harn eval` measures the kind of task harn really gets. It runs no agent: it reads git (every reachable non-merge commit, newest first) and writes `--out` (default `evals/history.toml`; not committed by default). `--limit N` (at least 1) keeps the newest N cases. `--limit`, `--out` and `--verify` need `--from-history`. Load the file with `harn eval --suite <PATH>`.
+
+A commit becomes a case when its subject starts with `harn:` (not `harn: merge ...`), it has a parent, changes at most 15 files and adds at least one `#[test]`. The case is named from the subject plus the short sha, starts from the parent (`base`), has the subject and body as its `task`, and its `checks` are `cargo fmt --check`, `cargo build`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, then one proof check per added test:
+
+```sh
+cargo test -q -- --exact <path> 2>&1 | grep -q '1 passed'
+```
+
+`<path>` is `<name>` for a test in `tests/<file>.rs`, and `<module>::tests::<name>` for a test in `mod tests` of `src/<module>.rs`. A test whose path cannot be derived with certainty is skipped and counted. A name already in the parent's file is not an added test. The command prints the number of cases and the skips by reason.
+
+`--verify` runs each case's proofs in detached worktrees (it builds with cargo, so it is slow) and drops a case whose proof already passes on the base (`proof passes on base`) or fails on the commit (`proof fails on commit`), listing each drop with its reason.
+
 ### Benchmark
 
 ```sh

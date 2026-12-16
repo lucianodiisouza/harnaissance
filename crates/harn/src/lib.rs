@@ -26,6 +26,7 @@ pub mod finish;
 pub mod gh;
 pub mod git;
 pub mod github;
+pub mod history;
 pub mod inbox;
 pub mod index;
 pub mod inspect;
