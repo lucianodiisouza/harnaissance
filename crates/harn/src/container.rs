@@ -9,11 +9,22 @@ use anyhow::{bail, Context, Result};
 
 use crate::config::{AgentHomeMode, DevContainer, EnvConfig};
 
-/// The home directory of the user the container's processes run as.
-pub const CONTAINER_HOME: &str = "/root";
+/// HOME in the container for `[env] user = "root"`: the image's own.
+pub const ROOT_HOME: &str = "/root";
 
-/// Where the agent's config directory is mounted in the container.
-const AGENT_HOME_TARGET: &str = "/root/.claude";
+/// HOME in the container for any other user: a tmpfs owned by that uid, so
+/// the agent can write its session state next to the mounted login (`/root`
+/// is usually mode 0700 and closed to other uids).
+pub const USER_HOME: &str = "/home/harn";
+
+/// HOME for the container's user: `/root` for root (no `--user`), else
+/// [`USER_HOME`].
+pub fn container_home(user: Option<&str>) -> &'static str {
+    match user {
+        None => ROOT_HOME,
+        Some(_) => USER_HOME,
+    }
+}
 
 /// A line for the card's notes about the agent's login in its container.
 /// Only formats the path: nothing under it is read.
@@ -27,7 +38,12 @@ pub fn agent_home_note(env: &EnvConfig) -> Option<String> {
                 AgentHomeMode::Ro => "ro",
                 AgentHomeMode::Rw => "rw",
             };
-            format!("mounts {p} at {AGENT_HOME_TARGET} ({mode}) for the agent's login")
+            let home = if env.user == "root" {
+                ROOT_HOME
+            } else {
+                USER_HOME
+            };
+            format!("mounts {p} at {home}/.claude ({mode}) for the agent's login")
         }
     })
 }
@@ -416,11 +432,18 @@ pub fn run_args(
         } else {
             ""
         };
+        let home = container_home(user);
+        if let Some((uid, gid)) = user.and_then(|u| u.split_once(':')) {
+            run.extend([
+                "--tmpfs".into(),
+                format!("{home}:rw,exec,uid={uid},gid={gid},mode=0700"),
+            ]);
+        }
         run.extend([
             "-v".into(),
-            format!("{h}:{AGENT_HOME_TARGET}{ro}"),
+            format!("{h}:{home}/.claude{ro}"),
             "-e".into(),
-            format!("HOME={CONTAINER_HOME}"),
+            format!("HOME={home}"),
         ]);
     }
     for dir in &env.cache {
@@ -741,10 +764,33 @@ mod tests {
             s.contains("-v /host/claude:/root/.claude -e HOME=/root"),
             "{s}"
         );
-        assert!(!s.contains(":ro"), "{s}");
+        assert!(!s.contains(":ro") && !s.contains("--tmpfs"), "{s}");
         e.agent_home_mode = AgentHomeMode::Ro;
         let s = run(&e, None).join(" ");
         assert!(s.contains("-v /host/claude:/root/.claude:ro"), "{s}");
+    }
+
+    #[test]
+    fn a_non_root_user_gets_its_own_writable_home_with_the_login() {
+        let mut e = env(Some("img:1"), None);
+        e.agent_home = Some("/host/claude".into());
+        let s = run(&e, Some("1000:1001")).join(" ");
+        assert!(
+            s.contains(
+                "--tmpfs /home/harn:rw,exec,uid=1000,gid=1001,mode=0700 \
+                 -v /host/claude:/home/harn/.claude -e HOME=/home/harn"
+            ),
+            "{s}"
+        );
+        assert!(!s.contains("/root/.claude"), "{s}");
+        let n = agent_home_note(&e).unwrap();
+        assert!(n.contains("/home/harn/.claude"), "{n}");
+        e.user = "root".into();
+        assert!(agent_home_note(&e).unwrap().contains("/root/.claude"));
+        // Without a login to mount, the image's HOME is left alone.
+        e.agent_home = None;
+        let s = run(&e, Some("1000:1001")).join(" ");
+        assert!(!s.contains("HOME=") && !s.contains("--tmpfs"), "{s}");
     }
 
     #[test]
