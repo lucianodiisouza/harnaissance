@@ -110,6 +110,8 @@ checks = ["grep -q nope done.txt"]
     assert_eq!(lines[0]["name"], "ok");
     assert_eq!(lines[0]["status"], "passed");
     assert_eq!(lines[0]["base"], base);
+    assert!(lines[0]["turns"].is_u64(), "{}", lines[0]);
+    assert!(lines[1]["turns"].is_u64(), "{}", lines[1]);
     assert!(lines[0]["log"].as_str().unwrap().contains(".harn/runs"));
     assert_eq!(lines[1]["name"], "bad");
     assert_eq!(lines[1]["status"], "failed");

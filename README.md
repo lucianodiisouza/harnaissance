@@ -102,6 +102,14 @@ Each case writes one line to `.harn/evals/<unix-ms>.jsonl`; the command exits 1 
 
 `--repeat <N>` (at least 1, default 1) runs each case N times, each on a fresh worktree, so a change can be judged against run-to-run noise. With N above 1 the table has one row per case: the pass rate as `k/N`, then the mean ± the 95% confidence half-width of attempts, turns, tokens and cost. Each run still writes its own line to the results file, with a `repeat` number (0-based). The cost is multiplied by N: `--repeat 3` on a suite costs about three times as much. It applies to `--suite bench` too, where a case's repeats run one after another.
 
+`harn eval --compare <A> <B> [--json]` compares two results files and says, per case and metric, whether B is `better`, `worse` or `noise` against A. It runs nothing and reads no `harn.toml`; it conflicts with `--suite`, `--case`, `--max-attempts`, `--keep`, `--review` and `--route`. A value with a `/` (or an existing path) is used as given; a bare name is a file under `<repo>/.harn/evals/`. Lines of one case name (which already carries its ` [route]`) are that case's runs, so use files made with `--repeat`.
+
+- Pass rate, tokens, cost, turns (`attempts` for older lines) and duration are compared. Tokens, cost, turns and duration are lower-is-better, judged by a Welch 95% interval of mean(B) − mean(A) (t table up to 30 degrees of freedom, floored; 1.96 above). An interval that excludes 0 is `better` (lower) or `worse`; one that includes 0 is `noise`. With no variance on either side, any difference decides.
+- Pass rate is judged on counts: with at least 3 runs on each side, 2 or more fewer passes in B is `worse`, 2 or more extra is `better`, anything else `noise`. One run says nothing about a flaky agent, which is why a side with fewer than 2 runs makes every verdict `noise` (interval `n/a`, with a note to use `--repeat`).
+- Totals over the cases in both files show pass counts and summed means with the % change; they get no verdict. Cases in one file only are listed as `only in A` / `only in B`.
+- `--json` prints `a`, `b`, `cases` (`name`, `route`, `presence`, `metrics` with `a`, `b`, `diff`, `interval`, `verdict`), `totals` and `worse`.
+- Exit code: 0 normally, 2 when any case is `worse`, 1 for an unreadable file.
+
 ### Benchmark
 
 ```sh

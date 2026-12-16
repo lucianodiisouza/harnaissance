@@ -12,6 +12,7 @@ pub mod catalog;
 pub mod cfaccess;
 pub mod checks;
 pub mod cleanup;
+pub mod compare;
 pub mod compress;
 pub mod config;
 pub mod container;

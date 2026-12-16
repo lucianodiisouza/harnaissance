@@ -11,7 +11,7 @@ use crate::runlog::now_ms;
 /// A run with no `run_end` whose log changed this recently is still running.
 const RUNNING_WINDOW_MS: u128 = 5 * 60 * 1000;
 
-const USAGE_KEYS: [&str; 4] = [
+pub const USAGE_KEYS: [&str; 4] = [
     "input_tokens",
     "output_tokens",
     "cache_creation_input_tokens",

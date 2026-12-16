@@ -53,6 +53,18 @@ enum Command {
         /// Run each case this many times and report the mean and spread.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..), default_value_t = 1)]
         repeat: u32,
+        /// Compare two result files (a name under .harn/evals, or a path):
+        /// per case and metric, is B better, worse or noise against A.
+        #[arg(
+            long,
+            num_args = 2,
+            value_names = ["A", "B"],
+            conflicts_with_all = ["suite", "case", "max_attempts", "keep", "review", "route"]
+        )]
+        compare: Option<Vec<String>>,
+        /// With --compare, print the comparison as JSON.
+        #[arg(long, requires = "compare")]
+        json: bool,
     },
     /// Build or update the repository's hash index.
     Index,
@@ -141,8 +153,23 @@ fn main() -> Result<()> {
             review,
             route,
             repeat,
+            compare,
+            json,
         } => {
             let cwd = std::env::current_dir()?;
+            if let Some(files) = compare {
+                let root = harn::git::repo_root(&cwd).unwrap_or_else(|_| cwd.clone());
+                let c = harn::compare::compare(&root, &files[0], &files[1])?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&c)?);
+                } else {
+                    print!("{}", harn::compare::render(&c));
+                }
+                if c.worse {
+                    std::process::exit(2);
+                }
+                return Ok(());
+            }
             let root = harn::git::repo_root(&cwd)?;
             let mut config = Config::load(&root)?;
             if let Some(n) = max_attempts {
@@ -334,6 +361,7 @@ mod tests {
             review,
             route,
             repeat,
+            ..
         } = cli.command
         else {
             panic!("expected Eval");
@@ -379,6 +407,7 @@ mod tests {
             review,
             route,
             repeat,
+            ..
         } = cli.command
         else {
             panic!("expected Eval");

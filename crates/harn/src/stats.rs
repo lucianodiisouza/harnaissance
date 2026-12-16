@@ -8,6 +8,17 @@ const T95: [f64; 29] = [
     2.052, 2.048, 2.045,
 ];
 
+/// Two-sided 95% t value for `df` degrees of freedom: the table through 30,
+/// 1.96 above.
+pub fn t_crit(df: usize) -> f64 {
+    match df {
+        0 | 1 => T95[0],
+        2..=29 => T95[df - 1],
+        30 => 2.042,
+        _ => 1.96,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Stats {
     pub n: usize,
@@ -64,6 +75,14 @@ mod tests {
         assert!((s.mean - 3.0).abs() < 1e-12);
         assert!((s.sd - 2.5f64.sqrt()).abs() < 1e-12);
         assert!((s.ci95 - 2.776 * 2.5f64.sqrt() / 5f64.sqrt()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn t_table_edges() {
+        assert_eq!(t_crit(1), 12.706);
+        assert_eq!(t_crit(4), 2.776);
+        assert_eq!(t_crit(30), 2.042);
+        assert_eq!(t_crit(31), 1.96);
     }
 
     #[test]
