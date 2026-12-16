@@ -2262,7 +2262,7 @@ fn docker_repo() -> (tempfile::TempDir, std::path::PathBuf, std::sync::Arc<App>)
         bin.join("docker"),
         format!(
             "#!/bin/sh\nif [ \"$1\" = exec ]; then\n  shift\n  while [ $# -gt 0 ]; do\n    \
-             case \"$1\" in\n      -w) cd \"$2\" || exit 1; shift 2 ;;\n      -e) export \"$2\"; shift 2 ;;\n      \
+             case \"$1\" in\n      -w) cd \"$2\" || exit 1; shift 2 ;;\n      -e) export \"$2\"; shift 2 ;;\n      --user) shift 2 ;;\n      \
              *) break ;;\n    esac\n  done\n  shift\n  exec \"$@\"\nfi\necho \"$*\" >> '{}'\n",
             log.display()
         ),

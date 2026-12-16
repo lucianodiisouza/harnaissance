@@ -303,6 +303,7 @@ fn fake_docker(dir: &Path) -> std::path::PathBuf {
              case \"$1\" in\n\
                -w) cd \"$2\" || exit 1; shift 2 ;;\n\
                -e) export \"$2\"; shift 2 ;;\n\
+               --user) shift 2 ;;\n\
                *) break ;;\n\
              esac\n\
            done\n\

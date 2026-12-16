@@ -498,6 +498,19 @@ agent_home = "~/.claude"                  # optional: your CLI config dir, mount
 | `agent_home_mode` | `rw` (default) or `ro`: how `agent_home` is mounted. Anything else fails to parse. |
 | `services` | A compose file, relative to the repository (resolved inside the card's worktree). Brought up for each card with `docker compose up -d --wait`; the card's container joins its network, so it reaches `postgres` or `redis` by service name. |
 | `cache` | Absolute paths inside the container (cargo registry, npm cache, pip cache). Each is a named docker volume, `harn-cache-<project>-<dir>`, shared by all of the project's cards. |
+| `user` | Who the container's processes run as: `host` (default: this user's uid:gid, from `id -u` and `id -g`, passed as `--user`), `root` (no `--user`), or `<uid>:<gid>`. The same user runs the agent and the checks, so worktree files stay owned by you. |
+| `cpus` | CPU limit, passed as `--cpus`, such as `2`. Above 0. Unset: none. |
+| `memory` | Memory limit as docker writes it (`4g`, `512m`), passed as `--memory`. Unset: none. |
+| `runtime` | OCI runtime, passed as `--runtime`, such as `runsc` for gVisor. If docker does not know it the card fails with docker's error; harn does not retry without it. Unset: docker's default. |
+| `pids_limit` | Process limit, passed as `--pids-limit`. At least 1, default 512. |
+
+Every container also gets `--cap-drop ALL` and `--security-opt no-new-privileges`.
+
+#### Running as a non-root user
+
+With `user = "host"` (the default) or a numeric `<uid>:<gid>`, the process has no entry in the image's `/etc/passwd` and so no HOME of its own. The image must have a writable HOME and writable cache dirs for that uid (the `cache` dirs and the tools' own, such as `~/.cargo` and `~/.npm`). If it does not, either set `user = "root"`, or bake a user with a writable HOME into the image (`useradd` plus `ENV HOME`) and give its `<uid>:<gid>`.
+
+`--cap-drop ALL` and `no-new-privileges` turn off `sudo` and `apt` inside the card: install what the checks need in the image. Named cache volumes keep the ownership they got on first mount, so after changing `user`, remove the project's `harn-cache-*` volumes or they stay owned by the previous user.
 
 A complete `harn.toml`:
 

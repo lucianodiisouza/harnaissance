@@ -40,6 +40,9 @@ pub struct Container {
     pub workdir: PathBuf,
     /// The card's compose project (its services), when `[env] services` is set.
     pub compose: Option<Compose>,
+    /// `uid:gid` the container's processes run as; `None` runs as the
+    /// image's user (root, for `[env] user = "root"`).
+    pub user: Option<String>,
 }
 
 /// A card's compose project: its own network and ports.
@@ -155,6 +158,7 @@ pub fn start(
             bail!("[env] agent_home {h} is not a directory");
         }
     }
+    let user = resolve_user(&env.user)?;
     let image = match resolve_image(env, workdir, project)? {
         Image::Name(n) => n,
         Image::Build {
@@ -201,7 +205,15 @@ pub fn start(
         }
         None => None,
     };
-    let run = run_args(env, &image, project, name, workdir, compose.as_ref());
+    let run = run_args(
+        env,
+        &image,
+        project,
+        name,
+        workdir,
+        compose.as_ref(),
+        user.as_deref(),
+    );
     for dir in &env.cache {
         quiet(&["volume".into(), "create".into(), cache_volume(project, dir)]);
     }
@@ -214,17 +226,46 @@ pub fn start(
         if let Some(c) = &compose {
             quiet(&compose_args(&c.project, Some(&c.file), &["down", "-v"]));
         }
-        bail!(
-            "could not start container from `{}`: {}",
-            image,
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        return Err(run_error(&image, &out.stderr));
     }
     Ok(Container {
         name: name.to_string(),
         workdir: workdir.to_path_buf(),
         compose,
+        user,
     })
+}
+
+/// The error for a failed `docker run`, carrying docker's stderr (which names
+/// an unknown `--runtime`). The run is never retried without the flag.
+fn run_error(image: &str, stderr: &[u8]) -> anyhow::Error {
+    anyhow::anyhow!(
+        "could not start container from `{image}`: {}",
+        String::from_utf8_lossy(stderr).trim()
+    )
+}
+
+/// The `uid:gid` for `--user` from `[env] user`: `host` is this process's
+/// user (from `id -u` and `id -g`), `root` is none, else the value as given.
+fn resolve_user(spec: &str) -> Result<Option<String>> {
+    match spec {
+        "root" => Ok(None),
+        "host" => {
+            let id = |flag: &str| -> Result<String> {
+                let out = Command::new("id")
+                    .arg(flag)
+                    .stdin(Stdio::null())
+                    .output()
+                    .context("failed to run `id`")?;
+                if !out.status.success() {
+                    bail!("`id {flag}` failed");
+                }
+                Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            };
+            Ok(Some(format!("{}:{}", id("-u")?, id("-g")?)))
+        }
+        other => Ok(Some(other.to_string())),
+    }
 }
 
 /// Where the container's image comes from.
@@ -327,6 +368,7 @@ pub fn run_args(
     name: &str,
     workdir: &Path,
     compose: Option<&Compose>,
+    user: Option<&str>,
 ) -> Vec<String> {
     let wd = workdir.display().to_string();
     let mut run: Vec<String> = vec![
@@ -346,6 +388,26 @@ pub fn run_args(
             "--network".into(),
             format!("{}_default", c.project),
         ]);
+    }
+    run.extend([
+        "--cap-drop".into(),
+        "ALL".into(),
+        "--security-opt".into(),
+        "no-new-privileges".into(),
+        "--pids-limit".into(),
+        env.pids_limit.to_string(),
+    ]);
+    if let Some(u) = user {
+        run.extend(["--user".into(), u.into()]);
+    }
+    if let Some(c) = env.cpus {
+        run.extend(["--cpus".into(), c.to_string()]);
+    }
+    if let Some(m) = &env.memory {
+        run.extend(["--memory".into(), m.clone()]);
+    }
+    if let Some(r) = &env.runtime {
+        run.extend(["--runtime".into(), r.clone()]);
     }
     run.extend(["-v".into(), format!("{wd}:{wd}")]);
     if let Some(h) = env.agent_home.as_deref() {
@@ -408,6 +470,9 @@ pub fn exec_args(
     let mut a: Vec<String> = vec!["exec".into(), "-w".into(), c.workdir.display().to_string()];
     for (k, v) in envs {
         a.extend(["-e".into(), format!("{k}={v}")]);
+    }
+    if let Some(u) = &c.user {
+        a.extend(["--user".into(), u.clone()]);
     }
     a.push(c.name.clone());
     a.push(program.into());
@@ -511,7 +576,7 @@ mod tests {
         let c = Container {
             name: "harn-x".into(),
             workdir: "/w/x".into(),
-            compose: None,
+            ..Default::default()
         };
         let a = exec_args(
             &c,
@@ -590,21 +655,95 @@ mod tests {
             cache: vec!["/root/.cargo/registry".into()],
             agent_home: None,
             agent_home_mode: AgentHomeMode::Rw,
+            user: "host".into(),
+            cpus: None,
+            memory: None,
+            runtime: None,
+            pids_limit: 512,
         }
+    }
+
+    fn run(e: &EnvConfig, user: Option<&str>) -> Vec<String> {
+        run_args(e, "img:1", "p", "n", Path::new("/w"), None, user)
+    }
+
+    fn value_after<'a>(a: &'a [String], flag: &str) -> Option<&'a str> {
+        let i = a.iter().position(|x| x == flag)?;
+        a.get(i + 1).map(String::as_str)
+    }
+
+    #[test]
+    fn run_args_always_drop_caps_and_bound_pids() {
+        let a = run(&env(Some("i"), None), None);
+        assert_eq!(value_after(&a, "--cap-drop"), Some("ALL"));
+        assert_eq!(value_after(&a, "--security-opt"), Some("no-new-privileges"));
+        assert_eq!(value_after(&a, "--pids-limit"), Some("512"));
+        for flag in ["--user", "--cpus", "--memory", "--runtime"] {
+            assert!(!a.contains(&flag.to_string()), "{flag} in {a:?}");
+        }
+    }
+
+    #[test]
+    fn each_limit_key_adds_exactly_its_argument() {
+        let mut e = env(Some("i"), None);
+        e.cpus = Some(2.5);
+        e.memory = Some("4g".into());
+        e.runtime = Some("runsc".into());
+        e.pids_limit = 64;
+        let a = run(&e, Some("1000:1000"));
+        assert_eq!(value_after(&a, "--cpus"), Some("2.5"));
+        assert_eq!(value_after(&a, "--memory"), Some("4g"));
+        assert_eq!(value_after(&a, "--runtime"), Some("runsc"));
+        assert_eq!(value_after(&a, "--pids-limit"), Some("64"));
+        assert_eq!(value_after(&a, "--user"), Some("1000:1000"));
+    }
+
+    #[test]
+    fn exec_args_carry_the_same_user() {
+        let mut c = Container {
+            name: "n".into(),
+            workdir: "/w".into(),
+            user: Some("1000:1000".into()),
+            ..Default::default()
+        };
+        let a = exec_args(&c, &[], "sh", &[]).join(" ");
+        assert!(a.contains("--user 1000:1000 n sh"), "{a}");
+        c.user = None;
+        assert!(!exec_args(&c, &[], "sh", &[]).contains(&"--user".to_string()));
+    }
+
+    #[test]
+    fn users_resolve_to_none_or_uid_gid() {
+        assert_eq!(resolve_user("root").unwrap(), None);
+        assert_eq!(
+            resolve_user("1000:1001").unwrap().as_deref(),
+            Some("1000:1001")
+        );
+        let h = resolve_user("host").unwrap().unwrap();
+        assert!(h
+            .split_once(':')
+            .is_some_and(|(u, g)| { u.parse::<u32>().is_ok() && g.parse::<u32>().is_ok() }));
+    }
+
+    #[test]
+    fn a_rejected_runtime_error_carries_dockers_stderr() {
+        let e = run_error("img:1", b"docker: unknown or invalid runtime name: nope.\n");
+        let m = format!("{e:#}");
+        assert!(m.contains("unknown or invalid runtime name: nope"), "{m}");
     }
 
     #[test]
     fn run_args_mount_the_agent_home() {
         let mut e = env(Some("img:1"), None);
         e.agent_home = Some("/host/claude".into());
-        let s = run_args(&e, "img:1", "p", "n", Path::new("/w"), None).join(" ");
+        let s = run(&e, None).join(" ");
         assert!(
             s.contains("-v /host/claude:/root/.claude -e HOME=/root"),
             "{s}"
         );
         assert!(!s.contains(":ro"), "{s}");
         e.agent_home_mode = AgentHomeMode::Ro;
-        let s = run_args(&e, "img:1", "p", "n", Path::new("/w"), None).join(" ");
+        let s = run(&e, None).join(" ");
         assert!(s.contains("-v /host/claude:/root/.claude:ro"), "{s}");
     }
 
@@ -640,6 +779,7 @@ mod tests {
             "My App",
             "harn-harn-fix",
             Path::new("/w/fix"),
+            None,
             None,
         );
         let s = a.join(" ");

@@ -184,6 +184,51 @@ pub struct EnvConfig {
     /// `ro` or `rw` (default): how `agent_home` is mounted.
     #[serde(default)]
     pub agent_home_mode: AgentHomeMode,
+    /// Who the container's processes run as: `host` (default, this user's
+    /// uid:gid), `root`, or `<uid>:<gid>`.
+    #[serde(default = "default_env_user")]
+    pub user: String,
+    /// CPU limit (`docker run --cpus`). Unset: unbounded.
+    #[serde(default)]
+    pub cpus: Option<f64>,
+    /// Memory limit as docker writes it, such as `4g` or `512m`.
+    #[serde(default)]
+    pub memory: Option<String>,
+    /// OCI runtime, such as `runsc` (gVisor). Unset: docker's default.
+    #[serde(default)]
+    pub runtime: Option<String>,
+    /// Process limit (`docker run --pids-limit`), at least 1.
+    #[serde(default = "default_pids_limit")]
+    pub pids_limit: u32,
+}
+
+fn default_env_user() -> String {
+    "host".into()
+}
+
+fn default_pids_limit() -> u32 {
+    512
+}
+
+fn valid_env_user(u: &str) -> bool {
+    if u == "host" || u == "root" {
+        return true;
+    }
+    u.split_once(':').is_some_and(|(a, b)| {
+        let num = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+        num(a) && num(b)
+    })
+}
+
+fn valid_memory(m: &str) -> bool {
+    let digits = m.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let unit = &m[digits.len()..];
+    !digits.is_empty()
+        && digits.bytes().all(|c| c.is_ascii_digit())
+        && matches!(
+            unit.to_ascii_lowercase().as_str(),
+            "" | "b" | "k" | "m" | "g"
+        )
 }
 
 /// `[env] agent_home_mode`.
@@ -1123,6 +1168,27 @@ impl Config {
                     e.agent_home = Some(a);
                 }
             }
+            anyhow::ensure!(
+                valid_env_user(&e.user),
+                "[env] user \"{}\" must be \"host\", \"root\" or \"<uid>:<gid>\"",
+                e.user
+            );
+            if let Some(c) = e.cpus {
+                anyhow::ensure!(c.is_finite() && c > 0.0, "[env] cpus must be above 0");
+            }
+            if let Some(m) = &e.memory {
+                anyhow::ensure!(
+                    valid_memory(m),
+                    "[env] memory \"{m}\" must be a size like \"4g\" or \"512m\""
+                );
+            }
+            if let Some(r) = &e.runtime {
+                anyhow::ensure!(
+                    !r.trim().is_empty() && !r.contains(char::is_whitespace),
+                    "[env] runtime cannot be empty"
+                );
+            }
+            anyhow::ensure!(e.pids_limit >= 1, "[env] pids_limit must be at least 1");
             let image = e.image.as_deref().is_some_and(|i| !i.trim().is_empty());
             let dev = match &e.devcontainer {
                 Some(DevContainer::Enabled(b)) => *b,
@@ -2042,6 +2108,36 @@ provider = "openai"
         assert!(format!("{err:#}").contains("agent_home"), "{err:#}");
         let c = Config::parse("[env]\nimage = 'i'\nagent_home = ''").unwrap();
         assert_eq!(c.env.unwrap().agent_home, None);
+    }
+
+    #[test]
+    fn env_hardening_keys_are_validated_and_default() {
+        let p = |t: &str| Config::parse(&format!("[env]\nimage = 'i'\n{t}"));
+        let e = p("").unwrap().env.unwrap();
+        assert_eq!((e.user.as_str(), e.pids_limit), ("host", 512));
+        assert!(e.cpus.is_none() && e.memory.is_none() && e.runtime.is_none());
+        for u in ["host", "root", "1000:1000"] {
+            assert!(p(&format!("user = '{u}'")).is_ok(), "{u}");
+        }
+        for u in ["bob", "1000", "1000:", "-1:0"] {
+            assert!(p(&format!("user = '{u}'")).is_err(), "{u}");
+        }
+        assert_eq!(p("cpus = 2.0").unwrap().env.unwrap().cpus, Some(2.0));
+        assert!(p("cpus = -1").is_err());
+        assert!(p("cpus = 0").is_err());
+        assert!(p("memory = '4g'").is_ok() && p("memory = '512m'").is_ok());
+        assert!(p("memory = 'lots'").is_err());
+        assert!(p("pids_limit = 0").is_err());
+        assert_eq!(p("pids_limit = 64").unwrap().env.unwrap().pids_limit, 64);
+        assert_eq!(
+            p("runtime = 'runsc'")
+                .unwrap()
+                .env
+                .unwrap()
+                .runtime
+                .as_deref(),
+            Some("runsc")
+        );
     }
 
     #[test]
