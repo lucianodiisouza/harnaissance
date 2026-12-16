@@ -50,6 +50,7 @@ pub mod service;
 pub mod sidebar;
 pub mod slug;
 pub mod start;
+pub mod stats;
 pub mod takeover;
 pub mod tracker;
 pub mod triggers;

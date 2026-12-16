@@ -23,6 +23,7 @@ use crate::board::{Board, Column};
 use crate::config::{AgentKind, Config};
 use crate::runlog::RunLog;
 use crate::serve::App;
+use crate::stats::{plus_minus, summarize};
 use crate::{git, projects, runs, versions};
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 1800;
@@ -257,6 +258,8 @@ pub struct BenchReport {
     /// The throwaway repository is gone; there is no run log to point at.
     pub log: PathBuf,
     pub review_rounds: Option<u32>,
+    /// Which repeat of the case this is (0-based).
+    pub repeat: u32,
     pub turns: u64,
     pub cards: CardCount,
     pub harn_version: String,
@@ -632,18 +635,40 @@ pub fn run_suite_capped(
     cfg: &Config,
     max_cost_usd: f64,
 ) -> Result<BenchSummary> {
+    run_suite_repeated(cwd, suite_name, cases, cfg, max_cost_usd, 1)
+}
+
+/// Case/repeat pairs in run order: each case repeated `repeat` times in a row.
+fn schedule<'a>(cases: &[&'a Case], repeat: u32) -> Vec<(&'a Case, u32)> {
+    cases
+        .iter()
+        .flat_map(|c| (0..repeat).map(move |i| (*c, i)))
+        .collect()
+}
+
+/// [`run_suite_capped`] with each case run `repeat` times in a row; the cost
+/// cap counts every repeat.
+pub fn run_suite_repeated(
+    cwd: &Path,
+    suite_name: &str,
+    cases: &[&Case],
+    cfg: &Config,
+    max_cost_usd: f64,
+    repeat: u32,
+) -> Result<BenchSummary> {
     let root = git::repo_root(cwd)?;
     let mut log = RunLog::create_eval(&root)?;
     let version = harn_version();
     let mut reports: Vec<BenchReport> = Vec::new();
-    for case in cases {
+    let plan = schedule(cases, repeat);
+    for (case, repeat_idx) in plan {
         let spent: f64 = reports.iter().map(|r| r.cost_usd).sum();
         if max_cost_usd > 0.0 && spent >= max_cost_usd {
             let reason = format!(
                 "cost cap reached: ${spent:.2} spent, cap ${max_cost_usd:.2}; \
-                 {} of {} cases ran",
+                 {} of {} runs ran",
                 reports.len(),
-                cases.len()
+                cases.len() * repeat as usize
             );
             eprintln!("harn: bench stopped: {reason}");
             log.event(
@@ -683,6 +708,7 @@ pub fn run_suite_capped(
             duration_ms: start.elapsed().as_millis(),
             log: PathBuf::new(),
             review_rounds: None,
+            repeat: repeat_idx,
             turns: outcome.turns,
             cards: CardCount {
                 landed: outcome.landed,
@@ -708,8 +734,64 @@ fn status_str(s: BenchStatus) -> &'static str {
     }
 }
 
+/// One row per case with the pass rate and mean ± 95% half-width, for runs
+/// with `--repeat` above 1. Skipped runs are left out of the rates.
+fn render_repeated(summary: &BenchSummary) -> String {
+    let mut out = format!(
+        "{:<28} {:>6} {:>14} {:>22} {:>18} {:>14}\n",
+        "case", "pass", "turns", "tokens", "cost", "time"
+    );
+    let mut names: Vec<&str> = Vec::new();
+    for r in &summary.reports {
+        if !names.contains(&r.name.as_str()) {
+            names.push(&r.name);
+        }
+    }
+    let (mut passed, mut ran) = (0, 0);
+    let (mut tokens, mut cost) = (0u64, 0.0);
+    for name in names {
+        let g: Vec<&BenchReport> = summary
+            .reports
+            .iter()
+            .filter(|r| r.name == name && r.status != BenchStatus::Skipped)
+            .collect();
+        if g.is_empty() {
+            out.push_str(&format!("{name:<28} {:>6}\n", "skipped"));
+            continue;
+        }
+        let k = g.iter().filter(|r| r.status == BenchStatus::Passed).count();
+        passed += k;
+        ran += g.len();
+        tokens += g.iter().map(|r| r.usage.total()).sum::<u64>();
+        cost += g.iter().map(|r| r.cost_usd).sum::<f64>();
+        let st = |f: &dyn Fn(&BenchReport) -> f64| {
+            summarize(&g.iter().map(|r| f(r)).collect::<Vec<_>>())
+        };
+        out.push_str(&format!(
+            "{name:<28} {:>6} {:>14} {:>22} {:>18} {:>14}\n",
+            format!("{k}/{}", g.len()),
+            plus_minus(&st(&|r| r.turns as f64), 1),
+            plus_minus(&st(&|r| r.usage.total() as f64), 0),
+            plus_minus(&st(&|r| r.cost_usd), 4),
+            plus_minus(&st(&|r| r.duration_ms as f64 / 1000.0), 0) + "s",
+        ));
+    }
+    out.push_str(&format!(
+        "{:<28} {:>6} {:>14} {tokens:>22} {cost:>18.4} {:>14}\n",
+        "total",
+        format!("{passed}/{ran}"),
+        "",
+        ""
+    ));
+    out.push_str(&format!("results:  {}\n", summary.results_log.display()));
+    out
+}
+
 /// A table with one row per case and a total row with the pass rate.
 pub fn render(summary: &BenchSummary) -> String {
+    if summary.reports.iter().any(|r| r.repeat > 0) {
+        return render_repeated(summary);
+    }
     let row = |name: &str, status: &str, cards: &str, turns: String, tokens: u64, cost, secs| {
         format!("{name:<28} {status:<8} {cards:>7} {turns:>6} {tokens:>10} {cost:>9.4} {secs:>7}\n")
     };
@@ -879,5 +961,46 @@ pass = "true"
         assert_eq!(lines[0]["status"], "skipped");
         assert_eq!(lines[0]["suite"], "t");
         assert!(render(&s).contains("skipped"));
+    }
+
+    #[test]
+    fn repeats_run_in_a_row_and_render_one_row() {
+        let d = tempfile::tempdir().unwrap();
+        git::init(d.path()).unwrap();
+        let cases = parse(
+            "[[case]]\nname='s'\nfixture='f'\nrequest='r'\npass='true'\n\
+             requires=['no-such-program-for-harn-bench']",
+        )
+        .unwrap();
+        let refs: Vec<&Case> = cases.iter().collect();
+        let s = run_suite_repeated(d.path(), "t", &refs, &Config::default(), 0.0, 2).unwrap();
+        let repeats: Vec<u32> = s.reports.iter().map(|r| r.repeat).collect();
+        assert_eq!(repeats, [0, 1]);
+        let lines = runs::read_jsonl(&s.results_log).unwrap();
+        assert_eq!(lines[1]["repeat"], 1);
+        let out = render(&s);
+        assert_eq!(
+            out.lines().filter(|l| l.starts_with("s ")).count(),
+            1,
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn schedule_repeats_each_case_in_a_row() {
+        let cases = parse(&format!(
+            "{VALID}\n[[case]]\nname='three'\nfixture='f'\npass='true'\nrequest='r'"
+        ))
+        .unwrap();
+        let refs: Vec<&Case> = cases.iter().collect();
+        let got: Vec<(&str, u32)> = schedule(&refs, 2)
+            .into_iter()
+            .map(|(c, i)| (c.name.as_str(), i))
+            .collect();
+        assert_eq!(got.len(), cases.len() * 2);
+        for pair in got.chunks(2) {
+            assert_eq!(pair[0].0, pair[1].0);
+            assert_eq!((pair[0].1, pair[1].1), (0, 1));
+        }
     }
 }

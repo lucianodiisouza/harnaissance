@@ -13,6 +13,7 @@ use crate::config::Config;
 use crate::git;
 use crate::run::{self, Status};
 use crate::runlog::RunLog;
+use crate::stats::{plus_minus, summarize, Stats};
 
 pub const DEFAULT_SUITE: &str = "evals/suite.toml";
 
@@ -166,6 +167,10 @@ pub struct CaseReport {
     pub review_rounds: Option<u32>,
     /// The route forced for this run (`--route`), if any.
     pub route: Option<String>,
+    /// Which repeat of the case this is (0-based; `--repeat`).
+    pub repeat: u32,
+    /// Model turns across the run's agent calls; 0 when the log is unreadable.
+    pub turns: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -190,32 +195,53 @@ impl EvalSummary {
 /// only setup errors (bad base, i/o failures) abort it. Progress goes to
 /// stderr.
 pub fn run_suite(cwd: &Path, cases: &[&Case], cfg: &Config, keep: bool) -> Result<EvalSummary> {
-    run_suite_routes(cwd, cases, cfg, keep, &[])
+    run_suite_routes(cwd, cases, cfg, keep, &[], 1)
 }
 
-/// Every selected case paired with each route, case by case. No routes gives
-/// one pair per case with no route forced.
-pub fn expand<'a>(cases: &[&'a Case], routes: &'a [String]) -> Vec<(&'a Case, Option<&'a str>)> {
+/// Every selected case paired with each route and repeat, in order case,
+/// route, repeat. No routes gives one route slot (none forced) per case.
+pub fn expand<'a>(
+    cases: &[&'a Case],
+    routes: &'a [String],
+    repeat: u32,
+) -> Vec<(&'a Case, Option<&'a str>, u32)> {
     let mut out = Vec::new();
     for case in cases {
-        if routes.is_empty() {
-            out.push((*case, None));
-        }
-        for r in routes {
-            out.push((*case, Some(r.as_str())));
+        let slots: Vec<Option<&str>> = if routes.is_empty() {
+            vec![None]
+        } else {
+            routes.iter().map(|r| Some(r.as_str())).collect()
+        };
+        for route in slots {
+            for i in 0..repeat {
+                out.push((*case, route, i));
+            }
         }
     }
     out
 }
 
-/// [`run_suite`] with each case run once per named route (an agent profile
-/// forced for the run). An unknown route is an error before anything runs.
+/// Total model turns of the run logged at `log`; 0 when it cannot be read.
+fn turns_of(log: &Path) -> u64 {
+    crate::runs::read_jsonl(log)
+        .map(|events| {
+            crate::runs::summary(log, &events)["turns"]
+                .as_u64()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0)
+}
+
+/// [`run_suite`] with each case run `repeat` times per named route (an agent
+/// profile forced for the run), each on a fresh worktree. An unknown route
+/// is an error before anything runs.
 pub fn run_suite_routes(
     cwd: &Path,
     cases: &[&Case],
     cfg: &Config,
     keep: bool,
     routes: &[String],
+    repeat: u32,
 ) -> Result<EvalSummary> {
     let mut route_cfgs = Vec::new();
     for r in routes {
@@ -227,7 +253,7 @@ pub fn run_suite_routes(
     let root = git::repo_root(cwd)?;
     let mut log = RunLog::create_eval(&root)?;
     let mut reports = Vec::new();
-    for (case, route) in expand(cases, routes) {
+    for (case, route, repeat_idx) in expand(cases, routes, repeat) {
         let base_cfg = match route {
             Some(r) => &route_cfgs[routes.iter().position(|x| x == r).unwrap()],
             None => cfg,
@@ -281,6 +307,8 @@ pub fn run_suite_routes(
                 log: summary.log.clone(),
                 review_rounds: summary.review.as_ref().map(|r| r.round),
                 route: route.map(str::to_string),
+                repeat: repeat_idx,
+                turns: turns_of(&summary.log),
             };
             log.event("case", &report)?;
             reports.push(report);
@@ -302,8 +330,71 @@ fn status_str(s: Status) -> &'static str {
     }
 }
 
+/// Reports grouped by full name, in first-seen order.
+fn grouped(reports: &[CaseReport]) -> Vec<Vec<&CaseReport>> {
+    let mut out: Vec<Vec<&CaseReport>> = Vec::new();
+    for r in reports {
+        match out.iter_mut().find(|g| g[0].name == r.name) {
+            Some(g) => g.push(r),
+            None => out.push(vec![r]),
+        }
+    }
+    out
+}
+
+fn stat_of(rows: &[&CaseReport], f: impl Fn(&CaseReport) -> f64) -> Stats {
+    summarize(&rows.iter().map(|r| f(r)).collect::<Vec<_>>())
+}
+
+fn is_repeated(summary: &EvalSummary) -> bool {
+    summary.reports.iter().any(|r| r.repeat > 0)
+}
+
+/// One row per case with the pass rate and mean ± 95% half-width, for runs
+/// with `--repeat` above 1.
+fn render_repeated(summary: &EvalSummary) -> String {
+    let mut out = format!(
+        "{:<24} {:>6} {:>14} {:>14} {:>22} {:>18}\n",
+        "case", "pass", "attempts", "turns", "tokens", "cost"
+    );
+    for g in grouped(&summary.reports) {
+        let k = g.iter().filter(|r| r.status == Status::Passed).count();
+        out.push_str(&format!(
+            "{:<24} {:>6} {:>14} {:>14} {:>22} {:>18}\n",
+            g[0].name,
+            format!("{k}/{}", g.len()),
+            plus_minus(&stat_of(&g, |r| r.attempts as f64), 1),
+            plus_minus(&stat_of(&g, |r| r.turns as f64), 1),
+            plus_minus(&stat_of(&g, |r| r.usage.total() as f64), 0),
+            plus_minus(&stat_of(&g, |r| r.cost_usd), 4),
+        ));
+    }
+    let passed = summary
+        .reports
+        .iter()
+        .filter(|r| r.status == Status::Passed)
+        .count();
+    let tokens: u64 = summary.reports.iter().map(|r| r.usage.total()).sum();
+    let cost: f64 = summary.reports.iter().map(|r| r.cost_usd).sum();
+    out.push_str(&format!(
+        "{:<24} {:>6} {:>14} {:>14} {:>22} {:>18.4}\n",
+        "total",
+        format!("{passed}/{}", summary.reports.len()),
+        "",
+        "",
+        tokens,
+        cost,
+    ));
+    out.push_str(&format!("results:  {}\n", summary.results_log.display()));
+    out.push_str(&render_comparison(summary));
+    out
+}
+
 /// A table with one row per case plus a total row, for `harn eval`'s stdout.
 pub fn render(summary: &EvalSummary) -> String {
+    if is_repeated(summary) {
+        return render_repeated(summary);
+    }
     let mut out = format!(
         "{:<24} {:<12} {:>8} {:>6} {:>10} {:>10}\n",
         "case", "status", "attempts", "review", "tokens", "cost"
@@ -341,9 +432,11 @@ pub fn render(summary: &EvalSummary) -> String {
     out
 }
 
-/// Per case, one line per route plus the cheapest passing route. Empty
-/// unless some case ran on 2 or more routes.
+/// Per case, one line per route plus the cheapest passing route (lowest mean
+/// cost among routes that passed every repeat). Empty unless some case ran
+/// on 2 or more routes.
 pub fn render_comparison(summary: &EvalSummary) -> String {
+    let repeated = is_repeated(summary);
     let mut cases: Vec<&str> = Vec::new();
     for r in &summary.reports {
         if r.route.is_some() && !cases.contains(&r.base_name()) {
@@ -352,12 +445,20 @@ pub fn render_comparison(summary: &EvalSummary) -> String {
     }
     let mut out = String::new();
     for case in cases {
-        let rows: Vec<&CaseReport> = summary
+        // One group per route, in first-seen order.
+        let mut routes: Vec<(&str, Vec<&CaseReport>)> = Vec::new();
+        for r in summary
             .reports
             .iter()
             .filter(|r| r.route.is_some() && r.base_name() == case)
-            .collect();
-        if rows.len() < 2 {
+        {
+            let name = r.route.as_deref().unwrap_or("");
+            match routes.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, g)) => g.push(r),
+                None => routes.push((name, vec![r])),
+            }
+        }
+        if routes.len() < 2 {
             continue;
         }
         if out.is_empty() {
@@ -365,28 +466,46 @@ pub fn render_comparison(summary: &EvalSummary) -> String {
         }
         out.push_str(&format!(
             "{case}\n  {:<16} {:<12} {:>8} {:>6} {:>10} {:>8}\n",
-            "route", "status", "attempts", "review", "cost", "time"
+            "route",
+            if repeated { "pass" } else { "status" },
+            "attempts",
+            "review",
+            "cost",
+            "time"
         ));
-        for r in &rows {
+        let mut cheapest: Option<(&str, f64)> = None;
+        for (name, g) in &routes {
+            let passed = g.iter().filter(|r| r.status == Status::Passed).count();
+            let cost = stat_of(g, |r| r.cost_usd).mean;
+            let attempts = stat_of(g, |r| r.attempts as f64).mean;
+            let secs = stat_of(g, |r| r.duration_ms as f64).mean / 1000.0;
+            let status = if repeated {
+                format!("{passed}/{}", g.len())
+            } else {
+                status_str(g[0].status).to_string()
+            };
+            let attempts = if repeated {
+                format!("{attempts:.1}")
+            } else {
+                format!("{}", g[0].attempts)
+            };
+            let review = if repeated {
+                String::new()
+            } else {
+                g[0].review_rounds
+                    .map(|n| n.to_string())
+                    .unwrap_or_default()
+            };
             out.push_str(&format!(
                 "  {:<16} {:<12} {:>8} {:>6} {:>10.4} {:>7.1}s\n",
-                r.route.as_deref().unwrap_or(""),
-                status_str(r.status),
-                r.attempts,
-                r.review_rounds.map(|n| n.to_string()).unwrap_or_default(),
-                r.cost_usd,
-                r.duration_ms as f64 / 1000.0,
+                name, status, attempts, review, cost, secs,
             ));
+            if passed == g.len() && cheapest.is_none_or(|(_, c)| cost < c) {
+                cheapest = Some((name, cost));
+            }
         }
-        let cheapest = rows
-            .iter()
-            .filter(|r| r.status == Status::Passed)
-            .min_by(|a, b| a.cost_usd.total_cmp(&b.cost_usd));
         match cheapest {
-            Some(r) => out.push_str(&format!(
-                "  cheapest passing: {}\n",
-                r.route.as_deref().unwrap_or("")
-            )),
+            Some((name, _)) => out.push_str(&format!("  cheapest passing: {name}\n")),
             None => out.push_str("  cheapest passing: none\n"),
         }
     }
@@ -422,6 +541,8 @@ mod tests {
             log: PathBuf::from("log.jsonl"),
             review_rounds,
             route: None,
+            repeat: 0,
+            turns: 3,
         }
     }
 
@@ -487,21 +608,131 @@ fixture = "evals/gen-large-repo.sh"
         let (a, b) = (case("a"), case("b"));
         let cases = [&a, &b];
         let routes = vec!["x".to_string(), "y".to_string()];
-        let got: Vec<(&str, Option<&str>)> = expand(&cases, &routes)
+        let got: Vec<(&str, Option<&str>, u32)> = expand(&cases, &routes, 1)
             .into_iter()
-            .map(|(c, r)| (c.name.as_str(), r))
+            .map(|(c, r, i)| (c.name.as_str(), r, i))
             .collect();
         assert_eq!(
             got,
             [
-                ("a", Some("x")),
-                ("a", Some("y")),
-                ("b", Some("x")),
-                ("b", Some("y"))
+                ("a", Some("x"), 0),
+                ("a", Some("y"), 0),
+                ("b", Some("x"), 0),
+                ("b", Some("y"), 0)
             ]
         );
-        let none: Vec<_> = expand(&cases, &[]).into_iter().map(|(_, r)| r).collect();
+        let none: Vec<_> = expand(&cases, &[], 1)
+            .into_iter()
+            .map(|(_, r, _)| r)
+            .collect();
         assert_eq!(none, [None, None]);
+    }
+
+    #[test]
+    fn expand_repeats_each_route_together() {
+        let (a, b) = (case("a"), case("b"));
+        let cases = [&a, &b];
+        let routes = vec!["x".to_string(), "y".to_string()];
+        let got: Vec<(&str, Option<&str>, u32)> = expand(&cases, &routes, 3)
+            .into_iter()
+            .map(|(c, r, i)| (c.name.as_str(), r, i))
+            .collect();
+        assert_eq!(got.len(), 12);
+        assert_eq!(
+            got[..6],
+            [
+                ("a", Some("x"), 0),
+                ("a", Some("x"), 1),
+                ("a", Some("x"), 2),
+                ("a", Some("y"), 0),
+                ("a", Some("y"), 1),
+                ("a", Some("y"), 2),
+            ]
+        );
+        assert!(got[6..].iter().all(|(c, _, _)| *c == "b"));
+        assert_eq!(expand(&cases, &[], 2).len(), 4);
+    }
+
+    fn repeats(name: &str, route: Option<&str>, runs: &[(Status, f64)]) -> Vec<CaseReport> {
+        runs.iter()
+            .enumerate()
+            .map(|(i, (status, cost))| {
+                let mut r = match route {
+                    Some(rt) => routed(name, rt, *status, *cost),
+                    None => report(name, None),
+                };
+                r.status = *status;
+                r.cost_usd = *cost;
+                r.repeat = i as u32;
+                r
+            })
+            .collect()
+    }
+
+    #[test]
+    fn render_with_repeats_shows_pass_rate_and_spread() {
+        let summary = EvalSummary {
+            reports: repeats("a", None, &[(Status::Passed, 0.1), (Status::Passed, 0.3)]),
+            results_log: PathBuf::from("r.jsonl"),
+        };
+        let out = render(&summary);
+        let row = out.lines().find(|l| l.starts_with("a ")).unwrap();
+        assert!(row.contains("2/2"), "{out}");
+        assert!(row.contains("0.2000 ±"), "{out}");
+        assert_eq!(out.lines().filter(|l| l.starts_with("a ")).count(), 1);
+    }
+
+    #[test]
+    fn all_passed_needs_every_repeat() {
+        let mut reports = repeats("a", None, &[(Status::Passed, 0.1), (Status::Failed, 0.1)]);
+        let summary = EvalSummary {
+            reports: reports.clone(),
+            results_log: PathBuf::from("r.jsonl"),
+        };
+        assert!(!summary.all_passed());
+        reports[1].status = Status::Passed;
+        let summary = EvalSummary {
+            reports,
+            results_log: PathBuf::from("r.jsonl"),
+        };
+        assert!(summary.all_passed());
+    }
+
+    #[test]
+    fn comparison_with_repeats_groups_by_route() {
+        let mut reports = Vec::new();
+        reports.extend(repeats(
+            "a",
+            Some("big"),
+            &[(Status::Passed, 0.5), (Status::Passed, 0.7)],
+        ));
+        reports.extend(repeats(
+            "a",
+            Some("small"),
+            &[(Status::Passed, 0.1), (Status::Passed, 0.3)],
+        ));
+        reports.extend(repeats(
+            "a",
+            Some("tiny"),
+            &[(Status::Passed, 0.01), (Status::Failed, 0.01)],
+        ));
+        let out = render_comparison(&EvalSummary {
+            reports,
+            results_log: PathBuf::from("r.jsonl"),
+        });
+        for route in ["big", "small", "tiny"] {
+            assert_eq!(
+                out.lines()
+                    .filter(|l| l.trim_start().starts_with(route))
+                    .count(),
+                1,
+                "{out}"
+            );
+        }
+        assert!(out.contains("2/2"), "{out}");
+        assert!(out.contains("1/2"), "{out}");
+        assert!(out.contains("0.6000"), "{out}");
+        assert!(out.contains("cheapest passing: small"), "{out}");
     }
 
     #[test]

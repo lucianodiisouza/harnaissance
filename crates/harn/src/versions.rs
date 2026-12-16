@@ -338,6 +338,8 @@ mod tests {
             log: PathBuf::from("log.jsonl"),
             review_rounds: None,
             route: None,
+            repeat: 0,
+            turns: 0,
         }
     }
 
@@ -369,6 +371,7 @@ mod tests {
             duration_ms: 1,
             log: PathBuf::new(),
             review_rounds: None,
+            repeat: 0,
             turns: 1,
             cards: crate::bench::CardCount {
                 landed: 1,

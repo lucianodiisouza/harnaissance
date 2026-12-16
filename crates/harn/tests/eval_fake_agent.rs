@@ -292,3 +292,76 @@ memory = ["follow the zebra-rule: done.txt must say zebra"]
     // The eval leaves no memory behind.
     assert!(!repo.join(".harn/memory.md").exists());
 }
+
+#[test]
+fn repeat_runs_each_case_n_times_and_reports_the_pass_rate() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+
+    let agent = d.path().join("fake-agent");
+    std::fs::write(
+        &agent,
+        format!("#!/bin/sh\necho fixed > done.txt\necho '{RESULT}'\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = [\"grep -q fixed done.txt\"]\n[agent]\ncommand = \"{}\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    let base = sh(&repo, "git rev-parse HEAD");
+    let suite = d.path().join("suite.toml");
+    std::fs::write(
+        &suite,
+        format!("[[case]]\nname = \"ok\"\nbase = \"{base}\"\ntask = \"make done.txt say fixed\"\n"),
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_harn"))
+        .args([
+            "eval",
+            "--suite",
+            suite.to_str().unwrap(),
+            "--max-attempts",
+            "1",
+            "--repeat",
+            "2",
+        ])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert!(stdout.contains("2/2"), "{stdout}");
+    assert!(stdout.contains('±'), "{stdout}");
+
+    let evals_dir = repo.join(".harn/evals");
+    let entry = std::fs::read_dir(&evals_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(entry.path())
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["repeat"], 0);
+    assert_eq!(lines[1]["repeat"], 1);
+
+    let remaining: Vec<_> = std::fs::read_dir(repo.join(".harn/worktrees"))
+        .map(|rd| rd.collect())
+        .unwrap_or_default();
+    assert!(remaining.is_empty(), "{remaining:?}");
+}

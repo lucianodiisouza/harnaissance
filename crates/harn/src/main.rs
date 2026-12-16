@@ -50,6 +50,9 @@ enum Command {
         /// compare them.
         #[arg(long = "route", value_name = "NAME")]
         route: Vec<String>,
+        /// Run each case this many times and report the mean and spread.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..), default_value_t = 1)]
+        repeat: u32,
     },
     /// Build or update the repository's hash index.
     Index,
@@ -137,6 +140,7 @@ fn main() -> Result<()> {
             keep,
             review,
             route,
+            repeat,
         } => {
             let cwd = std::env::current_dir()?;
             let root = harn::git::repo_root(&cwd)?;
@@ -157,7 +161,8 @@ fn main() -> Result<()> {
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let summary = harn::bench::run_suite(&cwd, &name, &selected, &config)?;
+                let summary =
+                    harn::bench::run_suite_repeated(&cwd, &name, &selected, &config, 0.0, repeat)?;
                 print!("{}", harn::bench::render(&summary));
                 if !summary.all_passed() {
                     std::process::exit(1);
@@ -166,7 +171,7 @@ fn main() -> Result<()> {
             }
             let cases = eval::load(&resolved)?;
             let selected = eval::filter(&cases, &case)?;
-            let summary = eval::run_suite_routes(&cwd, &selected, &config, keep, &route)?;
+            let summary = eval::run_suite_routes(&cwd, &selected, &config, keep, &route, repeat)?;
             print!("{}", eval::render(&summary));
             if !summary.all_passed() {
                 std::process::exit(1);
@@ -328,10 +333,12 @@ mod tests {
             keep,
             review,
             route,
+            repeat,
         } = cli.command
         else {
             panic!("expected Eval");
         };
+        assert_eq!(repeat, 1);
         assert_eq!(suite, None);
         assert!(case.is_empty());
         assert_eq!(max_attempts, None);
@@ -360,6 +367,8 @@ mod tests {
             "a",
             "--route",
             "b",
+            "--repeat",
+            "3",
         ])
         .unwrap();
         let Command::Eval {
@@ -369,6 +378,7 @@ mod tests {
             keep,
             review,
             route,
+            repeat,
         } = cli.command
         else {
             panic!("expected Eval");
@@ -379,6 +389,8 @@ mod tests {
         assert!(keep);
         assert_eq!(review, Some(true));
         assert_eq!(route, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(repeat, 3);
+        assert!(parse(&["harn", "eval", "--repeat", "0"]).is_err());
     }
 
     #[test]

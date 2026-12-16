@@ -100,6 +100,8 @@ task = "Add a --max-attempts ..." # the task text
 
 Each case writes one line to `.harn/evals/<unix-ms>.jsonl`; the command exits 1 if any case did not pass.
 
+`--repeat <N>` (at least 1, default 1) runs each case N times, each on a fresh worktree, so a change can be judged against run-to-run noise. With N above 1 the table has one row per case: the pass rate as `k/N`, then the mean ± the 95% confidence half-width of attempts, turns, tokens and cost. Each run still writes its own line to the results file, with a `repeat` number (0-based). The cost is multiplied by N: `--repeat 3` on a suite costs about three times as much. It applies to `--suite bench` too, where a case's repeats run one after another.
+
 ### Benchmark
 
 ```sh
