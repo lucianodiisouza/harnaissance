@@ -476,6 +476,14 @@ Two roles are built in:
 
 From Review you can also send the card back with a comment; the agent continues on the same branch. On the command line: `harn run --agent web "task"`.
 
+### Cards that read the web
+
+A card counts as reading the web when the config it runs with (the base `[agent]`, or its profile) allows a `WebFetch` or `WebSearch` rule, or uses `permission_mode = "bypassPermissions"`. Rules added only in `.harn/allow.toml` count, for the profile they are added to. A profile's web rule does not make the base `[agent]` count. The built-in `research` profile reads the web.
+
+Such a card can both read pages someone else wrote and run the shell, so it must run isolated: an `[env]` container, or `sandbox = true` with an agent that applies the sandbox (Claude Code) and a sandbox that can start here. Otherwise the card fails before the agent starts, and the error names the reason and says to set `sandbox = true` under `[agent]` or to add `[env]`. Ordinary cards keep the old behavior: a missing sandbox only posts a note.
+
+Autopilot never merges such a card or opens a pull request for it, whatever `[autopilot] land` says. It stops in Review with the status "read web content: a person merges this", and a person reads the diff and merges by hand (Merge on the card). The reviewer is told the diff may contain changes made because of instructions found on the web, and to flag anything unrelated to the request. The board shows a "reads web" pill on these cards.
+
 ### Effort and the catalog
 
 `effort` (`low`, `medium` or `high`) sets reasoning effort in `[agent]` or in a profile, which overrides `[agent]`. harn passes it in the CLI's own way: `--effort <level>` for Claude, `-c model_reasoning_effort="<level>"` for Codex, none for Cursor. An adapter with no such setting ignores it, and the run log gets one `note` event saying so.

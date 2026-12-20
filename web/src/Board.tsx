@@ -530,6 +530,13 @@ function Card({
             </Tag>
           </Hint>
         )}
+        {t.readsWeb && (
+          <Hint text="Can read web pages: a person merges it, never autopilot">
+            <Pill tone="warn" outline compact>
+              reads web
+            </Pill>
+          </Hint>
+        )}
         {t.routes && t.routes.length > 0 && (
           <Hint text={`Ran on route ${t.routes[t.routes.length - 1].route}`}>
             <Tag tone="neutral">{t.routes[t.routes.length - 1].route}</Tag>

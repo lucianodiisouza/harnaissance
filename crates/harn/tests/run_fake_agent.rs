@@ -549,3 +549,36 @@ fn the_project_brief_reaches_the_agent_prompt() {
         "{prompt}"
     );
 }
+
+#[test]
+fn a_card_that_reads_the_web_needs_isolation_before_the_agent_starts() {
+    let d = setup("#!/bin/sh\ntouch \"$FAKE_MARK\"\necho fixed > done.txt\n");
+    let repo = d.path().join("repo");
+    let toml = std::fs::read_to_string(repo.join("harn.toml")).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!("{toml}sandbox = false\nallowed_tools = [\"WebSearch\", \"Bash(ls *)\"]\n"),
+    )
+    .unwrap();
+    sh(&repo, "git commit -qam web");
+    let mark = d.path().join("agent-ran");
+    let out = Command::new(env!("CARGO_BIN_EXE_harn"))
+        .args(["run", "research something"])
+        .current_dir(&repo)
+        .env("FAKE_MARK", &mark)
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out.status.success(), "{text}");
+    assert!(
+        text.contains("sandbox is off")
+            && text.contains("sandbox = true")
+            && text.contains("[env]"),
+        "{text}"
+    );
+    assert!(!mark.exists(), "the agent must not start");
+}

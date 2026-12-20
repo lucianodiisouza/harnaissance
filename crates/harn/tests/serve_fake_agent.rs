@@ -2535,3 +2535,100 @@ fn a_landed_card_leaves_its_lessons_in_memory_once() {
         "{file}"
     );
 }
+
+#[test]
+fn a_card_that_reads_the_web_is_never_landed_by_autopilot() {
+    // The sandbox is what isolates the research card here; without it the
+    // card would (rightly) fail before the agent starts.
+    if harn::agent::sandbox_unavailable().is_some() {
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let agent = d.path().join("fake-agent");
+    std::fs::write(
+        &agent,
+        r#"#!/bin/sh
+emit() { printf '{"type":"result","is_error":false,"result":"%s","session_id":"s1","num_turns":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":5}}\n' "$1"; }
+case "$*" in
+  *"You are the reviewer"*) emit 'VERDICT: {\"verdict\": \"approve\"}' ;;
+  *) echo fixed > "f-$$.txt"; emit ok ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        repo.join("harn.toml"),
+        format!(
+            "checks = [\"ls f-*.txt\"]\nfixes = []\n\
+             [agent]\ncommand = \"{}\"\nsandbox = true\n\
+             [agents.researcher]\ndescription = \"reads the web\"\n\
+             allowed_tools = [\"WebSearch\", \"Bash(ls *)\"]\n\
+             [review]\nenabled = true\nmax_rounds = 1\n\
+             [autopilot]\nland = \"merge\"\n",
+            agent.display()
+        ),
+    )
+    .unwrap();
+    sh(
+        &repo,
+        "git init -q -b main && git config user.email t@e.com && git config user.name t \
+               && git config commit.gpgsign false && git add -A && git commit -qm init",
+    );
+    let app = App::new(d.path().join("home"));
+    call(
+        &app,
+        Method::Post,
+        "/api/projects",
+        json!({ "path": repo, "name": "web" }),
+    );
+    let head = sh(&repo, "git rev-parse main");
+
+    let t = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "web", "title": "research it", "agent": "researcher" }),
+    );
+    let id = t["id"].as_str().unwrap().to_string();
+    let url = format!("/api/tasks/{id}");
+    call(&app, Method::Patch, &url, json!({ "column": "ready" }));
+    app.tick().unwrap();
+    let card = wait_until(&app, &url, |t| {
+        t["column"] != "running" && t["column"] != "ready"
+    });
+    assert_eq!(card["column"], "review", "{card}");
+    assert_eq!(card["review"]["verdict"], "approve");
+    // The status is posted right after the card moves; give it a moment.
+    let chat = loop {
+        let chat = call(&app, Method::Get, &format!("{url}/chat"), json!(null)).to_string();
+        if chat.contains("read web content: a person merges this") {
+            break chat;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(chat.contains("a person merges this"));
+    let all = call(&app, Method::Get, "/api/tasks?project=web", json!(null));
+    assert_eq!(all[0]["readsWeb"], true, "{all}");
+    assert_eq!(sh(&repo, "git rev-parse main"), head);
+
+    // A person can still merge it.
+    call(&app, Method::Post, &format!("{url}/merge"), json!(null));
+    assert_eq!(call(&app, Method::Get, &url, json!(null))["column"], "done");
+    assert_ne!(sh(&repo, "git rev-parse main"), head);
+
+    // A normal card with the same config still merges by itself.
+    let n = call(
+        &app,
+        Method::Post,
+        "/api/tasks",
+        json!({ "project": "web", "title": "plain work" }),
+    );
+    let nurl = format!("/api/tasks/{}", n["id"].as_str().unwrap());
+    call(&app, Method::Patch, &nurl, json!({ "column": "ready" }));
+    app.tick().unwrap();
+    let done = wait_until(&app, &nurl, |t| t["column"] == "done");
+    assert_eq!(done["column"], "done");
+}

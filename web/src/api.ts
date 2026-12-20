@@ -127,6 +127,8 @@ export type Task = {
   tokens: number;
   costUsd: number;
   agent: string | null;
+  /** The card's agent can read web pages and run the shell: autopilot never lands it. */
+  readsWeb?: boolean;
   planning: boolean;
   review: { verdict: "approve" | "changes" | "unknown"; comments: string[]; round: number } | null;
   feedback: string | null;

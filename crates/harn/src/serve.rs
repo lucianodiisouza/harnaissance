@@ -1800,6 +1800,7 @@ impl App {
             .map(|c| c.autopilot.clone())
             .unwrap_or_default();
         let no_checks = cfg.as_ref().is_ok_and(|c| c.checks.is_empty());
+        let reads_web = cfg.as_ref().is_ok_and(|c| c.reads_untrusted());
         let approvals = cfg
             .as_ref()
             .map(|c| c.approvals.clone())
@@ -2147,10 +2148,23 @@ impl App {
                 ),
             );
         }
-        let held = reached == Some(Column::Review)
+        // A card that read web content never reaches main (or a pull request)
+        // without a person reading its diff.
+        let web_hold = reads_web
+            && reached == Some(Column::Review)
+            && !resent
+            && autopilot.land != config::Land::Review;
+        if web_hold && approved {
+            let _ = board.post(
+                &task.id,
+                &ChatEntry::new("harn", "status", "read web content: a person merges this"),
+            );
+        }
+        let held = !web_hold
+            && reached == Some(Column::Review)
             && !resent
             && self.hold_without_checks(p, &board, &task.id, &autopilot, approved, no_checks);
-        if held {
+        if web_hold || held {
             // Stays in Review for a person.
         } else if approved
             && !resent
@@ -4752,6 +4766,7 @@ impl App {
                     continue;
                 }
                 let tasks = Board::open(&p.path).list()?;
+                let base_cfg = Config::load(&p.path);
                 let mut ready: Vec<&Task> =
                     tasks.iter().filter(|t| t.column == Column::Ready).collect();
                 ready.sort_by(|a, b| board::queue_cmp(a, b));
@@ -4762,7 +4777,12 @@ impl App {
                     .collect();
                 for t in &tasks {
                     let pos = position.get(&t.id).copied();
-                    rows.push((t.order, pos, waiting_on(t, &tasks), t.clone()));
+                    let web = match (&base_cfg, &t.agent) {
+                        (Ok(c), Some(a)) => c.for_agent(a).is_ok_and(|c| c.reads_untrusted()),
+                        (Ok(c), None) => c.reads_untrusted(),
+                        _ => false,
+                    };
+                    rows.push((t.order, pos, waiting_on(t, &tasks), web, t.clone()));
                 }
             }
         }
@@ -4770,9 +4790,10 @@ impl App {
         rows.sort_by(|a, b| a.0.total_cmp(&b.0));
         let out = rows
             .into_iter()
-            .map(|(_, pos, waiting, t)| {
+            .map(|(_, pos, waiting, web, t)| {
                 let mut v = self.task_json(&t);
                 v["queuePosition"] = json!(pos);
+                v["readsWeb"] = json!(web);
                 v["waitingOn"] = json!(waiting);
                 v
             })

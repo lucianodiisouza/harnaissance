@@ -1326,6 +1326,18 @@ impl Config {
         Ok(config)
     }
 
+    /// Whether a run with this config can read untrusted content: it may
+    /// fetch or search the web, or runs with `bypassPermissions`. Evaluate it
+    /// on the config the card runs with (after [`Config::for_agent`]).
+    pub fn reads_untrusted(&self) -> bool {
+        self.agent.permission_mode == "bypassPermissions"
+            || self
+                .agent
+                .allowed_tools
+                .iter()
+                .any(|r| r.starts_with("WebFetch") || r.starts_with("WebSearch"))
+    }
+
     /// A profile by name: the file's, else a built-in one.
     pub fn profile(&self, name: &str) -> Option<Profile> {
         self.agents
@@ -2096,6 +2108,32 @@ provider = "openai"
             c.for_agent("web").unwrap().agent.allowed_tools,
             ["Bash(pnpm *)", "Bash(node *)"]
         );
+    }
+
+    #[test]
+    fn reads_untrusted_follows_web_rules_and_bypass() {
+        let repo = crate::git::tests::temp_repo();
+        let r = repo.path();
+        std::fs::write(
+            r.join(FILE_NAME),
+            "[agent]\nallowed_tools = [\"Bash(cargo *)\"]\n\
+             [agents.fetch]\nallowed_tools = [\"Bash(cargo *)\", \"WebFetch\"]\n\
+             [agents.search]\nallowed_tools = [\"WebSearch\"]\n\
+             [agents.local]\nallowed_tools = [\"Bash(cargo *)\"]\n\
+             [agents.yolo]\npermission_mode = \"bypassPermissions\"\n",
+        )
+        .unwrap();
+        let c = Config::load(r).unwrap();
+        assert!(!c.reads_untrusted());
+        assert!(c.for_agent("fetch").unwrap().reads_untrusted());
+        assert!(c.for_agent("search").unwrap().reads_untrusted());
+        assert!(c.for_agent("yolo").unwrap().reads_untrusted());
+        assert!(!c.for_agent("local").unwrap().reads_untrusted());
+        // A rule only in .harn/allow.toml counts, for its own profile only.
+        allow_local(r, Some("local"), "WebSearch").unwrap();
+        let c = Config::load(r).unwrap();
+        assert!(c.for_agent("local").unwrap().reads_untrusted());
+        assert!(!c.reads_untrusted());
     }
 
     #[test]
