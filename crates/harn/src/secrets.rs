@@ -273,9 +273,9 @@ impl Registry {
 }
 
 /// What replaces a secret value in logs, output and error text.
-pub const MASK: &str = "***";
+pub const MASK: &str = "[redacted]";
 
-/// Replaces every occurrence of every value in `text` with `***`, longest
+/// Replaces every occurrence of every value in `text` with `[redacted]`, longest
 /// value first so one that contains another is hidden whole.
 pub fn redact<S: AsRef<str>>(text: &str, values: &[S]) -> String {
     let mut vals: Vec<&str> = values
@@ -298,6 +298,82 @@ pub fn redact_json<S: AsRef<str>>(v: &mut serde_json::Value, values: &[S]) {
         serde_json::Value::Array(a) => a.iter_mut().for_each(|x| redact_json(x, values)),
         serde_json::Value::Object(o) => o.values_mut().for_each(|x| redact_json(x, values)),
         _ => {}
+    }
+}
+
+/// Values shorter than this are not worth hiding: they would match everywhere.
+pub const MIN_REDACT_LEN: usize = 8;
+
+/// Env var name endings whose values are treated as secrets.
+const SECRET_SUFFIXES: [&str; 4] = ["_TOKEN", "_KEY", "_SECRET", "_PASSWORD"];
+
+/// The secret values of one card run, to hide in its run log, live feed and
+/// chat. Built once per run; values under [`MIN_REDACT_LEN`] are dropped.
+#[derive(Debug, Clone, Default)]
+pub struct Redactor {
+    values: Vec<String>,
+}
+
+impl Redactor {
+    /// A redactor over `values`, without the empty and the too short ones.
+    pub fn new<I: IntoIterator<Item = String>>(values: I) -> Self {
+        let mut out: Vec<String> = Vec::new();
+        for v in values {
+            if v.len() >= MIN_REDACT_LEN && !out.contains(&v) {
+                out.push(v);
+            }
+        }
+        Self { values: out }
+    }
+
+    /// The values to hide.
+    pub fn values(&self) -> &[String] {
+        &self.values
+    }
+
+    /// `text` with every value replaced.
+    pub fn text(&self, text: &str) -> String {
+        redact(text, &self.values)
+    }
+
+    /// Every string inside `v`, redacted.
+    pub fn json(&self, v: &mut serde_json::Value) {
+        redact_json(v, &self.values);
+    }
+}
+
+/// The values of the env vars whose name marks them as secret.
+pub fn secret_env_values<'a>(
+    env: impl IntoIterator<Item = (&'a String, &'a String)>,
+) -> Vec<String> {
+    env.into_iter()
+        .filter(|(k, _)| SECRET_SUFFIXES.iter().any(|s| k.ends_with(s)))
+        .map(|(_, v)| v.clone())
+        .collect()
+}
+
+type CardRedactors = std::collections::HashMap<String, Redactor>;
+static CARD_REDACTORS: Mutex<Option<CardRedactors>> = Mutex::new(None);
+
+/// Remembers the latest redactor of a card; its chat goes through it.
+pub fn set_card_redactor(card: &str, r: Redactor) {
+    CARD_REDACTORS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(Default::default)
+        .insert(card.to_string(), r);
+}
+
+/// A card's chat entry text and meta, redacted with the card's redactor.
+/// Cards that have not run yet are left alone.
+pub fn redact_chat(card: &str, text: &str, meta: &mut serde_json::Value) -> String {
+    let guard = CARD_REDACTORS.lock().unwrap();
+    match guard.as_ref().and_then(|m| m.get(card)) {
+        Some(r) => {
+            r.json(meta);
+            r.text(text)
+        }
+        None => text.to_string(),
     }
 }
 
@@ -337,6 +413,36 @@ impl Registry {
             return Err(format!("environment \"{env}\" has no stored secrets"));
         }
         Ok(values)
+    }
+}
+
+impl Registry {
+    /// The redactor of a card run in the project at `root`: every
+    /// environment's secrets, each stored provider key, and the secret-named
+    /// vars of `envs` (what the agent or the checks are given).
+    pub fn redactor(&self, root: &std::path::Path, envs: &[&BTreeMap<String, String>]) -> Redactor {
+        let mut values: Vec<String> = Vec::new();
+        if let Some(project) = self
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|p| p.path == root)
+        {
+            for e in self.secret_environments(&project.id).unwrap_or_default() {
+                values.extend(
+                    self.secret_values(&project.id, &e.name)
+                        .unwrap_or_default()
+                        .into_values(),
+                );
+            }
+        }
+        for p in crate::providers::PROVIDERS {
+            values.extend(self.provider_key(p.id));
+        }
+        for env in envs {
+            values.extend(secret_env_values(env.iter()));
+        }
+        Redactor::new(values)
     }
 }
 
@@ -401,15 +507,74 @@ mod tests {
         let vals = ["hunter2-value".to_string(), "tok".to_string()];
         assert_eq!(
             redact("login ok: key=hunter2-value; next", &vals),
-            "login ok: key=***; next"
+            "login ok: key=[redacted]; next"
         );
-        assert_eq!(redact("a tok b tok", &vals), "a *** b ***");
+        assert_eq!(redact("a tok b tok", &vals), "a [redacted] b [redacted]");
         assert_eq!(redact("nothing here", &vals), "nothing here");
         // The longer value wins over one it contains.
         let nested = ["abc".to_string(), "abcdef".to_string()];
-        assert_eq!(redact("x abcdef y", &nested), "x *** y");
+        assert_eq!(redact("x abcdef y", &nested), "x [redacted] y");
         // Empty values never match everything.
         assert_eq!(redact("keep", &[String::new()]), "keep");
+    }
+
+    #[test]
+    fn redact_removes_a_single_key() {
+        assert_eq!(
+            redact("bad sk-123 and sk-123", &["sk-123"]),
+            "bad [redacted] and [redacted]"
+        );
+        assert_eq!(redact("same", &[""]), "same");
+    }
+
+    #[test]
+    fn the_redactor_covers_every_source_and_skips_short_values() {
+        let (dir, r) = reg();
+        let root = dir.path().join("repo");
+        crate::git::init(&root).unwrap();
+        let p = r.add(&root, None).unwrap();
+        r.set_secret(&p.id, "staging", "API_TOKEN", "project-secret-1")
+            .unwrap();
+        r.set_secret(&p.id, "production", "DB_PASS", "project-secret-2")
+            .unwrap();
+        r.set_secret(&p.id, "staging", "SHORT", "short").unwrap();
+        r.set_provider_key("openai", "sk-provider-key").unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("DEPLOY_TOKEN".to_string(), "env-token-value".to_string());
+        env.insert("DB_PASSWORD".to_string(), "pw".to_string());
+        env.insert("EDITOR".to_string(), "not-a-secret-name".to_string());
+        let red = r.redactor(&p.path, &[&env]);
+        let line = "a project-secret-1 b project-secret-2 c sk-provider-key d env-token-value e short f pw g not-a-secret-name";
+        assert_eq!(
+            red.text(line),
+            "a [redacted] b [redacted] c [redacted] d [redacted] e short f pw g not-a-secret-name"
+        );
+    }
+
+    #[test]
+    fn the_redactor_hides_the_longer_of_overlapping_values_whole() {
+        let red = Redactor::new(["abcdefgh".to_string(), "abcdefghij".to_string()]);
+        assert_eq!(red.text("x abcdefghij y"), "x [redacted] y");
+        assert_eq!(red.text("x abcdefgh y"), "x [redacted] y");
+        let mut v = serde_json::json!({"k": ["abcdefghij"]});
+        red.json(&mut v);
+        assert_eq!(v.to_string(), r#"{"k":["[redacted]"]}"#);
+    }
+
+    #[test]
+    fn a_card_chat_goes_through_the_card_redactor() {
+        set_card_redactor("card-x", Redactor::new(["chat-secret-9".to_string()]));
+        let mut meta = serde_json::json!({"a": "chat-secret-9"});
+        assert_eq!(
+            redact_chat("card-x", "say chat-secret-9", &mut meta),
+            "say [redacted]"
+        );
+        assert_eq!(meta["a"], "[redacted]");
+        let mut none = serde_json::Value::Null;
+        assert_eq!(
+            redact_chat("other", "say chat-secret-9", &mut none),
+            "say chat-secret-9"
+        );
     }
 
     #[test]
@@ -417,12 +582,15 @@ mod tests {
         let vals = ["s3cr3t".to_string()];
         let mut v = serde_json::json!({"a": ["x s3cr3t y"], "n": 1, "o": {"k": "s3cr3t"}});
         redact_json(&mut v, &vals);
-        assert_eq!(v.to_string(), r#"{"a":["x *** y"],"n":1,"o":{"k":"***"}}"#);
+        assert_eq!(
+            v.to_string(),
+            r#"{"a":["x [redacted] y"],"n":1,"o":{"k":"[redacted]"}}"#
+        );
         let d = tempfile::tempdir().unwrap();
         let f = d.path().join("log");
         std::fs::write(&f, "got s3cr3t\n").unwrap();
         redact_file(&f, &vals);
-        assert_eq!(std::fs::read_to_string(&f).unwrap(), "got ***\n");
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "got [redacted]\n");
     }
 
     #[test]

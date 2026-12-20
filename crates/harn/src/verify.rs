@@ -481,7 +481,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(app.output_tail(), "pw=***");
+        assert_eq!(app.output_tail(), "pw=[redacted]");
         app.kill();
         assert!(!std::fs::read_to_string(&out).unwrap().contains("hunter2"));
     }

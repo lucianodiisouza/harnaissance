@@ -126,6 +126,20 @@ mod tests {
             .unwrap();
         let text = std::fs::read_to_string(&log.path).unwrap();
         assert!(!text.contains("sk-secret"), "{text}");
-        assert!(text.contains("key is *** ok"));
+        assert!(text.contains("key is [redacted] ok"));
+    }
+
+    #[test]
+    fn a_secret_with_quotes_or_backslashes_is_hidden_in_its_escaped_form() {
+        let d = tempfile::tempdir().unwrap();
+        let mut log = RunLog::create(d.path(), "t").unwrap();
+        let secret = r#"pa"ss\word-123"#;
+        log.hide(&[secret.to_string()]);
+        log.event("feed", &json!({ "line": format!("login {secret} done") }))
+            .unwrap();
+        let text = std::fs::read_to_string(&log.path).unwrap();
+        assert!(!text.contains("word-123"), "{text}");
+        let v: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(v["line"], "login [redacted] done");
     }
 }

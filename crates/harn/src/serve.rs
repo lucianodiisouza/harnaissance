@@ -1872,6 +1872,11 @@ impl App {
                 Ok(cfg)
             })
             .and_then(|cfg| {
+                // From here on, everything this card's chat gets is redacted.
+                secrets::set_card_redactor(
+                    &task.id,
+                    run::redactor_for(Some(&self.reg), &p.path, &cfg),
+                );
                 run::run_observed(
                     &p.path,
                     &prompt,
@@ -2429,6 +2434,7 @@ impl App {
     }
 
     fn note_line(&self, key: &str, line: &str) {
+        let line = &secrets::redact_chat(key, line, &mut Value::Null);
         let mut live = self.live.lock().unwrap();
         let l = live.entry(key.to_string()).or_insert_with(|| Live {
             steps: Vec::new(),
@@ -3671,7 +3677,7 @@ impl App {
                 };
                 Ok(match crate::providers::test(id, &key) {
                     Ok(()) => json!({ "ok": true }),
-                    Err(e) => json!({ "ok": false, "error": crate::providers::redact(&e, &key) }),
+                    Err(e) => json!({ "ok": false, "error": secrets::redact(&e, &[key.trim()]) }),
                 })
             }
             (Get, ["api", "inbox"]) => self.inbox(),

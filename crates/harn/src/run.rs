@@ -197,6 +197,26 @@ fn commit_message(task: &str, attempt: u32, log: &Path) -> String {
     format!("harn: {title}\n\nTask: {task}\n\nHarn-Attempt: {attempt}\nHarn-Run: {log_name}\n")
 }
 
+/// The secrets to hide in a card run of `cfg` at `root`: see
+/// [`Registry::redactor`]. Covers the agent's env, and the reviewer's and the
+/// verifier's.
+pub fn redactor_for(reg: Option<&Registry>, root: &Path, cfg: &Config) -> crate::secrets::Redactor {
+    let Some(reg) = reg else {
+        return crate::secrets::Redactor::new(crate::secrets::secret_env_values(&cfg.agent.env));
+    };
+    let others: Vec<Config> = [
+        cfg.review.enabled.then_some(&cfg.review.agent),
+        cfg.verify.enabled().then_some(&cfg.verify.agent),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|a| cfg.for_agent(a).ok())
+    .collect();
+    let mut envs = vec![&cfg.agent.env];
+    envs.extend(others.iter().map(|c| &c.agent.env));
+    reg.redactor(root, &envs)
+}
+
 /// Where a run lives, known as soon as its worktree and log exist.
 #[derive(Debug, Clone)]
 pub struct Started {
@@ -402,6 +422,8 @@ pub fn run_observed(
     for c in review_cfg.iter_mut().chain(verify_cfg.iter_mut()) {
         c.agent.load_provider_key(reg);
     }
+    let redactor = redactor_for(reg, &root, cfg);
+    log.hide(redactor.values());
     let first = models::choose(cfg, models::Role::Implementer, card, 1);
     let first_review = review_cfg
         .as_ref()
@@ -469,13 +491,6 @@ pub fn run_observed(
     let mut guard = ContainerGuard::default();
     let mut agent_cfg = cfg.agent.clone();
     agent_cfg.load_provider_key(reg);
-    for c in [Some(&agent_cfg), review_cfg.as_ref().map(|c| &c.agent)]
-        .into_iter()
-        .chain([verify_cfg.as_ref().map(|c| &c.agent)])
-        .flatten()
-    {
-        log.hide(c.provider_env.0.values());
-    }
     let isolation_required = reg.is_some_and(|r| {
         r.settings()
             .is_ok_and(|s| s.isolation == crate::projects::Isolation::Required)
@@ -570,7 +585,6 @@ pub fn run_observed(
             Some(c) => {
                 // This call gets its own route's provider key and no other.
                 routing::apply(&mut agent_cfg, c, reg);
-                log.hide(agent_cfg.provider_env.0.values());
                 summary.note_route(RouteRole::Implementer, c);
                 impl_route = Some(c.route.clone());
                 log.event(
@@ -829,7 +843,6 @@ pub fn run_observed(
             match &rroute {
                 Some(c) => {
                     routing::apply(&mut rcfg.agent, c, reg);
-                    log.hide(rcfg.agent.provider_env.0.values());
                     summary.note_route(RouteRole::Reviewer, c);
                     log.event("route", &route_event(attempt, RouteRole::Reviewer, c, card))?;
                 }

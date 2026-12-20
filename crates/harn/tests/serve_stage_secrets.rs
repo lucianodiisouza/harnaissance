@@ -1,6 +1,6 @@
 //! Environment secrets reach the deploy command and nothing else: a fake
 //! deploy prints one, a fake agent dumps its env, and the stored log, the API
-//! and the card chat show `***` where the value was.
+//! and the card chat show `[redacted]` where the value was.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -126,7 +126,7 @@ fn a_deploy_sees_its_secrets_and_every_surface_shows_stars() {
     assert!(!agent_env.contains("API_KEY") && !agent_env.contains(VALUE));
 
     // ...and the log, the API and the card show stars instead.
-    assert!(state["log"].as_str().unwrap().contains("token=***"));
+    assert!(state["log"].as_str().unwrap().contains("token=[redacted]"));
     let chat = call(&app, Method::Get, &format!("{url}/chat"), json!(null)).to_string();
     let overview = call(
         &app,

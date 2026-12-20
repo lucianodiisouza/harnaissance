@@ -71,15 +71,6 @@ pub fn validate(id: &str, key: &str) -> anyhow::Result<String> {
     Ok(key.to_string())
 }
 
-/// The text with every occurrence of `key` replaced.
-pub fn redact(text: &str, key: &str) -> String {
-    let key = key.trim();
-    if key.is_empty() {
-        return text.to_string();
-    }
-    text.replace(key, "[redacted]")
-}
-
 /// The env vars to give an agent: only the chosen provider's, only when
 /// both a provider and its key exist.
 pub fn env_for(provider: Option<&str>, key: Option<&str>) -> BTreeMap<String, String> {
@@ -138,7 +129,10 @@ pub fn test(id: &str, key: &str) -> Result<(), String> {
     };
     match result {
         Ok(_) => Ok(()),
-        Err(e) => Err(redact(&format!("{} check failed: {e}", p.name), key)),
+        Err(e) => Err(crate::secrets::redact(
+            &format!("{} check failed: {e}", p.name),
+            &[key.trim()],
+        )),
     }
 }
 
@@ -195,15 +189,6 @@ mod tests {
         assert!(env_for(Some("openai"), None).is_empty());
         assert!(env_for(Some("openai"), Some(" ")).is_empty());
         assert!(env_for(Some("nope"), Some("sk-1")).is_empty());
-    }
-
-    #[test]
-    fn redact_removes_the_key() {
-        assert_eq!(
-            redact("bad sk-123 and sk-123", "sk-123"),
-            "bad [redacted] and [redacted]"
-        );
-        assert_eq!(redact("same", ""), "same");
     }
 
     #[test]

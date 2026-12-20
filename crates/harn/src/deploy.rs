@@ -163,7 +163,7 @@ fn health(
 /// state. A failure runs `rollback` when set. `env` is the stage's secrets
 /// (or why they could not be had, which fails the deploy); the command, the
 /// rollback and the health check get them as env vars, and every value is
-/// replaced by `***` in the log and the reason.
+/// replaced by `[redacted]` in the log and the reason.
 pub fn execute(
     root: &Path,
     d: &Deploy,
@@ -369,7 +369,7 @@ mod tests {
         );
         let log = read_log(t.path(), &last.log);
         assert!(
-            log.contains("using ***") && !log.contains("hunter2"),
+            log.contains("using [redacted]") && !log.contains("hunter2"),
             "{log}"
         );
     }

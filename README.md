@@ -745,6 +745,16 @@ OPENROUTER_API_KEY=... cargo test -p harn --test approver_fake_jev -- --ignored 
 
 To reach the board from another machine, turn on the login or trusted-proxy mode, or put an authenticated proxy in front of a loopback bind (Tailscale, Cloudflare Access, or Caddy with basic auth), rather than exposing `harn serve` directly.
 
+### Redaction
+
+harn hides secrets in what a card's run writes: the run logs in `.harn/runs/`, the live feed and the card chat. Each occurrence of a secret value becomes `[redacted]`. The values come from:
+
+- every environment's project secrets;
+- each stored provider key;
+- every env var given to the agent or the checks whose name ends in `_TOKEN`, `_KEY`, `_SECRET` or `_PASSWORD`.
+
+Values under 8 characters are not redacted. This is a safety net, not a guarantee: encoded, split or otherwise transformed output, and values the agent makes up, can get through. Logs and chats written before this change are not rewritten.
+
 ### Isolation
 
 The server-wide `isolation` setting (Settings > Isolation, or `isolation` in `settings.json`) has two values:

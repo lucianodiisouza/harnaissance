@@ -680,11 +680,14 @@ impl Board {
             bail!("invalid task id: {id}");
         }
         std::fs::create_dir_all(&self.dir)?;
+        // The one place a card's chat is written: hide its run's secrets.
+        let mut entry = entry.clone();
+        entry.text = crate::secrets::redact_chat(id, &entry.text, &mut entry.meta);
         let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(self.dir.join(format!("{id}.chat.jsonl")))?;
-        writeln!(f, "{}", serde_json::to_string(entry)?)?;
+        writeln!(f, "{}", serde_json::to_string(&entry)?)?;
         Ok(())
     }
 
