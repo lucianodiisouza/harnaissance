@@ -21,7 +21,7 @@ use anyhow::{Context, Result};
 
 use crate::bench::{self, BenchStatus, BenchSummary};
 use crate::checks::{self, CheckResult};
-use crate::config::Config;
+use crate::config::{Config, GateMode};
 use crate::eval::{self, EvalSummary};
 use crate::git;
 use crate::run::Status;
@@ -126,16 +126,103 @@ pub fn build_and_swap(
     build_and_swap_with_bench(home, version, build, run_checks, run_eval, || Ok(None))
 }
 
+/// One bench run for the gate, and where its baseline lives.
+pub struct BenchRun {
+    pub summary: BenchSummary,
+    /// `Some` records the run as the baseline on a swap; judging against it
+    /// needs `no_regression`.
+    pub baseline: Option<Baseline>,
+    pub no_regression: bool,
+}
+
+/// The baseline pointer file and this run's result file (already in the
+/// same `.harn/evals` folder).
+pub struct Baseline {
+    pub pointer: PathBuf,
+    pub results: PathBuf,
+}
+
+/// The result file the baseline pointer names, when both exist.
+fn baseline_file(pointer: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(pointer).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let file = pointer.parent()?.join(v["results"].as_str()?);
+    file.is_file().then_some(file)
+}
+
+/// Compares `new_results` with the baseline `pointer` names. `None` when
+/// there is no baseline or nothing got worse; else the refusal reason naming
+/// each worse case and metric. Pass/fail, cost and turns block; duration and
+/// tokens do not. A skipped run is left out, and a case failing in both runs
+/// is no regression.
+pub fn no_regression_verdict(pointer: &Path, new_results: &Path) -> Result<Option<String>> {
+    use crate::compare::{compare_events, Presence, Verdict};
+    let Some(base) = baseline_file(pointer) else {
+        return Ok(None);
+    };
+    let load = |p: &Path| -> Result<Vec<serde_json::Value>> {
+        let mut events = crate::runs::read_jsonl(p).with_context(|| p.display().to_string())?;
+        events.retain(|e| e["status"] != "skipped");
+        Ok(events)
+    };
+    let cmp = compare_events("baseline", "new", &load(&base)?, &load(new_results)?);
+    let mut worse = Vec::new();
+    for case in cmp.cases.iter().filter(|c| c.presence == Presence::Both) {
+        for metric in ["pass_rate", "cost_usd", "turns"] {
+            let Some(m) = case.metrics.get(metric) else {
+                continue;
+            };
+            let lost_all = metric == "pass_rate" && m.a >= 1.0 && m.b <= 0.0;
+            if m.verdict == Verdict::Worse || lost_all {
+                worse.push(format!("{} {metric}", case.name));
+            }
+        }
+    }
+    Ok((!worse.is_empty()).then(|| format!("regression: {}", worse.join(", "))))
+}
+
+fn write_baseline(b: &Baseline) -> Result<()> {
+    let name = b
+        .results
+        .file_name()
+        .context("result file has no name")?
+        .to_string_lossy()
+        .into_owned();
+    let tmp = b.pointer.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::json!({ "results": name }).to_string())?;
+    std::fs::rename(&tmp, &b.pointer)?;
+    Ok(())
+}
+
 /// [`build_and_swap`] plus a bench gate: `run_bench` returns `None` when the
 /// gate is off, or the suite's summary, whose failed or timed out cases keep
 /// the version from being installed (skipped cases do not).
 pub fn build_and_swap_with_bench(
     home: &Path,
     version: &str,
+    build: impl FnMut() -> Result<Artifact>,
+    run_checks: impl FnMut() -> Result<Vec<CheckResult>>,
+    run_eval: impl FnMut() -> Result<EvalSummary>,
+    mut run_bench: impl FnMut() -> Result<Option<BenchSummary>>,
+) -> Result<Outcome> {
+    build_and_swap_gated(home, version, build, run_checks, run_eval, || {
+        Ok(run_bench()?.map(|summary| BenchRun {
+            summary,
+            baseline: None,
+            no_regression: false,
+        }))
+    })
+}
+
+/// [`build_and_swap_with_bench`] where the bench can be judged against a
+/// baseline instead of all-pass, and a swap moves the baseline.
+pub fn build_and_swap_gated(
+    home: &Path,
+    version: &str,
     mut build: impl FnMut() -> Result<Artifact>,
     mut run_checks: impl FnMut() -> Result<Vec<CheckResult>>,
     mut run_eval: impl FnMut() -> Result<EvalSummary>,
-    mut run_bench: impl FnMut() -> Result<Option<BenchSummary>>,
+    mut run_bench: impl FnMut() -> Result<Option<BenchRun>>,
 ) -> Result<Outcome> {
     if current_version(home).as_deref() == Some(version) {
         return Ok(Outcome::UpToDate {
@@ -162,19 +249,41 @@ pub fn build_and_swap_with_bench(
             reason: format!("eval case failed: {}", bad.name),
         });
     }
-    if let Some(bench) = run_bench()? {
-        let failed = bench
-            .reports
-            .iter()
-            .find(|r| matches!(r.status, BenchStatus::Failed | BenchStatus::Timeout));
-        if let Some(bad) = failed {
-            return Ok(Outcome::Skipped {
-                reason: format!("bench case failed: {}", bad.name),
-            });
+    let bench = run_bench()?;
+    if let Some(run) = &bench {
+        if run.no_regression {
+            if let Some(b) = &run.baseline {
+                if baseline_file(&b.pointer).is_none() {
+                    eprintln!(
+                        "harn: no baseline for {}; this run is the baseline",
+                        b.pointer
+                            .file_stem()
+                            .and_then(|n| n.to_str())
+                            .and_then(|n| n.strip_prefix("baseline-"))
+                            .unwrap_or("the suite")
+                    );
+                } else if let Some(reason) = no_regression_verdict(&b.pointer, &b.results)? {
+                    return Ok(Outcome::Skipped { reason });
+                }
+            }
+        } else {
+            let failed = run
+                .summary
+                .reports
+                .iter()
+                .find(|r| matches!(r.status, BenchStatus::Failed | BenchStatus::Timeout));
+            if let Some(bad) = failed {
+                return Ok(Outcome::Skipped {
+                    reason: format!("bench case failed: {}", bad.name),
+                });
+            }
         }
     }
     install(home, version, &built)?;
     swap_current(home, version)?;
+    if let Some(b) = bench.as_ref().and_then(|r| r.baseline.as_ref()) {
+        write_baseline(b)?;
+    }
     Ok(Outcome::Swapped {
         version: version.to_string(),
     })
@@ -288,7 +397,7 @@ pub fn gate_and_swap_revision(
     }
     let slug = format!("upgrade-{}", &version[..12.min(version.len())]);
     let wt = git::create_worktree(&root, &slug, &version)?;
-    let outcome = build_and_swap_with_bench(
+    let outcome = build_and_swap_gated(
         home,
         &version,
         || build_artifact(&wt.path, release, build_web),
@@ -303,7 +412,28 @@ pub fn gate_and_swap_revision(
             };
             let name = bench::suite_name(&bench::resolve_suite(&wt.path, suite));
             let cases: Vec<&bench::Case> = bench_cases.iter().collect();
-            bench::run_suite(&wt.path, &name, &cases, cfg).map(Some)
+            let no_regression = cfg.bench.gate_mode == GateMode::NoRegression;
+            let repeat = if no_regression { cfg.bench.repeat } else { 1 };
+            let summary = bench::run_suite_repeated(&wt.path, &name, &cases, cfg, 0.0, repeat)?;
+            // The worktree is deleted afterward: keep the result file.
+            let evals = crate::runs::evals_dir(&root);
+            std::fs::create_dir_all(&evals)?;
+            let file = summary
+                .results_log
+                .file_name()
+                .context("result file has no name")?
+                .to_string_lossy()
+                .into_owned();
+            let kept = evals.join(format!("gate-{file}"));
+            std::fs::copy(&summary.results_log, &kept)?;
+            Ok(Some(BenchRun {
+                summary,
+                baseline: Some(Baseline {
+                    pointer: evals.join(format!("baseline-{name}.json")),
+                    results: kept,
+                }),
+                no_regression,
+            }))
         },
     );
     git::remove_worktree(&root, &wt)?;
@@ -695,5 +825,127 @@ mod tests {
             git::git(&root, &["branch", "--list", "harn/upgrade-*"]).unwrap(),
             ""
         );
+    }
+
+    fn write_results(dir: &Path, file: &str, case: &str, runs: &[(&str, f64, u64)]) {
+        let lines: Vec<String> = runs
+            .iter()
+            .map(|(status, cost, turns)| {
+                serde_json::json!({"event": "case", "name": case, "status": status,
+                    "cost_usd": cost, "turns": turns, "duration_ms": 1000,
+                    "usage": {"input_tokens": 10, "output_tokens": 5}})
+                .to_string()
+            })
+            .collect();
+        std::fs::write(dir.join(file), lines.join("\n") + "\n").unwrap();
+    }
+
+    fn pointer_target(dir: &Path) -> Option<String> {
+        let text = std::fs::read_to_string(dir.join("baseline-bench.json")).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        v["results"].as_str().map(str::to_string)
+    }
+
+    /// Runs the gate with `new` results against an optional `old` baseline.
+    fn gate_regression(
+        old: Option<&[(&str, f64, u64)]>,
+        new: &[(&str, f64, u64)],
+    ) -> (Outcome, tempfile::TempDir, tempfile::TempDir) {
+        let home = tempfile::tempdir().unwrap();
+        let evals = tempfile::tempdir().unwrap();
+        if let Some(old) = old {
+            write_results(evals.path(), "old.jsonl", "c", old);
+            std::fs::write(
+                evals.path().join("baseline-bench.json"),
+                r#"{"results":"old.jsonl"}"#,
+            )
+            .unwrap();
+        }
+        write_results(evals.path(), "new.jsonl", "c", new);
+        let outcome = build_and_swap_gated(
+            home.path(),
+            "v1",
+            || artifact(home.path()),
+            || Ok(passing_checks()),
+            || Ok(passing_eval()),
+            || {
+                Ok(Some(BenchRun {
+                    summary: bench_of(vec![bench_report("c", BenchStatus::Passed)]),
+                    baseline: Some(Baseline {
+                        pointer: evals.path().join("baseline-bench.json"),
+                        results: evals.path().join("new.jsonl"),
+                    }),
+                    no_regression: true,
+                }))
+            },
+        )
+        .unwrap();
+        (outcome, home, evals)
+    }
+
+    #[test]
+    fn gate_no_regression_blocks_a_worse_cost_and_names_it() {
+        let p = "passed";
+        let (o, _h, e) = gate_regression(
+            Some(&[(p, 1.0, 5), (p, 1.1, 5), (p, 0.9, 5)]),
+            &[(p, 3.0, 5), (p, 3.1, 5), (p, 2.9, 5)],
+        );
+        let Outcome::Skipped { reason } = o else {
+            panic!("{o:?}")
+        };
+        assert!(reason.starts_with("regression:") && reason.contains("c cost_usd"));
+        assert!(!reason.contains("turns"));
+        assert_eq!(pointer_target(e.path()).as_deref(), Some("old.jsonl"));
+    }
+
+    #[test]
+    fn gate_no_regression_blocks_more_turns() {
+        let p = "passed";
+        let (o, _h, e) = gate_regression(
+            Some(&[(p, 1.0, 5), (p, 1.0, 6), (p, 1.0, 5)]),
+            &[(p, 1.0, 20), (p, 1.0, 21), (p, 1.0, 20)],
+        );
+        let Outcome::Skipped { reason } = o else {
+            panic!("{o:?}")
+        };
+        assert!(reason.contains("c turns") && !reason.contains("cost_usd"));
+        assert_eq!(pointer_target(e.path()).as_deref(), Some("old.jsonl"));
+    }
+
+    #[test]
+    fn gate_no_regression_passes_noise() {
+        let p = "passed";
+        let (o, h, e) = gate_regression(
+            Some(&[(p, 1.0, 5), (p, 1.4, 6), (p, 0.8, 4)]),
+            &[(p, 1.1, 5), (p, 0.9, 6), (p, 1.3, 4)],
+        );
+        assert!(matches!(o, Outcome::Swapped { .. }), "{o:?}");
+        assert_eq!(current_version(h.path()), Some("v1".into()));
+        assert_eq!(pointer_target(e.path()).as_deref(), Some("new.jsonl"));
+    }
+
+    #[test]
+    fn gate_no_regression_passes_without_baseline_and_records_one() {
+        let (o, _h, e) = gate_regression(None, &[("passed", 1.0, 5)]);
+        assert!(matches!(o, Outcome::Swapped { .. }), "{o:?}");
+        assert_eq!(pointer_target(e.path()).as_deref(), Some("new.jsonl"));
+    }
+
+    #[test]
+    fn gate_no_regression_blocks_pass_to_fail() {
+        let (o, _h, e) = gate_regression(Some(&[("passed", 1.0, 5)]), &[("failed", 1.0, 5)]);
+        let Outcome::Skipped { reason } = o else {
+            panic!("{o:?}")
+        };
+        assert!(reason.contains("c pass_rate"), "{reason}");
+        assert_eq!(pointer_target(e.path()).as_deref(), Some("old.jsonl"));
+    }
+
+    #[test]
+    fn a_case_failing_in_both_or_skipped_is_not_a_regression() {
+        let (o, _h, _e) = gate_regression(Some(&[("failed", 1.0, 5)]), &[("failed", 1.0, 5)]);
+        assert!(matches!(o, Outcome::Swapped { .. }), "{o:?}");
+        let (o, _h, _e) = gate_regression(Some(&[("passed", 1.0, 5)]), &[("skipped", 0.0, 0)]);
+        assert!(matches!(o, Outcome::Swapped { .. }), "{o:?}");
     }
 }

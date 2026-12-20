@@ -330,6 +330,11 @@ pub fn resolve(root: &Path, value: &str) -> PathBuf {
     }
 }
 
+/// Compares the `case` lines of two result sets already in memory.
+pub fn compare_events(a_label: &str, b_label: &str, a: &[Value], b: &[Value]) -> Comparison {
+    compare_groups(a_label, b_label, group(a), group(b))
+}
+
 /// Compares two result files. An unreadable file is an error.
 pub fn compare(root: &Path, a: &str, b: &str) -> Result<Comparison> {
     let load = |v: &str| -> Result<Vec<Group>> {

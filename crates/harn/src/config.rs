@@ -115,20 +115,48 @@ impl CatalogConfig {
     }
 }
 
+/// How the update gate judges a bench run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GateMode {
+    /// Every case must pass.
+    #[default]
+    AllPass,
+    /// Block only on a regression against the last accepted baseline.
+    NoRegression,
+}
+
 /// `[bench]`: a bench suite (`evals/<suite>.toml`, see `harn eval --suite`)
 /// that can gate updates and run on a schedule under `harn serve`.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BenchConfig {
     /// The suite name or path; none means no bench.
     pub suite: Option<String>,
-    /// An update installs only when every case of the suite passes.
+    /// An update installs only when the suite passes `gate_mode`.
     pub gate: bool,
+    /// `all-pass` (default) or `no-regression`.
+    pub gate_mode: GateMode,
+    /// How many times a gate run repeats the suite (`no-regression` only).
+    pub repeat: u32,
     /// The server runs the suite when its last result is older than this many
     /// hours. 0 means off.
     pub every_hours: u64,
     /// A scheduled run stops once its cases cost this much (USD). 0 means no cap.
     pub max_cost_usd: f64,
+}
+
+impl Default for BenchConfig {
+    fn default() -> Self {
+        Self {
+            suite: None,
+            gate: false,
+            gate_mode: GateMode::AllPass,
+            repeat: 1,
+            every_hours: 0,
+            max_cost_usd: 0.0,
+        }
+    }
 }
 
 /// The permission modes `cursor-agent` can honour: the first two pass `--force`.
@@ -1268,6 +1296,16 @@ impl Config {
         anyhow::ensure!(
             config.bench.suite.is_some() || (!config.bench.gate && config.bench.every_hours == 0),
             "bench.gate and bench.every_hours need bench.suite"
+        );
+        anyhow::ensure!(config.bench.repeat >= 1, "bench.repeat must be at least 1");
+        anyhow::ensure!(
+            config.bench.repeat == 1 || config.bench.gate_mode == GateMode::NoRegression,
+            "bench.repeat above 1 needs bench.gate_mode = \"no-regression\""
+        );
+        anyhow::ensure!(
+            config.bench.gate_mode == GateMode::AllPass
+                || (config.bench.gate && config.bench.suite.is_some()),
+            "bench.gate_mode = \"no-regression\" needs bench.gate = true and bench.suite"
         );
         anyhow::ensure!(
             config.approvals.cost_usd >= 0.0,
@@ -2581,6 +2619,32 @@ provider = "openai"
         assert!(Config::parse("[bench]\nsuite = \" \"\n").is_err());
         assert!(Config::parse("[bench]\ngate = true\n").is_err());
         assert!(Config::parse("[bench]\nevery_hours = 2\n").is_err());
+    }
+
+    #[test]
+    fn bench_gate_mode_and_repeat() {
+        let d = Config::parse("").unwrap().bench;
+        assert_eq!((d.gate_mode, d.repeat), (GateMode::AllPass, 1));
+        let c = Config::parse(
+            "[bench]\nsuite = \"b\"\ngate = true\ngate_mode = \"no-regression\"\nrepeat = 3\n",
+        )
+        .unwrap();
+        assert_eq!(
+            (c.bench.gate_mode, c.bench.repeat),
+            (GateMode::NoRegression, 3)
+        );
+        for bad in [
+            "suite = \"b\"\ngate = true\ngate_mode = \"sometimes\"",
+            "suite = \"b\"\ngate = true\nrepeat = 0",
+            "gate = true\ngate_mode = \"no-regression\"",
+            "suite = \"b\"\ngate_mode = \"no-regression\"",
+            "suite = \"b\"\ngate = true\ngate_mode = \"all-pass\"\nrepeat = 3",
+        ] {
+            assert!(
+                Config::parse(&format!("[bench]\n{bad}\n")).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

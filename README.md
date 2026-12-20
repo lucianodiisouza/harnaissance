@@ -164,11 +164,17 @@ suite = "bench"      # evals/bench.toml; a path ending in .toml also works. Defa
 gate = true          # an update installs only if every case passes. Default: false
 every_hours = 24     # `harn serve` runs the suite when its last result is older. 0 = off
 max_cost_usd = 5.0   # a scheduled run stops before its next case once it cost this much. 0 = no cap
+gate_mode = "all-pass"  # or "no-regression". Default: all-pass
+repeat = 1           # how many times a gate run repeats the suite. Default: 1
 ```
 
-Unknown keys are rejected, `max_cost_usd` cannot be negative, and `gate` and `every_hours` need a `suite`.
+Unknown keys are rejected, `max_cost_usd` cannot be negative, and `gate` and `every_hours` need a `suite`. `repeat` is at least 1, and above 1 it needs `gate_mode = "no-regression"`; `gate_mode = "no-regression"` needs `gate = true`.
 
-- **`gate`**: the update gate (build, checks, `evals/suite.toml`) also runs the suite in the new revision's worktree. A failed or timed out case blocks the swap with `bench case failed: <name>`; skipped cases do not.
+- **`gate`**: the update gate (build, checks, `evals/suite.toml`) also runs the suite in the new revision's worktree. What blocks the swap depends on `gate_mode`.
+- **`gate_mode = "all-pass"`** (default): a failed or timed out case blocks the swap with `bench case failed: <name>`; skipped cases do not.
+- **`gate_mode = "no-regression"`**: the suite runs `repeat` times and the result is compared, as in `harn eval --compare`, with the last accepted baseline. The swap is refused only when a case is `worse` outside the noise on pass/fail, `cost_usd` or `turns`, with `regression: <case> cost_usd, <case> turns` naming each one. Duration is reported but never blocks. A case failing in both runs is no regression, and skipped cases are left out. With no baseline, the run becomes the baseline and `harn: no baseline for <suite>; this run is the baseline` goes to stderr.
+- **`repeat`**: a gate run costs and takes `repeat` times the suite. `max_cost_usd` caps only scheduled runs, so gate runs are uncapped.
+- **Baseline**: `.harn/evals/baseline-<suite>.json` holds `{"results": "<file in .harn/evals>"}`. Every swap that passes the gate, in either mode, moves it to that run's result file, so a project can switch modes without losing its baseline.
 - **`every_hours`**: each server tick starts one background run when the newest `.harn/evals/*.jsonl` for that suite is older than the interval. It never runs two at once, and not while the worker is paused or finish mode holds new cards. When `max_cost_usd` is reached the run ends with a `stopped` line in its result file saying why.
 
 ## `harn index`
